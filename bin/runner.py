@@ -860,58 +860,123 @@ MH_BASELINE_IMPORTS = {"agents.baseline_kira:AgentHarness", "agents.baseline_ter
 MH_BASELINE_NAMES = {"kira-baseline", "terminus2-baseline"}
 
 
-def mh_best_evolved(log_dir: Path) -> tuple[str, str] | None:
-    """Return (agent, import_path) of the best evolved Meta-Harness candidate, or None.
-
-    Upstream frontier_val.json `_best` holds only {agent, avg_pass_rate}; the import path is looked up in
-    evolution_summary.jsonl by agent name (meta_harness.py Phase Final). If `_best` is a baseline or
-    missing, take the evolved row with the highest avg_pass_rate (first one wins ties, like update_frontier).
-    Rows with an empty per_task dict were never benchmarked (invalid or crashed) and are skipped.
-    """
+def _mh_summary_rows(log_dir: Path) -> list[dict[str, Any]]:
     es_fp = log_dir / "evolution_summary.jsonl"
-    if not es_fp.is_file():
-        return None
     rows: list[dict[str, Any]] = []
+    if not es_fp.is_file():
+        return rows
     for ln in es_fp.read_text(errors="ignore").splitlines():
         try:
             r = json.loads(ln) if ln.strip() else None
         except json.JSONDecodeError:
             continue
-        if not isinstance(r, dict):
-            continue
+        if isinstance(r, dict):
+            rows.append(r)
+    return rows
+
+
+def mh_import_stem(import_path: str) -> str:
+    """'agents.iter3_ctx:AgentHarness' -> 'iter3_ctx' (the agent module file stem, unique per candidate file)."""
+    return import_path.split(":", 1)[0].split(".")[-1]
+
+
+def mh_heldout_targets(log_dir: Path) -> list[dict[str, Any]]:
+    """Per-round held-out targets (decision D2, 2026-12-12).
+
+    Round 0 = baseline_kira. Round N = every candidate of iteration N that was benchmarked on train, i.e. its
+    evolution_summary.jsonl row has a non-empty per_task (meta_harness.py:836-843 writes per_task only from
+    harbor results; '0 valid' iterations and crashed harbor jobs write per_task {} at :741-747 and :828).
+    Candidates are evaluated whether or not they beat the incumbent. label = agent module stem.
+    """
+    targets: list[dict[str, Any]] = [{"label": "baseline_kira", "import_path": "agents.baseline_kira:AgentHarness",
+                                      "round": 0, "agent": "kira-baseline"}]
+    seen = {"baseline_kira"}
+    for r in _mh_summary_rows(log_dir):
         imp = str(r.get("import_path") or "")
         if not imp or imp in MH_BASELINE_IMPORTS or r.get("agent") in MH_BASELINE_NAMES:
             continue
-        if "per_task" in r and not r.get("per_task"):
+        if not r.get("per_task"):
             continue
-        rows.append(r)
-    if not rows:
-        return None
-    best_name = ""
-    fv_fp = log_dir / "frontier_val.json"
-    if fv_fp.is_file():
+        label = mh_import_stem(imp)
+        if not label or label in seen:
+            continue
+        seen.add(label)
         try:
-            best_name = str((json.loads(fv_fp.read_text()).get("_best") or {}).get("agent") or "")
-        except (json.JSONDecodeError, OSError, AttributeError):
-            best_name = ""
-    pick = next((r for r in rows if r.get("agent") == best_name), None)
-    if pick is None:
-        pick = rows[0]
-        for r in rows[1:]:
-            if float(r.get("avg_pass_rate") or 0) > float(pick.get("avg_pass_rate") or 0):
-                pick = r
-    return str(pick.get("agent") or ""), str(pick["import_path"])
-
-
-def mh_heldout_targets(log_dir: Path) -> list[tuple[str, str]]:
-    """Held-out targets: baseline_kira plus the best evolved candidate (label = agent module stem)."""
-    targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
-    best = mh_best_evolved(log_dir)
-    if best:
-        b_ag, b_imp = best
-        stem = b_imp.split(":", 1)[0].split(".")[-1]
-        targets.append((stem or b_ag, b_imp))
+            it = int(r.get("iteration"))
+        except (TypeError, ValueError):
+            continue
+        targets.append({"label": label, "import_path": imp, "round": it, "agent": str(r.get("agent") or "")})
     return targets
+
+
+def mh_rewritten_later(log_dir: Path, label: str, round_no: int) -> list[int]:
+    """Iterations after `round_no` whose proposer session wrote agents/<label>.py.
+
+    Upstream keeps each candidate only as agents/<name>.py (no per-iteration copy), so a post-hoc held-out run
+    evaluates the file as it is at the end of the search. claude_sessions/iter<N>.json files_written
+    (bin/mh_litellm_proposer.py) shows whether a later session rewrote it.
+    """
+    out: list[int] = []
+    sess = log_dir / "claude_sessions"
+    if not sess.is_dir():
+        return out
+    for fp in sess.glob("iter*.json"):
+        m = re.fullmatch(r"iter(\d+)\.json", fp.name)
+        if not m or int(m.group(1)) <= round_no:
+            continue
+        try:
+            fw = json.loads(fp.read_text(errors="ignore")).get("files_written") or {}
+        except (json.JSONDecodeError, OSError, AttributeError):
+            continue
+        if any(Path(str(k)).as_posix().endswith(f"agents/{label}.py") for k in fw):
+            out.append(int(m.group(1)))
+    return sorted(out)
+
+
+def score_harbor_trials(job_dir: Path) -> dict[str, Any] | None:
+    """Score a harbor job dir: per task, reward >= 1.0 -> 1 else 0 (missing reward = 0); mean over tasks of the
+    per-task mean over attempts. Trial result.json files are the ones with verifier_result / agent_result; tasks are
+    grouped by the task_name field (trial dir names are cut at 32 chars). Also sums agent_result tokens / cost."""
+    if not job_dir.is_dir():
+        return None
+    rews: dict[str, list[float]] = {}
+    n_no_reward = 0
+    tok = 0
+    has_tok = False
+    cost = 0.0
+    has_cost = False
+    for rf in sorted(job_dir.rglob("result.json")):
+        try:
+            rd = json.loads(rf.read_text(errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(rd, dict) or ("verifier_result" not in rd and "agent_result" not in rd):
+            continue
+        tn = str(rd.get("task_name") or rf.parent.name.split("__", 1)[0])
+        rv = ((rd.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+        if not isinstance(rv, (int, float)) or isinstance(rv, bool):
+            n_no_reward += 1
+        rews.setdefault(tn, []).append(1.0 if isinstance(rv, (int, float)) and float(rv) >= 1.0 else 0.0)
+        ar = rd.get("agent_result") or {}
+        if isinstance(ar, dict):
+            ti, to = ar.get("n_input_tokens"), ar.get("n_output_tokens")
+            if isinstance(ti, (int, float)) and isinstance(to, (int, float)):
+                tok += int(ti) + int(to)
+                has_tok = True
+            c = ar.get("cost_usd")
+            if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
+                cost += float(c)
+                has_cost = True
+    if not rews:
+        return None
+    return {
+        "avg_pass_rate": round(sum(sum(v) / len(v) for v in rews.values()) / len(rews), 4),
+        "n_tasks": len(rews),
+        "n_trials": sum(len(v) for v in rews.values()),
+        "n_no_reward": n_no_reward,
+        "tokens": tok if has_tok else None,
+        "cost_usd": round(cost, 5) if has_cost else None,
+    }
 
 
 MH_KEEP_AGENT_FILES = {"__pycache__", "__init__.py", "baseline_kira.py", "baseline_terminus2.py"}
@@ -1030,6 +1095,11 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     ho_root = wr / "mh_heldout" / run_name
     ho_sum_fp = ho_root / "heldout_summary.json"
     collect_args = ["--mh-heldout-summary", str(ho_sum_fp)]
+    if ho_root.exists():
+        # The search below starts fresh (--fresh); keep an older held-out dir of the same run name aside (never deleted)
+        prev = _mh_unique_dest(ho_root.with_name(f"{ho_root.name}.prev"))
+        shutil.move(str(ho_root), str(prev))
+        print(f"[meta-harness] Moved previous held-out dir -> {prev}")
     print(f"[meta-harness] TB2.1 aligned ({backend} proposer): {views['m_train']} train tasks x {iters}r (k={trials}) | proposer={env['META_HARNESS_PROPOSER_MODEL']} | solver={exec_litellm}")
     py = ["uv", "run", "python"] if (shutil.which("uv") and not (tb2 / ".venv" / "bin" / "python").exists()) else [str(tb2 / ".venv" / "bin" / "python")]
     timeout_s = max_run_seconds(cfg)
@@ -1039,7 +1109,8 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
              "--concurrent", str(conc), "--run-name", run_name, "--fresh", "--skip-smoke"],
             cwd=tb2, env=env, timeout=timeout_s,
         )
-        # Offline 30 x k_heldout evaluation on baseline + best evolved agent (never touches search loop)
+        # D2: post-hoc held-out (30 tasks x k_heldout) of baseline_kira (round 0) and every candidate benchmarked
+        # on train in each iteration; runs after the search loop, outputs outside the tb2 workspace.
         if cfg.get("MH_POSTEVAL_HELDOUT", "1").strip() == "1":
             ho_env = env.copy()
             ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
@@ -1047,37 +1118,25 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
             eval_targets = mh_heldout_targets(log_dir)
             if len(eval_targets) == 1:
                 print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
+            print(f"[meta-harness] held-out: {len(eval_targets)} target(s) x {views['n_heldout']} tasks x k={views['k_heldout']}")
             ho_summary: dict[str, Any] = {}
             ho_jobs_dir = ho_root / "jobs"
             ho_jobs_dir.mkdir(parents=True, exist_ok=True)
-            for label, imp_path in eval_targets:
+            for tgt in eval_targets:
+                label, imp_path = tgt["label"], tgt["import_path"]
                 jname = f"heldout_{label}"
                 run_cmd(
                     ["bash", "scripts/run_eval.sh", imp_path, "full", str(views["k_heldout"]), str(conc),
                      "--job-name", jname, "--jobs-dir", str(ho_jobs_dir)],
                     cwd=tb2, env=ho_env, timeout=timeout_s, check=False,
                 )
-                jdir = ho_jobs_dir / jname
-                if jdir.is_dir():
-                    rews: dict[str, list[float]] = {}
-                    for rf in sorted(jdir.rglob("result.json")):
-                        try:
-                            rd = json.loads(rf.read_text(errors="ignore"))
-                        except Exception:
-                            continue
-                        if "verifier_result" not in rd and "agent_result" not in rd:
-                            continue
-                        tn = str(rd.get("task_name") or rf.parent.name.split("__", 1)[0])
-                        rv = ((rd.get("verifier_result") or {}).get("rewards") or {}).get("reward")
-                        rews.setdefault(tn, []).append(1.0 if isinstance(rv, (int, float)) and float(rv) >= 1.0 else 0.0)
-                    if rews:
-                        ho_summary[label] = {
-                            "avg_pass_rate": round(sum(sum(v) / len(v) for v in rews.values()) / len(rews), 4),
-                            "n_tasks": len(rews),
-                            "k_heldout": views["k_heldout"],
-                        }
-            if ho_summary:
-                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+                sc = score_harbor_trials(ho_jobs_dir / jname)
+                if sc:
+                    ho_summary[label] = {
+                        **sc, "k_heldout": views["k_heldout"], "round": tgt["round"], "import_path": imp_path,
+                        "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
+                    }
+                    ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
     except Exception as err:
         _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err, extra_args=collect_args)
     return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model, extra_args=collect_args)

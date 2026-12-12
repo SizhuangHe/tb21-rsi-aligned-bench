@@ -533,6 +533,12 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
                 "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
                 "tokens": tok, "cost_usd": usd,
                 "score_train": tr, "score_val": va, "score_test": te,
+                # D2: every candidate of this iteration with its own train (val) and held-out score;
+                # the row itself (LOC, score_val, score_test) is the iteration's highest-val candidate
+                "heldout_candidates": [
+                    {"label": c_fp.stem, "score_val": c_va, "score_test": c_te}
+                    for c_fp, _c_tr, c_va, c_te, _c_tok, _c_usd in cands
+                ],
             })
     else:
         # Fallback when evolution_summary.jsonl is absent: exclude ALL upstream BASELINE_FILES
