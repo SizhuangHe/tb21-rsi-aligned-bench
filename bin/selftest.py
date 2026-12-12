@@ -496,7 +496,9 @@ def main() -> int:
         assert runner.AHE_SDK_CONSTRAINTS == [f"openai<{int(nx['openai'].split('.')[0]) + 1}",
                                               f"anthropic<{int(nx['anthropic'].split('.')[0]) + 1}"], nx
         tpl_txt = (runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "ahe-evo-run" / "install_nexau_evo.sh.j2").read_text()
-        assert all(f'"{c}"' in tpl_txt for c in runner.AHE_SDK_CONSTRAINTS)
+        pip_line = [ln for ln in tpl_txt.splitlines() if not ln.lstrip().startswith("#") and "&& break || sleep 10" in ln
+                    and "ag-ui-protocol" in ln]
+        assert len(pip_line) == 1 and all(f'"{c}"' in pip_line[0] for c in runner.AHE_SDK_CONSTRAINTS), pip_line
 
         # S4: staged ADB copy requires nexau from git; with the bundled nexau dir it becomes plain "nexau" (idempotent)
         adb_up = runner.KIT_DIR / "offline_bundle" / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source"
