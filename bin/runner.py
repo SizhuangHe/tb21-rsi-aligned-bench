@@ -1472,7 +1472,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
         return json.loads(fp.read_text())
 
     rounds = mrr.build_rounds(slot_roots, dict(watch_roots), out_root / f"libs_{stamp}", iters, seed_archive_fn,
-                              count_untriggered=count_untriggered, archive_mode=archive_mode)
+                              count_untriggered=count_untriggered, archive_mode=archive_mode, collect_errors=True)
     k_h = views["k_heldout"]
     expected = views["n_heldout"] * k_h
     conc = int(cfg.get("CONCURRENCY", "6"))
@@ -1482,50 +1482,67 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
     ho_env["PYTHONDONTWRITEBYTECODE"] = "1"
     ho_env.setdefault("HARBOR_MODEL_INFO", mrr.EVALUATE_SH_MODEL_INFO)
     ho_env["PATH"] = f"{Path(py).parent}{os.pathsep}{ho_env.get('PATH', '')}"
+    fp = out_root / "rounds_manifest.json"
+    if fp.is_file():
+        fp.rename(out_root / f"rounds_manifest.prev_{stamp}.json")
+
+    def write_manifest() -> None:
+        # Written after every round: a crash or timeout later keeps the rounds finished so far.
+        fp.write_text(json.dumps({
+            "n_rounds": iters, "k_heldout": k_h, "n_heldout_tasks": views["n_heldout"],
+            "count_untriggered": count_untriggered, "archive_mode": archive_mode,
+            "slots": {s: str(r) for s, r in slot_roots.items()}, "watch": {s: str(r) for s, r in watch_roots.items()},
+            "rounds": rounds,
+        }, indent=1) + "\n")
+
+    write_manifest()
     by_label: dict[str, dict[str, Any]] = {}
     n_run = 0
     for man in rounds:
         lib = Path(man["lib_dir"])
+        if man.get("error"):  # merge failed in build_rounds; nothing to evaluate
+            by_label[man["label"]] = man
+            write_manifest()
+            continue
         if man["reused_from"]:
             src = by_label[man["reused_from"]]
             man.update({k: src.get(k) for k in ("score_test", "heldout_job", "heldout_n_trials", "heldout_n_no_reward",
-                                                "heldout_tokens")})
+                                                "heldout_tokens", "heldout_error")})
             by_label[man["label"]] = man
+            write_manifest()
             continue
-        smoke_fp = lib / "SMOKE.json"
-        run_cmd([py, "-c", _MRSI_SMOKE_CODE, str(lib / "gen_0" / "modules"), str(smoke_fp)], cwd=mr, env=env, check=False)
-        man["smoke"] = json.loads(smoke_fp.read_text()) if smoke_fp.is_file() else None
         base = f"{man['label']}_{man['sha256'][:12]}"
-        jname, sc = base, None
-        for n_try in range(1, 100):
-            jname = base if n_try == 1 else f"{base}_try{n_try}"
-            if not (jobs_dir / jname).exists():
-                break
-            sc = score_harbor_trials(jobs_dir / jname)
-            if sc and sc["n_trials"] >= expected:
-                print(f"[modularrsi] held-out {man['label']}: reuse finished job {jobs_dir / jname}")
-                break
-            sc = None
-        if sc is None:
-            cmd = mrr.harbor_heldout_cmd(py, views["heldout_tasks_dir"], env["MODEL"], env["API_BASE"], conc, k_h,
-                                         jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"])
-            run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
-            n_run += 1
-            sc = score_harbor_trials(jobs_dir / jname)
+        jname, sc, round_err = base, None, None
+        try:
+            smoke_fp = lib / "SMOKE.json"
+            run_cmd([py, "-c", _MRSI_SMOKE_CODE, str(lib / "gen_0" / "modules"), str(smoke_fp)], cwd=mr, env=env, check=False)
+            man["smoke"] = json.loads(smoke_fp.read_text()) if smoke_fp.is_file() else None
+            for n_try in range(1, 100):
+                jname = base if n_try == 1 else f"{base}_try{n_try}"
+                if not (jobs_dir / jname).exists():
+                    break
+                sc = score_harbor_trials(jobs_dir / jname)
+                if sc and sc["n_trials"] >= expected:
+                    print(f"[modularrsi] held-out {man['label']}: reuse finished job {jobs_dir / jname}")
+                    break
+                sc = None
+            if sc is None:
+                cmd = mrr.harbor_heldout_cmd(py, views["heldout_tasks_dir"], env["MODEL"], env["API_BASE"], conc, k_h,
+                                             jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"])
+                n_run += 1
+                try:
+                    run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
+                finally:
+                    sc = score_harbor_trials(jobs_dir / jname)  # trials finished before a timeout still count
+        except Exception as err:
+            round_err = f"{type(err).__name__}: {err}"
+            print(f"[modularrsi][error] held-out {man['label']}: {round_err}")
         man.update({"score_test": sc["avg_pass_rate"] if sc else None, "heldout_job": str(jobs_dir / jname),
                     "heldout_n_trials": sc["n_trials"] if sc else 0, "heldout_n_no_reward": sc["n_no_reward"] if sc else None,
-                    "heldout_tokens": sc["tokens"] if sc else None})
+                    "heldout_tokens": sc["tokens"] if sc else None, "heldout_error": round_err})
         (lib / "MANIFEST.json").write_text(json.dumps(man, indent=1))
         by_label[man["label"]] = man
-    fp = out_root / "rounds_manifest.json"
-    if fp.is_file():
-        fp.rename(out_root / f"rounds_manifest.prev_{stamp}.json")
-    fp.write_text(json.dumps({
-        "n_rounds": iters, "k_heldout": k_h, "n_heldout_tasks": views["n_heldout"],
-        "count_untriggered": count_untriggered, "archive_mode": archive_mode,
-        "slots": {s: str(r) for s, r in slot_roots.items()}, "watch": {s: str(r) for s, r in watch_roots.items()},
-        "rounds": rounds,
-    }, indent=1) + "\n")
+        write_manifest()
     print(f"[modularrsi] held-out: {len(rounds)} round point(s), {n_run} harbor job(s) run, "
           f"{sum(1 for m in rounds if m['reused_from'])} reused (identical to the previous round) -> {fp}")
     return out_root
@@ -1619,9 +1636,21 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     assert last_snap is not None
     if cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1":
         merged_snap = modularrsi_merged_snap_dir(snap_dir)
-        ho_root = run_modularrsi_heldout(cfg, wr, views, spec, iters, slot_roots, watch_roots, py, env)
-        last_snap = _collect_snapshot("modularrsi", ho_root, f"{spec.slug}_merged_tb21_m{m_train}_{iters}r", merged_snap,
+        # The slot snapshots above already exist: a held-out failure ends as partial_error (cost still counted from
+        # them), never as a failed run without snapshot.
+        try:
+            ho_root = run_modularrsi_heldout(cfg, wr, views, spec, iters, slot_roots, watch_roots, py, env)
+        except Exception as err:
+            raise PartialRunError(f"modularrsi held-out failed: {err}", snapshot_path=last_snap,
+                                  timed_out="timed out" in str(err).lower()) from err
+        merged_fp = _collect_snapshot("modularrsi", ho_root, f"{spec.slug}_merged_tb21_m{m_train}_{iters}r", merged_snap,
                                       proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
+        bad = [(m["label"], m.get("error") or m.get("heldout_error")) for m in
+               json.loads((ho_root / "rounds_manifest.json").read_text()).get("rounds", []) if m.get("error") or m.get("heldout_error")]
+        if bad:
+            raise PartialRunError(f"modularrsi held-out: {len(bad)} round(s) with errors: {bad[:3]}", snapshot_path=merged_fp,
+                                  timed_out=any("timed out" in str(e).lower() for _, e in bad))
+        last_snap = merged_fp
     return last_snap
 
 

@@ -672,6 +672,10 @@ def main() -> int:
             raise AssertionError("expected MergeConflict")
         except modularrsi_rounds.MergeConflict as exc:
             assert "verification" in str(exc)
+        # collect_errors (runner): the conflicting round gets an 'error' manifest, the clean rounds are still built
+        ce = modularrsi_rounds.build_rounds({"tools": T, "verification": V}, {"tools": TW, "verification": None}, mr_work / "libs_ce", 1, mr_seed_archive, collect_errors=True)
+        assert [m["label"] for m in ce] == ["r000", "r001", "final"] and ce[0].get("error") is None and ce[0]["sha256"], ce
+        assert all("verification" in m["error"] and m["sha256"] is None for m in ce[1:]), ce
         # harbor command = upstream evaluate.sh arguments with -p <held-out dir>, k=3
         hcmd = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r001_x", Path("/lib/gen_0/modules"))
         assert hcmd[hcmd.index("-p") + 1] == "/h" and hcmd[hcmd.index("-k") + 1] == "3" and "-d" not in hcmd
@@ -717,6 +721,19 @@ def main() -> int:
             runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},
                                           str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
             assert harbor_calls == [], f"finished jobs of identical libraries must be reused: {harbor_calls}"
+            # A harbor timeout (run_cmd raises RuntimeError even with check=False) in round r002 must not lose the manifest
+            def fake_timeout_run_cmd(cmd, **kw):
+                if "harbor.cli.main" in cmd and cmd[cmd.index("--job-name") + 1].startswith("r002"):
+                    raise RuntimeError("Command timed out after 5s: harbor")
+                return fake_run_cmd(cmd, **kw)
+            runner.run_cmd = fake_timeout_run_cmd
+            ho_spec2 = runner.ModelSpec(raw="m2", slug="m2", proposer_model="m", proposer_provider="custom", solver_model="m", solver_provider="custom")
+            ho_root2 = runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec2, 4, slot_roots, {"tools": TW, "observation": OW},
+                                                     str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            ho_man2 = json.loads((ho_root2 / "rounds_manifest.json").read_text())
+            assert [m["score_test"] for m in ho_man2["rounds"]] == [0.1, 0.1, None, 0.5, 0.5], [m["score_test"] for m in ho_man2["rounds"]]
+            assert "timed out" in ho_man2["rounds"][2]["heldout_error"] and ho_man2["rounds"][3]["heldout_error"] is None
+            assert [r["heldout_error"] is not None for r in snapshot_collector.collect_modularrsi(ho_root2)] == [False, False, True, False, False]
         finally:
             runner.run_cmd = real_run_cmd
         # D3 fixtures: editor trajectories (final_metrics), sanity trials; step_id = gen_<candidate_n>_candidate_<ts>

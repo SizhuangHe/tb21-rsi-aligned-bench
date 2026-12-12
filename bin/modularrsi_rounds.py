@@ -244,12 +244,14 @@ def _slot_archive_at(snap_dir: Path | None, arch_root: Path, seq: int) -> tuple[
 
 def build_rounds(slot_roots: dict[str, Path], snap_roots: dict[str, Path | None], libs_root: Path, n_rounds: int,
                  seed_archive_fn: Callable[[Path], list[dict[str, Any]]], count_untriggered: bool = False,
-                 archive_mode: str = "promotion") -> list[dict[str, Any]]:
+                 archive_mode: str = "promotion", collect_errors: bool = False) -> list[dict[str, Any]]:
     """Build merged libraries for rounds 0..n_rounds (+ 'final') under <libs_root>/<label>/ and return manifests.
 
     archive_mode 'promotion': a slot's archive statuses are those right after the reflection that promoted its
     current gen (seed archive before the first promotion), so a reflection that promotes nothing leaves the
     library unchanged. 'reflection': statuses right after the slot's r-th reflection.
+    collect_errors: a round whose merge fails (MergeConflict, OSError) gets a manifest with an 'error' field instead
+    of raising, so the other rounds still run (the runner sets it).
     """
     timelines = {s: slot_timeline(root, count_untriggered) for s, root in slot_roots.items()}
     first = next(iter(slot_roots))
@@ -285,7 +287,18 @@ def build_rounds(slot_roots: dict[str, Path], snap_roots: dict[str, Path | None]
                              "archive_from_reflection_seq": seq, "archive_source": a_src,
                              "n_end": row["n_end"] if row else 0}
         lib = libs_root / label
-        mi = merge_library(seed_modules, seed_archive, slot_states, lib)
+        try:
+            mi = merge_library(seed_modules, seed_archive, slot_states, lib)
+        except (MergeConflict, OSError) as err:
+            if not collect_errors:
+                raise
+            # One round that cannot be merged must not lose the other rounds: record it, score nothing for it.
+            out.append({"round": max(len(tl) for tl in timelines.values()) if pt == "final" else int(pt), "label": label,
+                        "lib_dir": str(lib), "modules_root": str(lib / "gen_0" / "modules"), "sha256": None,
+                        "modules_sha256": None, "reused_from": None, "slots": slots_info, "changed_files": {},
+                        "count_untriggered": count_untriggered, "archive_mode": archive_mode,
+                        "error": f"merge failed: {type(err).__name__}: {err}"})
+            continue
         reused = None
         if prev is not None and prev["sha256"] == mi["sha256"]:
             reused = prev["reused_from"] or prev["label"]

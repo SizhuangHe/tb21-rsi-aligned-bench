@@ -1234,7 +1234,8 @@ def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
         born, excl, _ = _load_modularrsi_archive_meta(lib / "archive.json")
         tot, fls = snapshot_directory(mod_root)
         add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
-        prev_files = fls
+        if not rm.get("error"):  # a round whose merge failed has no library: keep the last real one as diff base
+            prev_files = fls
         act_loc, act_src = _modularrsi_active_bundle_loc(mod_root, born_gen_map=born or None, excluded_keys=excl,
                                                           gen_num=0 if rm["label"] == "r000" else None)
         slots = rm.get("slots") or {}
@@ -1246,6 +1247,7 @@ def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
             "tokens": None, "cost_usd": None,
             "score_train": None, "score_val": None, "score_test": rm.get("score_test"),
             "heldout_n_trials": rm.get("heldout_n_trials"), "reused_from": rm.get("reused_from"),
+            "heldout_error": rm.get("error") or rm.get("heldout_error"),
             "library_sha256": rm.get("sha256"),
             "slot_gens": {s: v.get("gen") for s, v in slots.items()},
             "slot_reflections": {s: v.get("reflections_done") for s, v in slots.items()},
