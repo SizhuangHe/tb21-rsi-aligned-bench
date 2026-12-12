@@ -129,6 +129,36 @@ def main() -> int:
         assert pr_tr_ids == views["train_ids"], "PluginRSI train rows must be the plain train ids, in split order"
         assert len(set(pr_ho_ids)) == 90 and pr_ho_ids[:3] == [f"{views['heldout_ids'][0]}__r{k}" for k in (1, 2, 3)]
         assert views["k_search"] == 2 and json.loads(views["manifest"].read_text())["pluginrsi_train_k"] == 1
+        # ensure_venv: a venv left without pip (python3-venv missing) is repaired with `uv venv --seed`
+        bad_venv = tmp / "venv_no_pip"
+        (bad_venv / "bin").mkdir(parents=True)
+        (bad_venv / "bin" / "python").write_text("")
+        calls: list[list[str]] = []
+        def _fake_run(cmd, *a, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["/fake/uv", "venv"]:
+                (bad_venv / "bin" / "pip").write_text("")
+            return 0
+        real_run, real_which = runner.run_cmd, runner.shutil.which
+        try:
+            runner.run_cmd = _fake_run
+            runner.shutil.which = lambda name: "/fake/uv" if name == "uv" else real_which(name)
+            assert runner.ensure_venv(bad_venv) == bad_venv / "bin" / "python"
+            assert calls == [["/fake/uv", "venv", "--seed", "--allow-existing", "--python", sys.executable, str(bad_venv)]]
+            calls.clear()
+            assert runner.ensure_venv(bad_venv) == bad_venv / "bin" / "python" and calls == []  # healthy venv: no call
+            runner.shutil.which = lambda name: None if name == "uv" else real_which(name)
+            no_uv = tmp / "venv_no_pip_no_uv"
+            (no_uv / "bin").mkdir(parents=True)
+            (no_uv / "bin" / "python").write_text("")
+            try:
+                runner.ensure_venv(no_uv)
+                raise AssertionError("ensure_venv must fail when pip is missing and uv is absent")
+            except RuntimeError as e:
+                assert "python3-venv" in str(e)
+        finally:
+            runner.run_cmd, runner.shutil.which = real_run, real_which
+
         # ALIGNED_HELDOUT_TASKS (smoke only): first H held-out ids for every method; own view dir; 0 = all 30
         v_h = runner._resolve_tb21_views({"TB21_TASKS_DIR": str(tb_mock), "ALIGNED_TRAIN_TASKS": "2",
                                           "TRIALS_PER_TASK": "1", "HELDOUT_TRIALS": "2",

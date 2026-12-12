@@ -371,9 +371,19 @@ def base_api_env(cfg: dict[str, str]) -> dict[str, str]:
 
 
 def ensure_venv(venv_dir: Path) -> Path:
-    if not (venv_dir / "bin" / "python").exists():
-        run_cmd([sys.executable, "-m", "venv", str(venv_dir)])
-    return venv_dir / "bin" / "python"
+    """Create the venv with `python -m venv`. Debian/Ubuntu without the python3-venv package leave a venv
+    with no pip; then fall back to `uv venv --seed` (same interpreter), which also repairs such a venv."""
+    py = venv_dir / "bin" / "python"
+    if not py.exists():
+        run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False)
+    if not (venv_dir / "bin" / "pip").exists():
+        uv = shutil.which("uv")
+        if not uv:
+            raise RuntimeError(f"`{sys.executable} -m venv` gave no pip in {venv_dir} and `uv` is not installed. "
+                               "Install the python3-venv package (Debian/Ubuntu) or uv.")
+        print(f"[venv] `python -m venv` gave no pip (python3-venv missing?); using `uv venv --seed` for {venv_dir}")
+        run_cmd([uv, "venv", "--seed", "--allow-existing", "--python", sys.executable, str(venv_dir)])
+    return py
 
 
 def list_frameworks() -> int:
