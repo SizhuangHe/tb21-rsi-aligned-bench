@@ -124,21 +124,23 @@ def render_scorecard_txt(runs: list[dict[str, Any]]) -> str:
         )
         blocks.append(f"{'R':>3s} {'LOC':>6s} {'+Add':>5s} {'-Del':>5s} {'~Edt':>5s} {'Net':>6s} {'Tool':>4s} {'Skil':>4s} {'PrmpK':>6s} {'Score':>7s}  Bar")
         max_loc = max(((r.get("active_bundle_loc") or r.get("loc_total") or 1) for r in rds), default=1) or 1
+
+        def _n(v: Any, w: int, sign: bool = False) -> str:  # None (no harness / not measured) -> N/A, never 0
+            return (f"{int(v):+{w}d}" if sign else f"{int(v):{w}d}") if isinstance(v, (int, float)) else f"{'N/A':>{w}s}"
         if len(rds) <= 15:
             shown = rds
         else:
             idxs = sorted(set([0, 1, 2, len(rds) - 1] + [round(i * (len(rds) - 1) / 12) for i in range(13)]))
             shown = [rds[i] for i in idxs]
         for r in shown:
-            loc = r.get("active_bundle_loc") if r.get("active_bundle_loc") is not None else (r.get("loc_total") or 0)
-            bar_n = max(1, round(12 * loc / max_loc))
-            bar = "#" * bar_n
+            loc = r.get("active_bundle_loc") if r.get("active_bundle_loc") is not None else r.get("loc_total")
+            bar = "#" * max(1, round(12 * loc / max_loc)) if isinstance(loc, (int, float)) else ""
             pk = f"{r['prompt_chars'] / 1000.0:5.1f}k" if isinstance(r.get("prompt_chars"), (int, float)) else "   N/A"
             tl = f"{int(r['tools']):4d}" if isinstance(r.get("tools"), (int, float)) else " N/A"
             sk = f"{int(r['skills']):4d}" if isinstance(r.get("skills"), (int, float)) else " N/A"
             blocks.append(
-                f"{r.get('round', 0):3d} {loc:6d} {r.get('added', 0):5d} {r.get('removed', 0):5d} "
-                f"{r.get('edited', 0):5d} {r.get('net_delta', 0):+6d} {tl} "
+                f"{r.get('round', 0):3d} {_n(loc, 6)} {_n(r.get('added', 0), 5)} {_n(r.get('removed', 0), 5)} "
+                f"{_n(r.get('edited', 0), 5)} {_n(r.get('net_delta', 0), 6, sign=True)} {tl} "
                 f"{sk} {pk} {fmt_score(r):>7s}  {bar}"
             )
     blocks.append("=" * 78)
@@ -163,11 +165,15 @@ def render_inline_svg_chart(runs: list[dict[str, Any]], title: str = "Active Har
         rds = run.get("rounds", [])
         if not rds:
             continue
-        def _val(r: dict[str, Any]) -> float:
+        def _val(r: dict[str, Any]) -> float | None:
             v = r.get("active_bundle_loc")
-            return float(v if isinstance(v, (int, float)) else (r.get("loc_total") or 0))
-        b_loc = max(_val(rds[0]), 1.0)
-        pts = [(r.get("round", 0), _val(r) / b_loc) for r in rds]
+            v = v if isinstance(v, (int, float)) else r.get("loc_total")
+            return float(v) if isinstance(v, (int, float)) else None
+        b_loc = max(_val(rds[0]) or 0.0, 1.0)
+        # rows without a harness (size None) are left out of the curve, not drawn as 0
+        pts = [(r.get("round", 0), v / b_loc) for r in rds if (v := _val(r)) is not None]
+        if not pts:
+            continue
         max_x = max(max_x, max(p[0] for p in pts))
         max_y = max(max_y, max(p[1] for p in pts) * 1.08)
         series.append((f"{run.get('framework')}/{run.get('run_name')}"[:28], pts))

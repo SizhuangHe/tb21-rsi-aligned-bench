@@ -1231,6 +1231,19 @@ def modularrsi_slot_work(arch_root: Path, upto_seq: int, n_end: int) -> dict[str
     return c
 
 
+# Size, LOC and diff columns of a row. None when the row has no harness of its own (R4: ModularRSI round whose merge
+# failed; F4: PluginRSI iteration without a recomposition candidate). summarize_rounds skips such rows for *_end.
+SIZE_DIFF_KEYS = (
+    "files", "loc_total", "loc_code", "non_code_loc", "test_loc", "unimported_py_loc", "chars_total", "prompt_chars",
+    "tools", "skills", "hooks_or_mw", "branch_count", "active_bundle_loc", "status_active_loc",
+    "added", "removed", "edited", "net_delta",
+)
+
+
+def no_harness_fields() -> dict[str, Any]:
+    return {k: None for k in SIZE_DIFF_KEYS}
+
+
 def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
     """Per-round rows of the merged 5-slot ModularRSI library (D2), from <ho_root>/rounds_manifest.json written by
     runner.run_modularrsi_heldout. Round r = all slots after their r-th reflection; 'final' = all slots' last
@@ -1241,19 +1254,24 @@ def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
     for rm in man.get("rounds") or []:
         lib = Path(rm["lib_dir"])
         mod_root = lib / "gen_0" / "modules"
-        born, excl, _ = _load_modularrsi_archive_meta(lib / "archive.json")
-        tot, fls = snapshot_directory(mod_root)
-        add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
-        if not rm.get("error"):  # a round whose merge failed has no library: keep the last real one as diff base
+        if rm.get("error"):
+            # R4: a round whose merge failed has no library: no size, LOC or diff (not 0), and the last real
+            # library stays the diff base of the next round
+            size: dict[str, Any] = {**no_harness_fields(), "active_bundle_source": None}
+        else:
+            born, excl, _ = _load_modularrsi_archive_meta(lib / "archive.json")
+            tot, fls = snapshot_directory(mod_root)
+            add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
             prev_files = fls
-        act_loc, act_src = _modularrsi_active_bundle_loc(mod_root, born_gen_map=born or None, excluded_keys=excl,
-                                                          gen_num=0 if rm["label"] == "r000" else None)
+            act_loc, act_src = _modularrsi_active_bundle_loc(mod_root, born_gen_map=born or None, excluded_keys=excl,
+                                                              gen_num=0 if rm["label"] == "r000" else None)
+            size = {**tot, "active_bundle_loc": act_loc, "active_bundle_source": act_src,
+                    "status_active_loc": _modularrsi_status_active_loc(mod_root, fls, excl),
+                    "added": add, "removed": rem, "edited": ed, "net_delta": add - rem}
         slots = rm.get("slots") or {}
         rows.append({
             "round": rm["round"], "label": rm["label"] + ("" if not rm.get("reused_from") else f" (={rm['reused_from']})"),
-            **tot, "active_bundle_loc": act_loc, "active_bundle_source": act_src,
-            "status_active_loc": _modularrsi_status_active_loc(mod_root, fls, excl),
-            "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+            **size,
             "tokens": None, "cost_usd": None,
             "score_train": None, "score_val": None, "score_test": rm.get("score_test"),
             "heldout_n_trials": rm.get("heldout_n_trials"), "reused_from": rm.get("reused_from"),
@@ -1708,14 +1726,17 @@ def summarize_rounds(
 ) -> dict[str, Any]:
     if not rounds:
         return {"framework": framework, "run_name": run_name, "rounds": [], "summary": {}}
-    r0, rl = rounds[0], rounds[-1]
+    # Rows without a harness of their own (loc_total None: R4 merge-error round, F4 no-candidate row) are skipped
+    # for every *_end value; the last row with a harness is the end.
+    real = [r for r in rounds if r.get("loc_total") is not None]
+    r0, rl = rounds[0], (real[-1] if real else rounds[-1])
     base_loc = max(r0.get("loc_total") or 1, 1)
     base_act = max(r0.get("active_bundle_loc") or base_loc, 1)
-    max_loc = max(r.get("loc_total", 0) for r in rounds)
-    steps = [r for r in rounds[1:] if (r.get("added", 0) or r.get("removed", 0) or r.get("edited", 0))]
-    tot_add = sum(r.get("added", 0) for r in rounds[1:])
-    tot_rem = sum(r.get("removed", 0) for r in rounds[1:])
-    tot_ed = sum(r.get("edited", 0) for r in rounds[1:])
+    max_loc = max((r["loc_total"] for r in real), default=0)
+    steps = [r for r in rounds[1:] if (r.get("added") or r.get("removed") or r.get("edited"))]
+    tot_add = sum(r.get("added") or 0 for r in rounds[1:])
+    tot_rem = sum(r.get("removed") or 0 for r in rounds[1:])
+    tot_ed = sum(r.get("edited") or 0 for r in rounds[1:])
     toks = [r["tokens"] for r in rounds if isinstance(r.get("tokens"), (int, float))]
     costs = [r["cost_usd"] for r in rounds if isinstance(r.get("cost_usd"), (int, float))]
     summary = {
@@ -1742,8 +1763,8 @@ def summarize_rounds(
         "total_removed": tot_rem,
         "total_edited": tot_ed,
         "add_del_ratio": round(tot_add / max(tot_rem, 1), 2),
-        "net_grow_steps": sum(1 for r in steps if r.get("net_delta", 0) > 0),
-        "net_shrink_steps": sum(1 for r in steps if r.get("net_delta", 0) < 0),
+        "net_grow_steps": sum(1 for r in steps if (r.get("net_delta") or 0) > 0),
+        "net_shrink_steps": sum(1 for r in steps if (r.get("net_delta") or 0) < 0),
         "active_steps": len(steps),
         "total_tokens": int(sum(toks)) if toks else None,
         "total_cost_usd": round(sum(costs), 4) if costs else None,

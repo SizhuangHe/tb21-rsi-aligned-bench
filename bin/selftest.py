@@ -1109,6 +1109,24 @@ def main() -> int:
         assert [r["round"] for r in mr_m_rows] == [0, 1, 2, 3, 4] and [r["score_test"] for r in mr_m_rows] == [0.1, 0.1, 0.1, 0.5, 0.5]
         assert mr_m_rows[2]["slot_gens"] == {"tools": "gen_2", "observation": "gen_1"} and mr_m_rows[4]["reused_from"] == "r003"
         assert mr_m_rows[3]["added"] == 1 and mr_m_rows[2]["archive_sources"] == ["snapshot"]
+        # R4: round r002 whose merge failed: size / LOC / diff None (not 0), r003 diffs against r001, *_end skip it
+        err_root = mr_work / "merged_with_error"
+        err_root.mkdir()
+        err_man = json.loads((ho_root / "rounds_manifest.json").read_text())
+        err_man["rounds"][2] = {**err_man["rounds"][2], "lib_dir": str(err_root / "libs" / "r002"), "sha256": None,
+                                "reused_from": None, "score_test": None, "error": "merge failed: MergeConflict: slot x"}
+        (err_root / "rounds_manifest.json").write_text(json.dumps(err_man))
+        err_rows = snapshot_collector.collect_modularrsi(err_root)
+        assert all(err_rows[2][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), err_rows[2]
+        r1_files = snapshot_collector.snapshot_directory(Path(err_man["rounds"][1]["lib_dir"]) / "gen_0" / "modules")[1]
+        r3_files = snapshot_collector.snapshot_directory(Path(err_man["rounds"][3]["lib_dir"]) / "gen_0" / "modules")[1]
+        assert (err_rows[3]["added"], err_rows[3]["removed"], err_rows[3]["edited"]) == snapshot_collector.diff_trees(r1_files, r3_files)
+        assert err_rows[3]["loc_total"] == mr_m_rows[3]["loc_total"] and err_rows[2]["heldout_error"].startswith("merge failed")
+        err_sum = snapshot_collector.summarize_rounds("modularrsi", "m_merged_err", err_rows[:3])["summary"]
+        assert err_sum["loc_end"] == err_rows[1]["loc_total"] and err_sum["active_end"] == err_rows[1]["active_bundle_loc"], err_sum
+        assert err_sum["tools_end"] == err_rows[1]["tools"] and err_sum["loc_max"] == max(r["loc_total"] for r in err_rows[:2])
+        assert err_sum["n_rounds"] == 2 and err_sum["total_added"] == err_rows[1]["added"]
+        payloads.append(snapshot_collector.summarize_rounds("modularrsi", "m_merged_err", err_rows))
 
         # 3b. Cross-file unimported_py_loc edge cases (KC-6)
         cf_files = {
@@ -1294,7 +1312,11 @@ def main() -> int:
         mr_csv = [r for r in csv_rows[1:] if r[0] == "modularrsi" and r[2] == "2"][0]
         assert mr_csv[3] == "13" and mr_csv[4] == "7" and mr_csv[16] == "4700" and mr_csv[18] == "0.75", f"CSV column alignment error: {mr_csv}"
 
+        # R4: a row without a harness keeps empty size / diff cells after the QR round trip (not 0)
+        err_csv = [r for r in csv_rows[1:] if r[1] == "m_merged_err" and r[2] == "2"][0]
+        assert err_csv[3:8] == ["", "", "", "", ""] and err_csv[-3:] != ["", "", ""], err_csv
         sc = render_photo_report.render_scorecard_txt(payloads)
+        assert any(ln.startswith("  2    N/A   N/A   N/A   N/A    N/A") for ln in sc.splitlines()), sc
         html_out = render_photo_report.render_photo_html(payloads, sc, chunks)
         assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out and "PHOTO 1 OF" in html_out
         assert "N/A" in sc  # unmeasured metrics display N/A instead of fabricated 0
