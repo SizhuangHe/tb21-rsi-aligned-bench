@@ -1049,11 +1049,12 @@ def main() -> int:
         assert mt({}, "gemini-4-hydrogen") is None and mt({"MODULARRSI_SOLVER_TEMPERATURE": "auto"}, "gpt-x") is None
         assert mt({"MODULARRSI_SOLVER_TEMPERATURE": "unset"}, "gemini-4-neon") == "unset"
         assert mt({"MODULARRSI_SOLVER_TEMPERATURE": "0.3"}, "claude-haiku-5-5") == "0.3"
-        try:
-            mt({"MODULARRSI_SOLVER_TEMPERATURE": "warm"}, "m")
-            raise AssertionError("bad MODULARRSI_SOLVER_TEMPERATURE must be refused")
-        except ValueError:
-            pass
+        for bad in ("warm", "nan", "inf", "-inf", "1e999"):  # nan / inf parse as floats but are no temperature
+            try:
+                mt({"MODULARRSI_SOLVER_TEMPERATURE": bad}, "m")
+                raise AssertionError(f"bad MODULARRSI_SOLVER_TEMPERATURE {bad!r} must be refused")
+            except ValueError:
+                pass
         hc_unset = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="unset")
         assert not any(a.startswith("temperature=") for a in hc_unset) and len(hc_unset) == len(hcmd) - 2
         hc_num = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="0.5")

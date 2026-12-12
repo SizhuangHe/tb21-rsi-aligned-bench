@@ -1632,9 +1632,11 @@ def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str
     if raw.lower() == "unset":
         return "unset"
     try:
-        float(raw)
+        ok = math.isfinite(float(raw))
     except ValueError:
-        raise ValueError(f"MODULARRSI_SOLVER_TEMPERATURE must be auto, unset or a number, got {raw!r}") from None
+        ok = False
+    if not ok:  # nan / inf parse as floats but are no temperature
+        raise ValueError(f"MODULARRSI_SOLVER_TEMPERATURE must be auto, unset or a finite number, got {raw!r}")
     return raw
 
 
