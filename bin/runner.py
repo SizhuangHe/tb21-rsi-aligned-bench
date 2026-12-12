@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime
 import json
 import math
 import os
@@ -1547,12 +1548,20 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
                     meta = json.loads(rj.read_text())
                     meta["n_search_tasks"] = m_train
                     rj.write_text(json.dumps(meta, indent=1) + "\n")
+        search_timed_out = {"v": False}
+
         def ahe_search() -> None:
-            run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
-                    cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+            try:
+                run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
+                        cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+            except Exception as err:
+                search_timed_out["v"] = "timed out" in str(err).lower()
+                raise
 
         def ahe_heldout() -> None:
             if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1" and (run_out / "run.json").exists():
+                if search_timed_out["v"]:
+                    ahe_mark_killed_loop(run_out)
                 ahe_stage_heldout_dir(run_out, tb_dir, views["heldout_ids"])
                 run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
                         cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
@@ -1561,6 +1570,38 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
     except Exception as err:
         _try_collect_partial("ahe", run_out, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
     return _collect_snapshot("ahe", run_out, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def ahe_mark_killed_loop(run_out: Path) -> bool:
+    """R2: ahe_evo.py posteval refuses without loop_exit.json (ahe_evo.py:454-457), which cmd_run writes only in its
+    finally block (409-415); the kit's MAX_RUN_SECONDS SIGTERM to the process group skips it. When loop.pid's
+    process is no longer alive and loop_exit.json is missing, write it with the upstream fields. Never while the
+    pid is alive. Returns True when written."""
+    ex, pid_fp = run_out / "loop_exit.json", run_out / "loop.pid"
+    if ex.exists() or not pid_fp.is_file():
+        return False
+    try:
+        pid = int(pid_fp.read_text().strip())
+    except ValueError:
+        return False
+    if _pid_alive(pid):
+        print(f"[ahe][warn] loop pid {pid} still alive; not writing {ex}")
+        return False
+    finished = datetime.datetime.now().astimezone().isoformat(timespec="seconds")  # same format as ahe_evo.now()
+    ex.write_text(json.dumps({"status": "killed", "finished": finished, "pid": pid, "start_iteration": 1,
+                              "killed_by": "rsi_kit MAX_RUN_SECONDS"}))
+    print(f"[ahe] wrote {ex} (loop pid {pid} was killed by the kit timeout)")
+    return True
 
 
 def ahe_stage_heldout_dir(run_out: Path, tb_dir: Path, heldout_ids: list[str]) -> None:

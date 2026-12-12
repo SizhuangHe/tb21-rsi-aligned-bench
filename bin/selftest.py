@@ -177,6 +177,66 @@ def main() -> int:
         runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])  # setting changed: old dir moved aside
         assert len(list((ahe_run / "tasks-heldout").iterdir())) == 30 and (ahe_run / "tasks-heldout.prev1").is_dir()
 
+        # R2: after a kit timeout, loop_exit.json is written only when loop.pid's process is gone (posteval needs it)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        ahe_k = tmp / "ahe_killed_run"
+        ahe_k.mkdir()
+        (ahe_k / "loop.pid").write_text(str(os.getpid()))  # alive -> never written
+        assert runner.ahe_mark_killed_loop(ahe_k) is False and not (ahe_k / "loop_exit.json").exists()
+        (ahe_k / "loop.pid").write_text(str(dead.pid))
+        assert runner.ahe_mark_killed_loop(ahe_k) is True
+        lx = json.loads((ahe_k / "loop_exit.json").read_text())
+        assert {k: lx[k] for k in ("status", "pid", "start_iteration", "killed_by")} == {
+            "status": "killed", "pid": dead.pid, "start_iteration": 1, "killed_by": "rsi_kit MAX_RUN_SECONDS"}, lx
+        import datetime as _dt
+        assert _dt.datetime.fromisoformat(lx["finished"]).tzinfo is not None and "." not in lx["finished"]
+        assert runner.ahe_mark_killed_loop(ahe_k) is False  # existing file is kept
+        # run_ahe: search timed out -> loop_exit.json exists before posteval; a search error without timeout -> not written
+        ahe_e2e_evo = tmp / "ahe_e2e_evo"
+        ahe_e2e_evo.mkdir()
+        (ahe_e2e_evo / "ahe_evo.py").write_text("")
+        ahe_e2e_wr = tmp / "ahe_e2e_wr"
+        ahe_e2e_views = {"m_train": 57, "k_search": 1, "k_heldout": 2, "n_heldout": 30, "heldout_ids": split_data["heldout"],
+                         "train_ids": split_data["train"]}
+        ahe_seen: dict[str, object] = {}
+
+        def ahe_e2e_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            rd = Path(cmd[cmd.index("--run-dir") + 1])
+            if cmd[2] == "prepare":
+                rd.mkdir(parents=True, exist_ok=True)
+                (rd / "run.json").write_text(json.dumps({"heldout_k": 2}))
+            elif cmd[2] == "run":
+                (rd / "loop.pid").write_text(str(dead.pid))
+                raise RuntimeError(ahe_seen["search_err"])
+            elif cmd[2] == "posteval":
+                ahe_seen["loop_exit_at_posteval"] = (rd / "loop_exit.json").exists()
+            return (0, "") if capture_output else 0
+
+        def ahe_e2e_partial(framework, run_dir, run_name, out_dir, proposer_model, solver_model, err, extra_args=None):
+            raise runner.PartialRunError(str(err), snapshot_path=None, timed_out="timed out" in str(err).lower())
+        ahe_e2e_cfg = {"WORK_ROOT": str(ahe_e2e_wr), "AHE_EVO_RUN_DIR": str(ahe_e2e_evo), "TB21_TASKS_DIR": str(tb_mock),
+                       "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
+        ahe_e2e_spec = runner.parse_model_specs(ahe_e2e_cfg, "claude-haiku-5-5")[0]
+
+        def run_ahe_e2e(search_err: str) -> None:
+            ahe_seen.clear()
+            ahe_seen["search_err"] = search_err
+            saved_a = (runner.run_cmd, runner._try_collect_partial, runner._resolve_tb21_views, runner.shutil.which)
+            runner.run_cmd, runner._try_collect_partial = ahe_e2e_run_cmd, ahe_e2e_partial
+            runner._resolve_tb21_views, runner.shutil.which = (lambda cfg, wr: ahe_e2e_views), (lambda *a, **k: "/usr/bin/x")
+            try:
+                runner.run_ahe(ahe_e2e_cfg, 1, ahe_e2e_spec, tmp / "ahe_e2e_snap")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError:
+                pass
+            finally:
+                runner.run_cmd, runner._try_collect_partial, runner._resolve_tb21_views, runner.shutil.which = saved_a
+        run_ahe_e2e("Command failed (rc=1): ahe_evo.py run")
+        assert ahe_seen.get("loop_exit_at_posteval") is False, ahe_seen
+        run_ahe_e2e("Command timed out after 5s: ahe_evo.py run")
+        assert ahe_seen.get("loop_exit_at_posteval") is True, ahe_seen
+
         # D1: generated PluginRSI config = upstream configs/terminal_bench.yaml search settings + iterations 20
         up_yaml = (runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "configs" / "terminal_bench.yaml").read_text()
         def _yv(key: str) -> str:
