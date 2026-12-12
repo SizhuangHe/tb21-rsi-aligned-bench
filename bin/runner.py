@@ -1595,6 +1595,22 @@ Path(sys.argv[2]).write_text(json.dumps(out, indent=1))
 """
 
 
+def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str | None:
+    """MODULARRSI_SOLVER_TEMPERATURE (S3). Claude 5 rejects any temperature (HTTP 400), and upstream ModularRSI sends
+    temperature 0.0 to the solver. 'auto' (default) = 'unset' for a claude-* solver, else None (env not set: upstream
+    value); 'unset' = send none; a number = that value. The bundled task_runner.py reads HARBOR_SOLVER_TEMPERATURE."""
+    raw = (cfg.get("MODULARRSI_SOLVER_TEMPERATURE", "auto") or "auto").strip()
+    if raw.lower() == "auto":
+        return "unset" if strip_provider_prefix(solver_model).lower().startswith("claude-") else None
+    if raw.lower() == "unset":
+        return "unset"
+    try:
+        float(raw)
+    except ValueError:
+        raise ValueError(f"MODULARRSI_SOLVER_TEMPERATURE must be auto, unset or a number, got {raw!r}") from None
+    return raw
+
+
 def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any], spec: ModelSpec, iters: int,
                            slot_roots: dict[str, Path], watch_roots: dict[str, Path], py: str, env: dict[str, str]) -> Path:
     """D2: held-out (30 tasks x HELDOUT_TRIALS) of the merged per-round ModularRSI library, r = 0..iters (+ final).
@@ -1630,6 +1646,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
     ho_env["PYTHONDONTWRITEBYTECODE"] = "1"
     ho_env.setdefault("HARBOR_MODEL_INFO", mrr.EVALUATE_SH_MODEL_INFO)
     ho_env["PATH"] = f"{Path(py).parent}{os.pathsep}{ho_env.get('PATH', '')}"
+    solver_temp = modularrsi_solver_temperature(cfg, spec.proposer_model)
     fp = out_root / "rounds_manifest.json"
     if fp.is_file():
         fp.rename(out_root / f"rounds_manifest.prev_{stamp}.json")
@@ -1676,7 +1693,8 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
                 sc = None
             if sc is None:
                 cmd = mrr.harbor_heldout_cmd(py, views["heldout_tasks_dir"], env["MODEL"], env["API_BASE"], conc, k_h,
-                                             jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"])
+                                             jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"],
+                                             temperature=solver_temp if solver_temp is not None else "0")
                 n_run += 1
                 try:
                     run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
@@ -1725,6 +1743,12 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     env["HARBOR_EVO_API_KEY"] = p_key
     env["OPENAI_API_KEY"] = p_key
     env["ENVIRONMENT"] = "docker"
+    solver_temp = modularrsi_solver_temperature(cfg, spec.proposer_model)
+    if solver_temp is not None:
+        env["HARBOR_SOLVER_TEMPERATURE"] = solver_temp
+        print(f"[modularrsi] solver temperature: {solver_temp} (MODULARRSI_SOLVER_TEMPERATURE)")
+    else:
+        env.pop("HARBOR_SOLVER_TEMPERATURE", None)
 
     slot_roots: dict[str, Path] = {}
     watch_roots: dict[str, Path] = {}

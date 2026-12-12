@@ -337,10 +337,13 @@ EVALUATE_SH_MODEL_INFO = ('{"max_input_tokens":176000,"max_output_tokens":16000,
 
 
 def harbor_heldout_cmd(python_bin: str, tasks_dir: Path, model: str, api_base: str, n_concurrent: int, n_attempts: int,
-                       jobs_dir: Path, job_name: str, modules_root: Path, model_info: str = EVALUATE_SH_MODEL_INFO) -> list[str]:
+                       jobs_dir: Path, job_name: str, modules_root: Path, model_info: str = EVALUATE_SH_MODEL_INFO,
+                       temperature: str = "0") -> list[str]:
     """evaluate.sh always passes -d <dataset>; a local task dir needs -p (harbor cli/jobs.py:799-808, 1167-1191).
     Defaults as in evaluate.sh:23-36: max_turns 200, temperature 0, llm_dynamic composer with scope 'all',
-    locked_module_type tools. The API key is read from env (HARBOR_EVO_API_KEY / OPENAI_API_KEY), never argv."""
+    locked_module_type tools. temperature 'unset' = no temperature argument (the agent then sends none; Claude 5
+    rejects any temperature). The API key is read from env (HARBOR_EVO_API_KEY / OPENAI_API_KEY), never argv."""
+    temp_ak = [] if str(temperature).lower() == "unset" else ["--ak", f"temperature={temperature}"]
     return [
         python_bin, "-m", "harbor.cli.main", "run", "--yes",
         "-p", str(tasks_dir),
@@ -355,7 +358,7 @@ def harbor_heldout_cmd(python_bin: str, tasks_dir: Path, model: str, api_base: s
         "--ak", f"api_base={api_base}",
         "--ak", "max_turns=200",
         "--ak", f"model_info={model_info}",
-        "--ak", "temperature=0",
+        *temp_ak,
         "--ak", "locked_module_type=tools",
         "--ak", "composer_scope=all",
         "--ak", "composer_name=llm_dynamic",

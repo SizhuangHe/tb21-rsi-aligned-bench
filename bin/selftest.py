@@ -875,6 +875,21 @@ def main() -> int:
         assert hcmd[hcmd.index("-p") + 1] == "/h" and hcmd[hcmd.index("-k") + 1] == "3" and "-d" not in hcmd
         assert {"composer_scope=all", "composer_name=llm_dynamic", "locked_module_type=tools", "max_turns=200", "temperature=0",
                 "modules_root=/lib/gen_0/modules", "api_base=http://gw"} <= set(hcmd[i + 1] for i, a in enumerate(hcmd) if a == "--ak")
+        # S3: MODULARRSI_SOLVER_TEMPERATURE auto = unset for claude-* (Claude 5 rejects any temperature), else upstream
+        mt = runner.modularrsi_solver_temperature
+        assert mt({}, "claude-haiku-5-5") == "unset" and mt({}, "anthropic/claude-sonnet-5-5") == "unset"
+        assert mt({}, "gemini-4-hydrogen") is None and mt({"MODULARRSI_SOLVER_TEMPERATURE": "auto"}, "gpt-x") is None
+        assert mt({"MODULARRSI_SOLVER_TEMPERATURE": "unset"}, "gemini-4-neon") == "unset"
+        assert mt({"MODULARRSI_SOLVER_TEMPERATURE": "0.3"}, "claude-haiku-5-5") == "0.3"
+        try:
+            mt({"MODULARRSI_SOLVER_TEMPERATURE": "warm"}, "m")
+            raise AssertionError("bad MODULARRSI_SOLVER_TEMPERATURE must be refused")
+        except ValueError:
+            pass
+        hc_unset = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="unset")
+        assert not any(a.startswith("temperature=") for a in hc_unset) and len(hc_unset) == len(hcmd) - 2
+        hc_num = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="0.5")
+        assert "temperature=0.5" in hc_num and "temperature=0" not in hc_num
 
         # Held-out driver with run_cmd replaced (no venv, no Docker): runs harbor only for non-reused rounds,
         # reuses finished jobs of identical libraries on a re-run, and the collector reads the manifest
@@ -910,6 +925,19 @@ def main() -> int:
             ho_man = json.loads((ho_root / "rounds_manifest.json").read_text())
             assert [m["score_test"] for m in ho_man["rounds"]] == [0.1, 0.1, 0.1, 0.5, 0.5] and ho_man["rounds"][4]["reused_from"] == "r003"
             assert ho_man["rounds"][3]["heldout_n_trials"] == 90 and ho_man["rounds"][1]["smoke"] == {"passed": True, "failures": []}
+            # S3: a claude-* model's held-out harbor command carries no temperature
+            temp_cmds: list[list[str]] = []
+            def fake_capture_run_cmd(cmd, **kw):
+                if "harbor.cli.main" in cmd:
+                    temp_cmds.append(list(cmd))
+                return fake_run_cmd(cmd, **kw)
+            runner.run_cmd = fake_capture_run_cmd
+            ho_spec_c = runner.ModelSpec(raw="claude-haiku-5-5", slug="claude-haiku-5-5", proposer_model="claude-haiku-5-5",
+                                         proposer_provider="custom", solver_model="claude-haiku-5-5", solver_provider="custom")
+            runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec_c, 4, slot_roots, {"tools": TW, "observation": OW},
+                                          str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            assert temp_cmds and not any(a.startswith("temperature=") for c in temp_cmds for a in c), temp_cmds[:1]
+            runner.run_cmd = fake_run_cmd
             harbor_calls.clear()
             time.sleep(1.1)  # new libs_<timestamp> dir
             runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},
