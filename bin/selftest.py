@@ -1130,6 +1130,46 @@ def main() -> int:
         assert [r["round"] for r in mr_m_rows] == [0, 1, 2, 3, 4] and [r["score_test"] for r in mr_m_rows] == [0.1, 0.1, 0.1, 0.5, 0.5]
         assert mr_m_rows[2]["slot_gens"] == {"tools": "gen_2", "observation": "gen_1"} and mr_m_rows[4]["reused_from"] == "r003"
         assert mr_m_rows[3]["added"] == 1 and mr_m_rows[2]["archive_sources"] == ["snapshot"]
+        # R8: a timed-out slot no longer stops the others; held-out runs over what exists, then PartialRunError
+        r8_wr = tmp / "mr_r8_wr"
+        (r8_wr / "repos" / "modularrsi").mkdir(parents=True)
+        r8_cfg = {"WORK_ROOT": str(r8_wr), "MODULARRSI_MODULE": "tools,observation", "MODULARRSI_WATCH_POLL": "0.2",
+                  "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
+        r8_spec = runner.parse_model_specs(r8_cfg, "claude-haiku-5-5")[0]
+        r8_views = {**ho_views, "k_search": 1, "modularrsi_support_dir": r8_wr / "support"}
+        r8_evolve: list[tuple[str, str | None]] = []
+
+        def r8_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if cmd == ["bash", "scripts/evolve.sh"]:
+                slot = env["LOCKED_MODULE"]
+                r8_evolve.append((slot, env.get("HARBOR_SOLVER_TEMPERATURE")))
+                shutil.copytree({"tools": T, "observation": O}[slot], Path(env["ARCHIVE_ROOT"]), dirs_exist_ok=True)
+                if slot == "tools":
+                    raise RuntimeError("Command timed out after 5s: bash scripts/evolve.sh")
+                return 0
+            if "snapshot_collector.py" in " ".join(cmd):
+                return real_run_cmd(cmd, cwd=cwd, env=env, check=check, timeout=timeout, capture_output=capture_output)
+            return fake_run_cmd(cmd, cwd=cwd, env=env, check=check, timeout=timeout, capture_output=capture_output)
+        saved_r8 = (runner.run_cmd, runner._resolve_tb21_views, runner.shutil.which)
+        runner.run_cmd, runner._resolve_tb21_views = r8_run_cmd, (lambda cfg, wr: r8_views)
+        runner.shutil.which = lambda *a, **k: "/usr/bin/x"
+        try:
+            try:
+                runner.run_modularrsi(r8_cfg, 4, r8_spec, r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError as pe:
+                r8_err = pe
+        finally:
+            runner.run_cmd, runner._resolve_tb21_views, runner.shutil.which = saved_r8
+        assert [sl for sl, _ in r8_evolve] == ["tools", "observation"], r8_evolve
+        assert r8_err.timed_out and "slot tools" in str(r8_err), r8_err
+        assert r8_err.snapshot_path == r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5__merged" / "rounds.json" and r8_err.snapshot_path.is_file()
+        r8_man = json.loads(next((r8_wr / "modularrsi_heldout").glob("*/rounds_manifest.json")).read_text())
+        assert sorted(r8_man["slots"]) == ["observation", "tools"] and [m["score_test"] for m in r8_man["rounds"]] == [0.1, 0.1, 0.1, 0.5, 0.5]
+        assert (r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5__observation" / "rounds.json").is_file()
+        # S3: evolve.sh of a claude-* model gets HARBOR_SOLVER_TEMPERATURE=unset
+        assert {t for _, t in r8_evolve} == {"unset"}, r8_evolve
+
         # R4: round r002 whose merge failed: size / LOC / diff None (not 0), r003 diffs against r001, *_end skip it
         err_root = mr_work / "merged_with_error"
         err_root.mkdir()

@@ -841,14 +841,22 @@ def _try_collect_partial(
     err: Exception,
     extra_args: list[str] | None = None,
 ) -> None:
-    snap_path: Path | None = None
+    snap_path = _collect_partial_snapshot(framework, run_dir, run_name, out_dir, proposer_model, solver_model, extra_args)
+    raise PartialRunError(str(err), snapshot_path=snap_path, timed_out="timed out" in str(err).lower()) from err
+
+
+def _collect_partial_snapshot(framework: str, run_dir: Path, run_name: str, out_dir: Path, proposer_model: str,
+                              solver_model: str, extra_args: list[str] | None = None) -> Path | None:
+    """Snapshot of what a failed or timed-out run left on disk, or None when nothing is collectable."""
     try:
         if run_dir.exists():
-            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model, extra_args=extra_args)
-            print(f"[partial] Saved partial snapshot before abort -> {snap_path}")
+            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model,
+                                          solver_model=solver_model, extra_args=extra_args)
+            print(f"[partial] Saved partial snapshot -> {snap_path}")
+            return snap_path
     except Exception as snap_err:
         print(f"[partial] No collectable rounds yet for {framework}/{run_name}: {snap_err}")
-    raise PartialRunError(str(err), snapshot_path=snap_path, timed_out="timed out" in str(err).lower()) from err
+    return None
 
 
 def _collect_snapshot(
@@ -1771,6 +1779,7 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     slot_roots: dict[str, Path] = {}
     watch_roots: dict[str, Path] = {}
     last_snap: Path | None = None
+    slot_errors: list[tuple[str, Exception]] = []
     for locked_mod, slot_snap_dir in slot_dirs:
         run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
         arch_root = wr / "modularrsi_out" / run_name
@@ -1821,26 +1830,43 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
         finally:
             _stop_pid(watcher)  # its SIGTERM handler takes a last snapshot pass before exiting
         if slot_err is not None:
-            _try_collect_partial("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model, spec.proposer_model, slot_err)
+            # R8: keep going with the other slots; the held-out step below uses what this slot left on disk
+            print(f"[modularrsi][error] slot {locked_mod}: {slot_err}; continuing with the remaining slots")
+            slot_errors.append((locked_mod, slot_err))
+            last_snap = _collect_partial_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model,
+                                                  spec.proposer_model) or last_snap
+            continue
         last_snap = _collect_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
-    assert last_snap is not None
+    slot_msg = "; ".join(f"slot {s_}: {e}" for s_, e in slot_errors)
+    slot_timed_out = any("timed out" in str(e).lower() for _, e in slot_errors)
     if cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1":
         merged_snap = modularrsi_merged_snap_dir(snap_dir)
+        # A failed slot contributes the gens it promoted and its timeline as far as progress.json goes; a slot that
+        # left no gen_0 has nothing to merge.
+        ho_slots = {s_: r for s_, r in slot_roots.items() if (r / "gen_0" / "modules").is_dir()}
+        if len(ho_slots) < len(slot_roots):
+            print(f"[modularrsi][note] held-out leaves out slot(s) without gen_0/modules: {sorted(set(slot_roots) - set(ho_slots))}")
         # The slot snapshots above already exist: a held-out failure ends as partial_error (cost still counted from
         # them), never as a failed run without snapshot.
         try:
-            ho_root = run_modularrsi_heldout(cfg, wr, views, spec, iters, slot_roots, watch_roots, py, env)
+            if not ho_slots:
+                raise RuntimeError("no slot has gen_0/modules")
+            ho_root = run_modularrsi_heldout(cfg, wr, views, spec, iters, ho_slots, {s_: watch_roots[s_] for s_ in ho_slots}, py, env)
         except Exception as err:
-            raise PartialRunError(f"modularrsi held-out failed: {err}", snapshot_path=last_snap,
-                                  timed_out="timed out" in str(err).lower()) from err
+            raise PartialRunError("; ".join(x for x in (slot_msg, f"modularrsi held-out failed: {err}") if x), snapshot_path=last_snap,
+                                  timed_out=slot_timed_out or "timed out" in str(err).lower()) from err
         merged_fp = _collect_snapshot("modularrsi", ho_root, f"{spec.slug}_merged_tb21_m{m_train}_{iters}r", merged_snap,
                                       proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
         bad = [(m["label"], m.get("error") or m.get("heldout_error")) for m in
                json.loads((ho_root / "rounds_manifest.json").read_text()).get("rounds", []) if m.get("error") or m.get("heldout_error")]
-        if bad:
-            raise PartialRunError(f"modularrsi held-out: {len(bad)} round(s) with errors: {bad[:3]}", snapshot_path=merged_fp,
-                                  timed_out=any("timed out" in str(e).lower() for _, e in bad))
+        if slot_errors or bad:
+            msg = "; ".join(x for x in (slot_msg, f"modularrsi held-out: {len(bad)} round(s) with errors: {bad[:3]}" if bad else "") if x)
+            raise PartialRunError(msg, snapshot_path=merged_fp,
+                                  timed_out=slot_timed_out or any("timed out" in str(e).lower() for _, e in bad))
         last_snap = merged_fp
+    elif slot_errors:
+        raise PartialRunError(slot_msg, snapshot_path=last_snap, timed_out=slot_timed_out)
+    assert last_snap is not None
     return last_snap
 
 
