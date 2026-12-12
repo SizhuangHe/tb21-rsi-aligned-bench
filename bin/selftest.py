@@ -402,6 +402,11 @@ def main() -> int:
         hsc = runner.score_harbor_trials(hj)
         assert hsc == {"avg_pass_rate": round((2 / 3 + 0) / 2, 4), "n_tasks": 2, "n_trials": 4, "n_no_reward": 1,
                        "tokens": 440, "cost_usd": None}, hsc
+        # Expected task list x k: a task with no trial dir and a task with fewer trials than k count as 0 (killed trials)
+        hsc2 = runner.score_harbor_trials(hj, ["task-a", "task-b-with-a-long-name-cut-at-32", "task-c"], 3)
+        assert hsc2["n_missing"] == 2 + 3 and hsc2["n_tasks"] == 3 and hsc2["n_trials"] == 4 and hsc2["n_no_reward"] == 1, hsc2
+        assert hsc2["avg_pass_rate"] == round((2 / 3 + 0 + 0) / 3, 4), hsc2
+        assert runner.score_harbor_trials(hj, ["task-a"], 3)["n_missing"] == 0
         # Collector: one row per iteration (highest-val candidate) with every candidate's held-out score attached
         mh_c = tmp / "mh_cands"
         (mh_c / "agents").mkdir(parents=True)
@@ -707,7 +712,7 @@ def main() -> int:
 
         runner.run_cmd = fake_run_cmd
         try:
-            ho_views = {"k_heldout": 3, "n_heldout": 30, "m_train": 57, "heldout_tasks_dir": mr_work / "heldout_tasks"}
+            ho_views = {"k_heldout": 3, "n_heldout": 30, "heldout_ids": [f"h{i}" for i in range(30)], "m_train": 57, "heldout_tasks_dir": mr_work / "heldout_tasks"}
             ho_spec = runner.ModelSpec(raw="m", slug="m", proposer_model="m", proposer_provider="custom", solver_model="m", solver_provider="custom")
             ho_env = {"MODEL": "openai/m", "API_BASE": "http://gw", "PATH": os.environ.get("PATH", "")}
             ho_root = runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},

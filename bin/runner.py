@@ -950,9 +950,14 @@ def mh_rewritten_later(log_dir: Path, label: str, round_no: int) -> list[int]:
     return sorted(out)
 
 
-def score_harbor_trials(job_dir: Path) -> dict[str, Any] | None:
+def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, k: int = 1) -> dict[str, Any] | None:
     """Score a harbor job dir: per task, reward >= 1.0 -> 1 else 0 (missing reward = 0); mean over tasks of the
-    per-task mean over attempts. Trial result.json files are the ones with verifier_result / agent_result; tasks are
+    per-task mean over attempts.
+
+    With `expected_tasks` (the held-out ids) and `k` trials per task, the mean is over exactly those tasks and each
+    task is padded with 0 up to k trials: a killed trial without result.json counts as 0, not as absent
+    (`n_missing` = padded trials; ids outside the list are ignored). Still None when the dir has no trial at all.
+    Trial result.json files are the ones with verifier_result / agent_result; tasks are
     grouped by the task_name field (trial dir names are cut at 32 chars). Also sums agent_result tokens / cost."""
     if not job_dir.is_dir():
         return None
@@ -986,14 +991,27 @@ def score_harbor_trials(job_dir: Path) -> dict[str, Any] | None:
                 has_cost = True
     if not rews:
         return None
-    return {
+    n_found = sum(len(v) for v in rews.values())
+    n_missing = 0
+    if expected_tasks:
+        scored: dict[str, list[float]] = {}
+        for t in expected_tasks:
+            got = list(rews.get(t, []))
+            pad = max(0, k - len(got))
+            n_missing += pad
+            scored[t] = got + [0.0] * pad
+        rews = scored
+    out = {
         "avg_pass_rate": round(sum(sum(v) / len(v) for v in rews.values()) / len(rews), 4),
         "n_tasks": len(rews),
-        "n_trials": sum(len(v) for v in rews.values()),
+        "n_trials": n_found,
         "n_no_reward": n_no_reward,
         "tokens": tok if has_tok else None,
         "cost_usd": round(cost, 5) if has_cost else None,
     }
+    if expected_tasks:
+        out["n_missing"] = n_missing
+    return out
 
 
 MH_KEEP_AGENT_FILES = {"__pycache__", "__init__.py", "baseline_kira.py", "baseline_terminus2.py"}
@@ -1147,7 +1165,7 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
                      "--job-name", jname, "--jobs-dir", str(ho_jobs_dir)],
                     cwd=tb2, env=ho_env, timeout=timeout_s, check=False,
                 )
-                sc = score_harbor_trials(ho_jobs_dir / jname)
+                sc = score_harbor_trials(ho_jobs_dir / jname, views["heldout_ids"], views["k_heldout"])
                 if sc:
                     ho_summary[label] = {
                         **sc, "k_heldout": views["k_heldout"], "round": tgt["round"], "import_path": imp_path,
@@ -1507,7 +1525,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
         if man["reused_from"]:
             src = by_label[man["reused_from"]]
             man.update({k: src.get(k) for k in ("score_test", "heldout_job", "heldout_n_trials", "heldout_n_no_reward",
-                                                "heldout_tokens", "heldout_error")})
+                                                "heldout_n_missing", "heldout_tokens", "heldout_error")})
             by_label[man["label"]] = man
             write_manifest()
             continue
@@ -1521,7 +1539,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
                 jname = base if n_try == 1 else f"{base}_try{n_try}"
                 if not (jobs_dir / jname).exists():
                     break
-                sc = score_harbor_trials(jobs_dir / jname)
+                sc = score_harbor_trials(jobs_dir / jname, views["heldout_ids"], k_h)
                 if sc and sc["n_trials"] >= expected:
                     print(f"[modularrsi] held-out {man['label']}: reuse finished job {jobs_dir / jname}")
                     break
@@ -1533,13 +1551,13 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
                 try:
                     run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
                 finally:
-                    sc = score_harbor_trials(jobs_dir / jname)  # trials finished before a timeout still count
+                    sc = score_harbor_trials(jobs_dir / jname, views["heldout_ids"], k_h)  # trials finished before a timeout still count
         except Exception as err:
             round_err = f"{type(err).__name__}: {err}"
             print(f"[modularrsi][error] held-out {man['label']}: {round_err}")
         man.update({"score_test": sc["avg_pass_rate"] if sc else None, "heldout_job": str(jobs_dir / jname),
                     "heldout_n_trials": sc["n_trials"] if sc else 0, "heldout_n_no_reward": sc["n_no_reward"] if sc else None,
-                    "heldout_tokens": sc["tokens"] if sc else None, "heldout_error": round_err})
+                    "heldout_n_missing": sc.get("n_missing") if sc else None, "heldout_tokens": sc["tokens"] if sc else None, "heldout_error": round_err})
         (lib / "MANIFEST.json").write_text(json.dumps(man, indent=1))
         by_label[man["label"]] = man
         write_manifest()
