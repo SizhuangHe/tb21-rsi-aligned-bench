@@ -806,10 +806,12 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
                     if src_sub.is_dir() and not dst_sub.exists():
                         print(f"[offline] Staging {sub_nm} -> {dst_sub}")
                         shutil.copytree(src_sub, dst_sub)
-                # The container install template has no local state: refresh it so a reused work dir gets new pins.
-                tpl = bundle / "ahe_local_docker" / "ahe-evo-run" / "install_nexau_evo.sh.j2"
-                if tpl.is_file() and (repos_dir / "ahe-evo-run").is_dir():
-                    shutil.copy2(tpl, repos_dir / "ahe-evo-run" / tpl.name)
+                # ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
+                # gets the current ahe_evo.py and install_nexau_evo.sh.j2.
+                evo_src = bundle / "ahe_local_docker" / "ahe-evo-run"
+                if evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
+                    shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
             evo_dir = repos_dir / "ahe-evo-run"
             if evo_dir.is_dir():
                 py = ensure_venv(evo_dir / ".venv")
@@ -1363,6 +1365,20 @@ def pluginrsi_cleanup_compose_projects(eval_roots: list[Path]) -> int:
     return len(hits)
 
 
+def pluginrsi_chat_json_mode(cfg: dict[str, str], proposer_model: str) -> str | None:
+    """PLUGINRSI_CHAT_JSON_MODE -> upstream proposer.agent.chat_json_mode. Upstream's json_proposer sends
+    response_format {"type": "json_object"}; Anthropic's OpenAI-compatible endpoint accepts only json_schema (HTTP 400,
+    smoke 5: every proposal failed). Upstream's knob for such providers is `prompt` (the JSON-object rule goes into a
+    system message; .claude/skills/pluginrsi-reproduce/reference.md). auto (default) = prompt for a claude-* proposer,
+    else upstream's value (None = unchanged); native / prompt force it."""
+    raw = (cfg.get("PLUGINRSI_CHAT_JSON_MODE", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return "prompt" if strip_provider_prefix(proposer_model).lower().startswith("claude-") else None
+    if raw in ("native", "prompt"):
+        return raw
+    raise ValueError(f"PLUGINRSI_CHAT_JSON_MODE must be auto, native or prompt, got {raw!r}")
+
+
 def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     """Apply the kit's overrides to the upstream configs/terminal_bench.yaml dict, in place (decision D1, 2026-12-12).
 
@@ -1413,6 +1429,8 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
         bo["worker_python"] = p["worker_python"]
     d["solver"]["model"] = p["solver_model"]
     d["proposer"]["agent"]["model"] = p["proposer_model"]
+    if p.get("proposer_chat_json_mode"):
+        d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
     planned = pluginrsi_planned_rollouts(d, p["n_train_rows"], p["n_heldout_rows"])
     se["max_task_rollouts"] = planned * (1 + int(ev.get("infra_retry_attempts") or 0))
     return planned
@@ -1460,7 +1478,10 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         "iters": iters, "train_jsonl": str(views["pluginrsi_train_jsonl"]),
         "heldout_jsonl": str(views["pluginrsi_heldout_jsonl"]), "concurrency": conc,
         "solver_model": spec.solver_model, "proposer_model": spec.proposer_model, "worker_python": py,
+        "proposer_chat_json_mode": pluginrsi_chat_json_mode(cfg, spec.proposer_model),
     }
+    if d1_params["proposer_chat_json_mode"]:
+        print(f"[pluginrsi] proposer chat_json_mode: {d1_params['proposer_chat_json_mode']} (PLUGINRSI_CHAT_JSON_MODE)")
     patch_code = f"""
 import json, sys
 import yaml

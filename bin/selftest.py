@@ -340,6 +340,22 @@ def main() -> int:
         runner.apply_pluginrsi_d1(wp2, {**_pr_params(57), "worker_python": "/w/x"})
         assert wp2["evaluation"]["benchmark_options"]["worker_python"] == "/opt/py"
         assert '"-e", ".[harbor]"' in Path(runner.__file__).read_text()
+        # PluginRSI proposer JSON mode: prompt for a claude-* proposer (endpoint rejects json_object), else upstream
+        assert runner.pluginrsi_chat_json_mode({}, "claude-haiku-5-5") == "prompt"
+        assert runner.pluginrsi_chat_json_mode({}, "openai/claude-opus-5-5") == "prompt"
+        assert runner.pluginrsi_chat_json_mode({}, "deepseek-v4-flash") is None
+        assert runner.pluginrsi_chat_json_mode({"PLUGINRSI_CHAT_JSON_MODE": "native"}, "claude-haiku-5-5") == "native"
+        try:
+            runner.pluginrsi_chat_json_mode({"PLUGINRSI_CHAT_JSON_MODE": "json"}, "m")
+            raise AssertionError("bad PLUGINRSI_CHAT_JSON_MODE must be refused")
+        except ValueError:
+            pass
+        cj = copy.deepcopy(pr_d_up)
+        runner.apply_pluginrsi_d1(cj, {**_pr_params(57), "proposer_chat_json_mode": "prompt"})
+        assert cj["proposer"]["agent"]["chat_json_mode"] == "prompt" and "chat_json_mode" not in cj["solver"]
+        cj2 = copy.deepcopy(pr_d_up)
+        runner.apply_pluginrsi_d1(cj2, {**_pr_params(57), "proposer_chat_json_mode": None})
+        assert "chat_json_mode" not in cj2["proposer"]["agent"]
         # per-trial compose project: the adapter (loaded with a stub harbor) and runner.pluginrsi_compose_project
         # give the same project name; cleanup removes only containers of this run's attempts
         import importlib.util, types
@@ -486,6 +502,17 @@ def main() -> int:
         assert not runner.ahe_drop_sampling({}, "deepseek-v4-flash", ev_key)
         compile(runner.AHE_PROPOSER_SAMPLING_CODE, "ahe_proposer_sampling", "exec")
         assert "ahe_apply_proposer_sampling(py, run_out / \"config.yaml\"" in Path(runner.__file__).read_text()
+        # AHE adapter llm_patch (ahe_evo.py build_config): effort as reasoning_effort on chat completions (no
+        # `reasoning` argument there), upstream's reasoning dict otherwise. Run the real nested function via ast.
+        import ast
+        evo_src = (runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "ahe-evo-run" / "ahe_evo.py").read_text()
+        bc = next(n for n in ast.walk(ast.parse(evo_src)) if isinstance(n, ast.FunctionDef) and n.name == "build_config")
+        lp = next(n for n in bc.body if isinstance(n, ast.FunctionDef) and n.name == "llm_patch")
+        lp_ns: dict = {}
+        exec(compile(ast.Module(body=[lp], type_ignores=[]), "llm_patch", "exec"), lp_ns)
+        assert lp_ns["llm_patch"]("openai_chat_completion", "high") == {"stream": True, "api_type": "openai_chat_completion", "reasoning_effort": "high"}
+        assert lp_ns["llm_patch"]("openai_responses", "xhigh") == {"stream": True, "api_type": "openai_responses", "reasoning": {"effort": "xhigh", "summary": "detailed"}}
+        assert lp_ns["llm_patch"]("openai_chat_completion", "", {"model": "x"}) == {"stream": True, "api_type": "openai_chat_completion", "model": "x"}
         # AHE daytona pin = the versions in harbor-ljh's uv.lock
         ljh_lock = tomllib.loads((runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "harbor-ljh" / "uv.lock").read_text())
         locked = {pk["name"]: pk["version"] for pk in ljh_lock["package"] if pk["name"].startswith("daytona")}
