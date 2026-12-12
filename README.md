@@ -54,6 +54,7 @@ The upstream sources and the TB2.1 tasks are in this repo, so `download` does no
 - AHE proposer temperature: the evolve agent sends 0.7 and the ADB debugger agent sends 0.4. `AHE_EVOLVE_DROP_SAMPLING=auto` (default) removes both for a `claude-*` proposer. `1` or `0` overrides.
 - AHE effort: with `AHE_API_TYPE=openai_chat_completion` (default) `SOLVER_EFFORT` / `EVOLVE_EFFORT` are sent as `reasoning_effort`; Chat Completions has no `reasoning` argument. With `openai_responses` they are sent as upstream's `reasoning: {effort}`.
 - PluginRSI JSON mode: upstream's proposer asks for `response_format: json_object`, which Anthropic's OpenAI-compatible endpoint rejects. `PLUGINRSI_CHAT_JSON_MODE=auto` (default) sets upstream's `chat_json_mode: prompt` for a `claude-*` proposer. `native` or `prompt` overrides.
+- AHE target pass rate: AHE stops before its evolve step once the search pass rate reaches upstream's 0.95. `AHE_TARGET_PASS_RATE` (empty = upstream) can set it; smoke tests whose few tasks all pass use 1.01 so the evolve step runs.
 - Not changed: AHE's evolve agent (`evolve_agent.yaml`, 0.7), agent debugger (0.4), explore agents (0.2) and its context-compaction summary call (0) also send a temperature to the proposer model. Upstream has no switch for them. The Meta-Harness proposer, the ModularRSI editor and composer, and PluginRSI send no temperature.
 - Meta-Harness: before each search, the run's own earlier `logs/<run>/`, `jobs/<run>/` and non-baseline `agents/*.py` are moved (not deleted) to `work/mh_archive/<run>.prev<N>/`.
 

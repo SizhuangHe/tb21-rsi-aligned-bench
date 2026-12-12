@@ -1641,6 +1641,11 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
         "--adb-key-var", "AHE_EVOLVE_API_KEY",
         "--adb-concurrency", str(conc),
     ]
+    tpr = cfg.get("AHE_TARGET_PASS_RATE", "").strip()
+    if tpr:
+        # upstream stops when the search pass rate reaches the target (default 0.95, evolve.py:4404) before the
+        # evolve step; smoke tests whose few tasks all pass set 1.01 so ADB and the evolve agent still run
+        prep_cmd += ["--target-pass-rate", str(float(tpr))]
     if ahe_drop_sampling(cfg, spec.solver_model):
         prep_cmd.append("--drop-sampling")
         print("[ahe] solver: --drop-sampling (no temperature / top_p; AHE_DROP_SAMPLING)")

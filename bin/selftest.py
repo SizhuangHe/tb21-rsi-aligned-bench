@@ -252,14 +252,14 @@ def main() -> int:
                        "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
         ahe_e2e_spec = runner.parse_model_specs(ahe_e2e_cfg, "claude-haiku-5-5")[0]
 
-        def run_ahe_e2e(search_err: str) -> None:
+        def run_ahe_e2e(search_err: str, cfg_e2e: dict | None = None) -> None:
             ahe_seen.clear()
             ahe_seen["search_err"] = search_err
             saved_a = (runner.run_cmd, runner._try_collect_partial, runner._resolve_tb21_views, runner.shutil.which)
             runner.run_cmd, runner._try_collect_partial = ahe_e2e_run_cmd, ahe_e2e_partial
             runner._resolve_tb21_views, runner.shutil.which = (lambda cfg, wr: ahe_e2e_views), (lambda *a, **k: "/usr/bin/x")
             try:
-                runner.run_ahe(ahe_e2e_cfg, 1, ahe_e2e_spec, tmp / "ahe_e2e_snap")
+                runner.run_ahe(cfg_e2e or ahe_e2e_cfg, 1, ahe_e2e_spec, tmp / "ahe_e2e_snap")
                 raise AssertionError("expected PartialRunError")
             except runner.PartialRunError:
                 pass
@@ -268,10 +268,15 @@ def main() -> int:
         run_ahe_e2e("Command failed (rc=1): ahe_evo.py run")
         assert ahe_seen.get("loop_exit_at_posteval") is False, ahe_seen
         assert "--drop-sampling" in ahe_seen["prepare_argv"], ahe_seen  # S3: claude-haiku-5-5 solver
+        assert "--target-pass-rate" not in ahe_seen["prepare_argv"]  # AHE_TARGET_PASS_RATE unset: upstream default
         ps = ahe_seen["proposer_sampling"]  # claude-haiku-5-5 proposer: drop; no staged adb_src in this mock
         assert ps[0].endswith("claude-haiku-5-5_tb21_m57_1r/config.yaml") and ps[1:] == ["", "1"], ps
         run_ahe_e2e("Command timed out after 5s: ahe_evo.py run")
         assert ahe_seen.get("loop_exit_at_posteval") is True, ahe_seen
+        run_ahe_e2e("Command failed (rc=1): ahe_evo.py run",
+                    {**ahe_e2e_cfg, "WORK_ROOT": str(tmp / "ahe_e2e_wr_tpr"), "AHE_TARGET_PASS_RATE": "1.01"})
+        pa = ahe_seen["prepare_argv"]
+        assert pa[pa.index("--target-pass-rate") + 1] == "1.01", pa
 
         # D1: generated PluginRSI config = upstream configs/terminal_bench.yaml search settings + iterations 20
         up_yaml = (runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "configs" / "terminal_bench.yaml").read_text()

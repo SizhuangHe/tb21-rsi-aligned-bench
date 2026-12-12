@@ -69,6 +69,7 @@
    - AHE 的 proposer temperature：evolve agent 发 0.7，ADB 调试 agent 发 0.4。`AHE_EVOLVE_DROP_SAMPLING=auto`（默认）在 proposer 是 `claude-*` 时两项都去掉。设 `1` 或 `0` 可以覆盖。
    - AHE 的 effort：`AHE_API_TYPE=openai_chat_completion`（默认）时，`SOLVER_EFFORT` / `EVOLVE_EFFORT` 以 `reasoning_effort` 发出（Chat Completions 没有 `reasoning` 参数）；`openai_responses` 时按上游的 `reasoning: {effort}` 发。
    - PluginRSI 的 JSON 模式：上游 proposer 要求 `response_format: json_object`，Anthropic 的 OpenAI 兼容端点不接受。`PLUGINRSI_CHAT_JSON_MODE=auto`（默认）在 proposer 是 `claude-*` 时用上游的 `chat_json_mode: prompt`。设 `native` 或 `prompt` 可以覆盖。
+   - AHE 的目标通过率：搜索通过率达到上游的 0.95 后，AHE 不做 evolve 就结束。`AHE_TARGET_PASS_RATE`（空 = 上游值）可以改；冒烟测试的几道题都做对时设 1.01，让 evolve 照常运行。
    - 没改的：AHE 的 evolve agent（`evolve_agent.yaml`，0.7）、agent debugger（0.4）、explore agent（0.2）和上下文压缩时的总结调用（0）也给 proposer 模型发 temperature，上游没有开关。Meta-Harness 的 proposer、ModularRSI 的 editor 和 composer、PluginRSI 都不发 temperature。
 5. **held-out 的标记**：
    - Meta-Harness、ModularRSI、AHE 用同一个打分函数：没有 `result.json` 的 held-out 试验记 0 分。
