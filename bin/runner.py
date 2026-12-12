@@ -1292,8 +1292,22 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; docker environment; models.
     max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
     errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
+    Smoke tests with fewer train rows than feedback_batch_size (S2): upstream refuses such a config
+    (scripts/experiment.py:122; schemas.py:71 needs local_failure_tasks < feedback_batch_size), so only then
+    feedback_batch_size = rows and local_failure_tasks = min(upstream, rows - 1). With rows >= the upstream batch
+    size (full run: 57) nothing changes.
     """
     ex, se, ev = d["experiment"], d["search"], d["evaluation"]
+    n_rows = int(p["n_train_rows"])
+    if n_rows < int(se["feedback_batch_size"]):
+        if n_rows < 2:
+            raise ValueError(f"PluginRSI needs at least 2 train tasks (one failed and one solved slot per feedback "
+                             f"batch); got {n_rows}. Set ALIGNED_TRAIN_TASKS >= 2.")
+        old_b, old_l = int(se["feedback_batch_size"]), int(se["local_failure_tasks"])
+        se["feedback_batch_size"] = n_rows
+        se["local_failure_tasks"] = min(old_l, n_rows - 1)
+        print(f"[pluginrsi][note] {n_rows} train rows < upstream feedback_batch_size {old_b} (smoke test): using "
+              f"feedback_batch_size {n_rows}, local_failure_tasks {se['local_failure_tasks']} (upstream {old_l})")
     ex["name"] = p["name"]
     ex["env_files"] = [p["env_file"]]
     ex["expected_feedback_tasks"] = p["n_train_rows"]

@@ -2,6 +2,7 @@
 """Zero-API offline self-test using REAL upstream file layouts, schemas, killpg timeout, CSV header check, and Vision QR roundtrip."""
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import os
@@ -192,6 +193,7 @@ def main() -> int:
             "proposer": {"concurrency": 20, "agent": {"model": "", "reasoning_effort": "xhigh"}},
         }
         assert runner.pluginrsi_planned_rollouts(pr_d, 59, 30) == 3824  # upstream yaml as shipped (15 iterations)
+        pr_d_up = copy.deepcopy(pr_d)
         planned = runner.apply_pluginrsi_d1(pr_d, {
             "name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": views["pluginrsi_train_rows"],
             "n_heldout_rows": views["pluginrsi_heldout_rows"], "iters": 20, "train_jsonl": "tr.jsonl",
@@ -203,6 +205,34 @@ def main() -> int:
         assert pr_d["proposer"] == {"concurrency": 20, "agent": {"model": "m", "reasoning_effort": "xhigh"}}
         assert pr_d["experiment"]["expected_feedback_tasks"] == pr_d["experiment"]["expected_selection_tasks"] == 57
         assert pr_d["experiment"]["expected_heldout_tasks"] == 90
+        # S2: M < feedback_batch_size (smoke) -> batch = M, local_failure_tasks = min(10, M - 1); M >= 20 unchanged
+        def _pr_params(n: int) -> dict:
+            return {"name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": n, "n_heldout_rows": 6, "iters": 2,
+                    "train_jsonl": "tr.jsonl", "heldout_jsonl": "ho.jsonl", "concurrency": 6, "solver_model": "m", "proposer_model": "m"}
+        pr_5 = copy.deepcopy(pr_d_up)
+        planned_5 = runner.apply_pluginrsi_d1(pr_5, _pr_params(5))
+        assert (pr_5["search"]["feedback_batch_size"], pr_5["search"]["local_failure_tasks"]) == (5, 4), pr_5["search"]
+        assert planned_5 == 5 + 2 * (8 * 5 + 1 * 5) + (1 + 2 * 1) * 6 and pr_5["search"]["max_task_rollouts"] == 2 * planned_5
+        pr_2 = copy.deepcopy(pr_d_up)
+        runner.apply_pluginrsi_d1(pr_2, _pr_params(2))
+        assert (pr_2["search"]["feedback_batch_size"], pr_2["search"]["local_failure_tasks"]) == (2, 1)
+        try:
+            runner.apply_pluginrsi_d1(copy.deepcopy(pr_d_up), _pr_params(1))
+            raise AssertionError("PluginRSI with 1 train task must be refused")
+        except ValueError as exc:
+            assert "at least 2 train tasks" in str(exc)
+        for n_rows in (20, 57):
+            got, ref = copy.deepcopy(pr_d_up), copy.deepcopy(pr_d_up)
+            runner.apply_pluginrsi_d1(got, _pr_params(n_rows))
+            # reference = the D1 overrides only (no S2 change), written out by hand
+            ref["experiment"].update(name="mai_x", env_files=["/tmp/x.env"], expected_feedback_tasks=n_rows,
+                                     expected_selection_tasks=n_rows, expected_heldout_tasks=6)
+            ref["search"]["iterations"] = 2
+            ref["evaluation"].update(feedback_tasks="tr.jsonl", selection_tasks="tr.jsonl", heldout_tasks="ho.jsonl", concurrency=6)
+            ref["evaluation"]["benchmark_options"]["environment"] = {"type": "docker"}
+            ref["solver"]["model"], ref["proposer"]["agent"]["model"] = "m", "m"
+            ref["search"]["max_task_rollouts"] = 2 * (n_rows + 2 * (8 * 20 + n_rows) + 3 * 6)
+            assert json.dumps(got) == json.dumps(ref), (n_rows, got["search"])
         assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
         assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
         assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])
