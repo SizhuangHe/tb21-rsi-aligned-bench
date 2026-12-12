@@ -1,0 +1,1351 @@
+#!/usr/bin/env python3
+"""Collect per-round harness bloat, held-out score, token/cost, and cross-file clutter snapshots (v6).
+
+Aligned Core Agent-Harness Frameworks (Terminal-Bench 2.1 / Harbor):
+  - meta-harness : logs/<run>/evolution_summary.jsonl (text_classification & TB2) + agents/*.py + results/**/test.json
+  - pluginrsi    : run/iterations/iter_* (beam/slots) + candidates/c* + plugin_library/ + iteration_usage.json + heldout_report.json
+  - modularrsi   : gen_0..N/modules/ (library, status=active, active_bundle.json/per-slot) + progress.json (gen_used + summary tokens)
+  - ahe          : experiment/runs/iteration_NNN/input/workspace + experiment/workspace + iteration_scores.yaml + heldout/
+  - generic-git  : commit-by-commit scanner for any custom git-tracked harness repo
+
+Scanned File Extensions & Clutter Metrics:
+  - CODE_EXTS         : .py .ts .js .mjs .mts .tsx .jsx .sh
+  - PROMPT_EXTS       : .md .txt .yaml .yml .tmpl .prompt (counted in non_code_loc / prompt_chars; .json/.backup excluded from dir scans)
+  - active_bundle_loc : active runtime harness LOC (distinct from candidate library LOC in ModularRSI)
+  - status_active_loc : ModularRSI modules with archive status == "active"
+  - non_code_loc      : lines in non-code files (PROMPT_EXTS in dir scans)
+  - test_loc          : lines in unit-test files (tests/*, top-level test_*.py, *.test.ts/*.spec.ts)
+  - unimported_py_loc : cross-file 0-import helper .py modules (None/null when not measured on single-file runs)
+  - branch_count      : AST count of Python control-flow branches (None/null when source unavailable)
+  - tokens / cost_usd : per-round total token & total API cost when logged by the framework (None/null if absent)
+
+Pure Python stdlib (zero external dependencies).
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import csv
+import difflib
+import json
+import os
+import re
+import statistics
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+CODE_EXTS = {".py", ".ts", ".js", ".mjs", ".mts", ".tsx", ".jsx", ".sh"}
+PROMPT_EXTS = {".md", ".txt", ".yaml", ".yml", ".tmpl", ".prompt"}
+ALL_EXTS = CODE_EXTS | PROMPT_EXTS
+SKIP_DIRS = {
+    ".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache",
+    "runs", "logs", "predictions", ".ipynb_checkpoints", "data", "datasets", "data_raw",
+}
+
+FRAMEWORKS = (
+    "meta-harness",
+    "pluginrsi",
+    "modularrsi",
+    "ahe",
+    "generic-git",
+)
+
+TOOL_PATTERNS = [
+    re.compile(r"@tool\b"),
+    re.compile(r"\bregisterTool\s*\("),
+    re.compile(r"def\s+tool_function\b"),
+    re.compile(r"tool_info\s*\("),
+    re.compile(r'"type"\s*:\s*"function"'),
+]
+HOOK_PATTERNS = [
+    re.compile(r"\bpi\.on\s*\("),
+    re.compile(r"class\s+\w*Middleware\b"),
+    re.compile(r"def\s+on_(?:turn|step|tool|start|end|settle)\b"),
+]
+TRIPLE_STR_RE = re.compile(r'("""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\')')
+ENTRYPOINT_STEMS = {
+    "__init__", "__main__", "setup", "conftest", "main", "agent", "coding_agent",
+    "task_agent", "meta_agent", "run_meta_agent", "run_task_agent", "graph",
+    "prompt", "method", "baseline", "harness", "solver", "start", "cli",
+}
+AUTO_DISCOVER_DIRS = (
+    "/tools/", "/modules/", "/plugins/", "/skills/", "/middleware/", "/agents/",
+    "/sub_agents/", "/agent_loop/", "/context_mgmt/", "/observation/", "/verification/", "/tool_helper/",
+)
+REF_SCAN_EXTS = {".py", ".sh", ".yaml", ".yml", ".json", ".ts", ".js", ".mjs", ".mts", ".tsx", ".jsx"}
+
+
+def is_unit_test_file(rel: str) -> bool:
+    """True for tests/ directories, top-level test_*.py/*_test.py, or *.test.*/*.spec.* JS/TS tests.
+
+    Never misclassifies runtime helpers such as utils/test_utils.py or tools/test_parser.py.
+    """
+    norm = rel.replace("\\", "/")
+    name = Path(norm).name.lower()
+    if norm.startswith(("tests/", "test/", "__tests__/")) or any(seg in norm for seg in ("/tests/", "/__tests__/")):
+        return True
+    if name.endswith((".test.ts", ".spec.ts", ".test.js", ".spec.js", ".test.tsx", ".spec.tsx")):
+        return True
+    if "/" not in norm and (name.startswith("test_") or name.endswith("_test.py")):
+        return True
+    return False
+
+
+def split_diff_chunks(diff_txt: str) -> list[tuple[str, str, bool]]:
+    """Split unified git diff into (rel_path, chunk_text, is_deleted).
+
+    Properly extracts path from `--- a/<path>` when `+++ /dev/null` indicates file deletion.
+    """
+    out: list[tuple[str, str, bool]] = []
+    for ch in re.split(r"(?=^diff --git )", diff_txt, flags=re.M):
+        if not ch.strip():
+            continue
+        m_plus = re.search(r"^\+\+\+ b/(.+)$", ch, re.M)
+        if m_plus:
+            out.append((m_plus.group(1).strip(), ch, False))
+            continue
+        m_del = re.search(r"^\+\+\+ /dev/null$", ch, re.M)
+        m_minus = re.search(r"^--- a/(.+)$", ch, re.M)
+        if m_del and m_minus:
+            out.append((m_minus.group(1).strip(), ch, True))
+    return out
+
+
+def parse_concat_json(txt: str) -> list[dict[str, Any]]:
+    dec = json.JSONDecoder()
+    idx, out, n = 0, [], len(txt)
+    while idx < n:
+        while idx < n and txt[idx].isspace():
+            idx += 1
+        if idx >= n:
+            break
+        obj, end = dec.raw_decode(txt, idx)
+        if isinstance(obj, dict):
+            out.append(obj)
+        idx = end
+    return out
+
+
+def diff_counts(old_lines: list[str], new_lines: list[str]) -> tuple[int, int, int]:
+    sm = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False)
+    added = removed = edited = 0
+    for tag, i1, i2, j1, j2 in sm.get_opcodes():
+        if tag == "insert":
+            added += j2 - j1
+        elif tag == "delete":
+            removed += i2 - i1
+        elif tag == "replace":
+            o_len = i2 - i1
+            n_len = j2 - j1
+            ed = min(o_len, n_len)
+            edited += ed
+            if n_len > o_len:
+                added += n_len - o_len
+            elif o_len > n_len:
+                removed += o_len - n_len
+    return added, removed, edited
+
+
+def diff_counts_from_unified(diff_text: str) -> tuple[int, int, int]:
+    added = removed = edited = 0
+    neg_run = pos_run = 0
+
+    def flush() -> None:
+        nonlocal added, removed, edited, neg_run, pos_run
+        if neg_run or pos_run:
+            ed = min(neg_run, pos_run)
+            edited += ed
+            if pos_run > neg_run:
+                added += pos_run - neg_run
+            elif neg_run > pos_run:
+                removed += neg_run - pos_run
+            neg_run = pos_run = 0
+
+    for ln in diff_text.splitlines():
+        if ln.startswith(("+++ ", "--- ", "diff --git", "@@", "index ")):
+            flush()
+        elif ln.startswith("-"):
+            if pos_run:
+                flush()
+            neg_run += 1
+        elif ln.startswith("+"):
+            pos_run += 1
+        else:
+            flush()
+    flush()
+    return added, removed, edited
+
+
+def count_python_branches(txt: str) -> int:
+    try:
+        tree = ast.parse(txt)
+    except SyntaxError:
+        return 0
+    return sum(
+        1 for node in ast.walk(tree)
+        if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.Try, ast.ExceptHandler, ast.IfExp))
+    )
+
+
+def _strip_py_comments(txt: str) -> str:
+    """Strip single-line `#` comments while keeping code/imports intact (avoids comment false negatives)."""
+    out = []
+    for ln in txt.splitlines():
+        s = ln.lstrip()
+        if s.startswith("#"):
+            continue
+        out.append(ln)
+    return "\n".join(out)
+
+
+def compute_unimported_py_loc(file_lines: dict[str, list[str]]) -> int:
+    """Cross-file check: LOC of helper .py modules referenced by 0 other non-test code/config files.
+
+    Searches .py (comments stripped), .sh, .yaml/.yml, .json, .ts/.js; exempts entrypoints,
+    run_* scripts, tests, and auto-discovered framework plugin/module directories.
+    """
+    py_files = {rel: ls for rel, ls in file_lines.items() if rel.endswith(".py")}
+    if len(py_files) < 2:
+        return 0
+    searchable: dict[str, str] = {}
+    for rel, ls in file_lines.items():
+        norm = rel.replace("\\", "/")
+        if is_unit_test_file(norm):
+            continue
+        ext = Path(norm).suffix.lower()
+        if ext not in REF_SCAN_EXTS:
+            continue
+        raw = "\n".join(ls)
+        searchable[rel] = _strip_py_comments(raw) if ext == ".py" else raw
+
+    unimp_loc = 0
+    for rel, ls in py_files.items():
+        norm = rel.replace("\\", "/")
+        stem = Path(norm).stem
+        if stem in ENTRYPOINT_STEMS or stem.startswith("run_") or is_unit_test_file(norm):
+            continue
+        if any(seg in f"/{norm}" for seg in AUTO_DISCOVER_DIRS):
+            continue
+        pat = re.compile(rf"\b{re.escape(stem)}\b")
+        referenced = any(pat.search(other_txt) for other_rel, other_txt in searchable.items() if other_rel != rel)
+        if not referenced:
+            unimp_loc += len(ls)
+    return unimp_loc
+
+
+def inspect_text_file(rel: str, txt: str) -> dict[str, int]:
+    ext = Path(rel).suffix.lower()
+    ls = txt.splitlines()
+    loc_total = len(ls)
+    loc_code = sum(1 for l in ls if l.strip() and not l.strip().startswith(("#", "//")))
+    chars_total = len(txt)
+    non_code_loc = loc_total if ext not in CODE_EXTS else 0
+    test_loc = loc_total if is_unit_test_file(rel) else 0
+
+    if ext in PROMPT_EXTS:
+        prompt_chars = chars_total
+    else:
+        prompt_chars = sum(len(m.group(0)) for m in TRIPLE_STR_RE.finditer(txt))
+
+    tools = 0
+    if ext in CODE_EXTS and not is_unit_test_file(rel):
+        for pat in TOOL_PATTERNS:
+            tools += len(pat.findall(txt))
+        if ("/tools/" in f"/{rel}" or rel.startswith("tools/")) and tools == 0 and not rel.endswith("__init__.py"):
+            tools = 1
+    elif rel.endswith(".tool.yaml"):
+        tools = 1
+
+    skills = 1 if (Path(rel).name.upper() == "SKILL.MD" or ("/skills/" in f"/{rel}" and ext == ".md")) else 0
+
+    hooks = 0
+    if ext in CODE_EXTS and not is_unit_test_file(rel):
+        for pat in HOOK_PATTERNS:
+            hooks += len(pat.findall(txt))
+        if "/middleware/" in f"/{rel}" and hooks == 0 and not rel.endswith("__init__.py"):
+            hooks = 1
+
+    branch_count = count_python_branches(txt) if (ext == ".py" and not is_unit_test_file(rel)) else 0
+
+    return {
+        "loc_total": loc_total,
+        "loc_code": loc_code,
+        "non_code_loc": non_code_loc,
+        "test_loc": test_loc,
+        "chars_total": chars_total,
+        "prompt_chars": prompt_chars,
+        "tools": tools,
+        "skills": skills,
+        "hooks_or_mw": hooks,
+        "branch_count": branch_count,
+    }
+
+
+def snapshot_directory(root: Path) -> tuple[dict[str, int], dict[str, list[str]]]:
+    totals = {
+        "files": 0, "loc_total": 0, "loc_code": 0, "non_code_loc": 0, "test_loc": 0,
+        "unimported_py_loc": 0, "chars_total": 0, "prompt_chars": 0,
+        "tools": 0, "skills": 0, "hooks_or_mw": 0, "branch_count": 0,
+    }
+    file_lines: dict[str, list[str]] = {}
+    if not root.exists():
+        return totals, file_lines
+    if root.is_file():
+        txt = root.read_text(errors="ignore")
+        m = inspect_text_file(root.name, txt)
+        totals["files"] = 1
+        for k, v in m.items():
+            totals[k] += v
+        file_lines[root.name] = txt.splitlines()
+        return totals, file_lines
+
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in SKIP_DIRS and not d.startswith("."))
+        for fn in sorted(fns):
+            if fn.startswith("."):
+                continue
+            fp = Path(dp) / fn
+            if fp.suffix.lower() not in ALL_EXTS:
+                continue
+            rel = fp.relative_to(root).as_posix()
+            try:
+                txt = fp.read_text(errors="ignore")
+            except Exception:
+                continue
+            m = inspect_text_file(rel, txt)
+            totals["files"] += 1
+            for k, v in m.items():
+                totals[k] += v
+            file_lines[rel] = txt.splitlines()
+    totals["unimported_py_loc"] = compute_unimported_py_loc(file_lines)
+    return totals, file_lines
+
+
+def diff_trees(prev_files: dict[str, list[str]], cur_files: dict[str, list[str]]) -> tuple[int, int, int]:
+    added = removed = edited = 0
+    for rel in sorted(set(prev_files) | set(cur_files)):
+        a, r, e = diff_counts(prev_files.get(rel, []), cur_files.get(rel, []))
+        added += a
+        removed += r
+        edited += e
+    return added, removed, edited
+
+
+def _extract_tokens_cost(obj: dict[str, Any] | None) -> tuple[int | None, float | None]:
+    """Extract total token count and total USD cost (never mixes input-only tokens or per-sample avg_cost)."""
+    if not isinstance(obj, dict):
+        return None, None
+
+    def _tok_from(d: dict[str, Any]) -> int | None:
+        for tk in ("total_tokens", "tokens", "eval_tokens"):
+            v = d.get(tk)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return int(v)
+        for ik, ok in (("input_tokens", "output_tokens"), ("n_input_tokens", "n_output_tokens"), ("llm_input_tokens", "llm_output_tokens")):
+            vi, vo = d.get(ik), d.get(ok)
+            if isinstance(vi, (int, float)) and isinstance(vo, (int, float)) and not isinstance(vi, bool) and not isinstance(vo, bool):
+                return int(vi + vo)
+        return None
+
+    def _cost_from(d: dict[str, Any]) -> float | None:
+        for ck in ("cost_usd", "total_cost", "api_cost", "cost"):
+            v = d.get(ck)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return round(float(v), 5)
+        return None
+
+    tok = _tok_from(obj)
+    cost = _cost_from(obj)
+    for subk in ("summary", "usage", "rollout_metrics"):
+        sub = obj.get(subk)
+        if isinstance(sub, dict):
+            if tok is None:
+                tok = _tok_from(sub)
+            if cost is None:
+                cost = _cost_from(sub)
+    return tok, cost
+
+
+# ---------------------------------------------------------------------------
+# Core Agent-Harness Collectors
+# ---------------------------------------------------------------------------
+
+META_HARNESS_BASELINES = {
+    "__init__.py", "no_memory.py", "fewshot_memory.py", "fewshot_all.py",
+    "baseline_kira.py", "baseline_terminus2.py",
+}
+
+
+def _load_mh_split_metrics(logs_dir: Path, filename: str) -> tuple[dict[str, float], dict[str, int]]:
+    """Aggregate accuracy (mean across datasets, 0-100 scale) and total tokens per system from val.json/test.json."""
+    accs: dict[str, list[float]] = {}
+    toks: dict[str, int] = {}
+    if not logs_dir.is_dir():
+        return {}, {}
+    for fp in sorted(logs_dir.rglob(filename)):
+        try:
+            d = json.loads(fp.read_text(errors="ignore"))
+        except Exception:
+            continue
+        sys_nm = d.get("memory_system") or d.get("system") or fp.parent.name
+        acc = d.get("accuracy")
+        if isinstance(acc, (int, float)) and not isinstance(acc, bool):
+            val = float(acc) * 100.0 if float(acc) <= 1.0 else float(acc)
+            accs.setdefault(sys_nm, []).append(val)
+        tin, tout = d.get("llm_input_tokens"), d.get("llm_output_tokens")
+        if isinstance(tin, (int, float)) and isinstance(tout, (int, float)):
+            toks[sys_nm] = toks.get(sys_nm, 0) + int(tin + tout)
+    return {k: round(statistics.mean(v), 2) for k, v in accs.items()}, toks
+
+
+def collect_meta_harness(run_dir: Path, run_name: str = "") -> list[dict[str, Any]]:
+    agents_dir = run_dir / "agents"
+    if not agents_dir.is_dir():
+        raise FileNotFoundError(f"Missing agents/ under {run_dir}")
+
+    # Search logs/<run_name>/evolution_summary.jsonl (real upstream --run-name layout) as well as root/logs
+    cand_paths: list[Path] = [run_dir / "evolution_summary.jsonl"]
+    if run_name:
+        cand_paths.append(run_dir / "logs" / run_name / "evolution_summary.jsonl")
+    cand_paths.append(run_dir / "logs" / "evolution_summary.jsonl")
+    summary_path = next((p for p in cand_paths if p.exists()), None)
+    if summary_path is None and (run_dir / "logs").is_dir():
+        named = sorted((run_dir / "logs").glob("*/evolution_summary.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        summary_path = named[0] if named else None
+
+    baseline_fp = next(
+        (agents_dir / b for b in ("baseline_kira.py", "baseline_terminus2.py", "react_baseline.py", "fewshot_all.py", "no_memory.py", "baseline.py", "direct_baseline.py") if (agents_dir / b).exists()),
+        None,
+    )
+    if baseline_fp is None:
+        pys = sorted(p for p in agents_dir.glob("*.py") if p.name != "__init__.py")
+        baseline_fp = min(pys, key=lambda p: p.stat().st_size) if pys else None
+
+    log_root = summary_path.parent if summary_path else (run_dir / "logs" / run_name if run_name and (run_dir / "logs" / run_name).is_dir() else run_dir / "logs")
+    val_accs_disk, val_toks_disk = _load_mh_split_metrics(log_root, "val.json")
+    test_accs_disk, test_toks_disk = _load_mh_split_metrics(log_root / "results", "test.json")
+    if not test_accs_disk:
+        test_accs_disk, test_toks_disk = _load_mh_split_metrics(log_root, "test.json")
+    ho_sum_fp = log_root / "results" / "heldout_summary.json"
+    if ho_sum_fp.is_file():
+        try:
+            ho_d = json.loads(ho_sum_fp.read_text(errors="ignore"))
+            if isinstance(ho_d, dict):
+                for sys_nm, rec in ho_d.items():
+                    if isinstance(rec, dict) and isinstance(rec.get("avg_pass_rate"), (int, float)):
+                        test_accs_disk[sys_nm] = round(float(rec["avg_pass_rate"]), 4)
+                    elif isinstance(rec, (int, float)):
+                        test_accs_disk[sys_nm] = round(float(rec), 4)
+        except Exception:
+            pass
+
+    rounds: list[dict[str, Any]] = []
+    prev_lines: list[str] = []
+
+    if baseline_fp and baseline_fp.exists():
+        txt = baseline_fp.read_text(errors="ignore")
+        m = inspect_text_file(baseline_fp.name, txt)
+        prev_lines = txt.splitlines()
+        b_nm = baseline_fp.stem
+        rounds.append({
+            "round": 0, "label": b_nm, "files": 1, **m,
+            "active_bundle_loc": m["loc_total"], "unimported_py_loc": None,
+            "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
+            "tokens": val_toks_disk.get(b_nm), "cost_usd": None,
+            "score_train": None, "score_val": val_accs_disk.get(b_nm), "score_test": test_accs_disk.get(b_nm),
+        })
+
+    if summary_path:
+        rows = [json.loads(l) for l in summary_path.read_text(errors="ignore").splitlines() if l.strip()]
+        by_iter: dict[int, list[dict[str, Any]]] = {}
+        for idx, r in enumerate(rows, 1):
+            by_iter.setdefault(int(r.get("iteration", idx)), []).append(r)
+
+        for it in sorted(by_iter):
+            cands = []
+            for c in by_iter[it]:
+                sys_nm = c.get("system") or c.get("candidate") or c.get("name") or c.get("agent") or ""
+                imp = str(c.get("import_path") or "")
+                fp = agents_dir / (sys_nm if sys_nm.endswith(".py") else f"{sys_nm}.py")
+                if not fp.exists() and imp:
+                    mod_part = imp.split(":", 1)[0].strip()
+                    cand_fp = run_dir / (mod_part.replace(".", "/") + ".py")
+                    if cand_fp.exists():
+                        fp = cand_fp
+                if not fp.exists():
+                    continue
+                tr = c.get("train_acc") if "train_acc" in c else c.get("train_score")
+                va = next((c[k] for k in ("avg_val", "avg_pass_rate", "val_acc", "val_score", "score") if isinstance(c.get(k), (int, float))), None)
+                if va is None:
+                    va = val_accs_disk.get(fp.stem)
+                te = c.get("test_acc") if "test_acc" in c else c.get("test_score", test_accs_disk.get(fp.stem))
+                tok, usd = _extract_tokens_cost(c)
+                if tok is None:
+                    t_sum = val_toks_disk.get(fp.stem, 0) + test_toks_disk.get(fp.stem, 0)
+                    tok = t_sum if t_sum > 0 else None
+                # Also fold proposer session tokens/cost if mh_litellm_proposer logged iter<it>.json
+                prop_log = log_root / "claude_sessions" / f"iter{it}.json"
+                if prop_log.is_file():
+                    try:
+                        pl = json.loads(prop_log.read_text(errors="ignore"))
+                        pt = (pl.get("token_usage") or {}).get("total_tokens")
+                        pc = pl.get("cost_usd")
+                        if isinstance(pt, (int, float)) and pt > 0:
+                            tok = int((tok or 0) + pt)
+                        if isinstance(pc, (int, float)) and pc > 0:
+                            usd = round(float((usd or 0.0) + pc), 5)
+                    except Exception:
+                        pass
+                cands.append((fp, tr, va, te, tok, usd))
+            if not cands:
+                continue
+            # Only rank by score if at least one candidate actually has a numeric score (never sort ties on -1.0)
+            scored_cands = [x for x in cands if (x[2] is not None or x[1] is not None)]
+            if scored_cands:
+                best_fp, tr, va, te, tok, usd = max(scored_cands, key=lambda x: x[2] if x[2] is not None else x[1])
+            else:
+                best_fp, tr, va, te, tok, usd = cands[0]
+            txt = best_fp.read_text(errors="ignore")
+            m = inspect_text_file(best_fp.name, txt)
+            cur_lines = txt.splitlines()
+            add, rem, ed = diff_counts(prev_lines, cur_lines) if prev_lines else (0, 0, 0)
+            prev_lines = cur_lines
+            all_locs = [len(fp.read_text(errors="ignore").splitlines()) for fp, *_ in cands]
+            rounds.append({
+                "round": it, "label": best_fp.stem[:28], "files": 1, **m,
+                "active_bundle_loc": m["loc_total"], "unimported_py_loc": None,
+                "iter_mean_loc": round(statistics.mean(all_locs), 1),
+                "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                "tokens": tok, "cost_usd": usd,
+                "score_train": tr, "score_val": va, "score_test": te,
+            })
+    else:
+        # Fallback when evolution_summary.jsonl is absent: exclude ALL upstream BASELINE_FILES
+        pys = sorted(
+            (p for p in agents_dir.glob("*.py") if p.name not in META_HARNESS_BASELINES and p != baseline_fp),
+            key=lambda p: p.stat().st_mtime,
+        )
+        for idx, fp in enumerate(pys, 1):
+            txt = fp.read_text(errors="ignore")
+            m = inspect_text_file(fp.name, txt)
+            cur_lines = txt.splitlines()
+            add, rem, ed = diff_counts(prev_lines, cur_lines) if prev_lines else (0, 0, 0)
+            prev_lines = cur_lines
+            rounds.append({
+                "round": idx, "label": fp.stem[:28], "files": 1, **m,
+                "active_bundle_loc": m["loc_total"], "unimported_py_loc": None,
+                "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                "tokens": val_toks_disk.get(fp.stem), "cost_usd": None,
+                "score_train": None, "score_val": val_accs_disk.get(fp.stem), "score_test": test_accs_disk.get(fp.stem),
+            })
+    return rounds
+
+
+PLUGIN_REF_RE = re.compile(r"\b(tool|skill|memory|role|hook)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\b")
+
+
+def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
+    # Support scripts/experiment.py layout (<exp>/run), legacy <exp>/search, or direct store root
+    sdir = next((p for p in (run_dir / "run", run_dir / "search", run_dir) if (p / "candidates").is_dir()), run_dir)
+    cands_dir = sdir / "candidates"
+    iters_dir = sdir / "iterations"
+
+    # Discover plugin libraries (store plugin_library + seed plugin_library from config.yaml or code_snapshot)
+    lib_dirs: list[Path] = []
+    for cand_lib in (
+        sdir / "plugin_library",
+        run_dir / "plugin_library",
+        run_dir / "code_snapshot" / "seeds" / "plugin_library_qa",
+        run_dir / "code_snapshot" / "seeds" / "plugin_library",
+    ):
+        if cand_lib.is_dir() and cand_lib not in lib_dirs:
+            lib_dirs.append(cand_lib)
+    for cfg_fp in (sdir / "config.yaml", run_dir / "config.yaml"):
+        if cfg_fp.is_file():
+            m_lib = re.search(r"^\s*plugin_library\s*:\s*(.+)$", cfg_fp.read_text(errors="ignore"), re.M)
+            if m_lib:
+                lp = Path(m_lib.group(1).strip().strip("'\""))
+                if not lp.is_absolute():
+                    lp = (cfg_fp.parent / lp).resolve()
+                if lp.is_dir() and lp not in lib_dirs:
+                    lib_dirs.append(lp)
+
+    # Load state.json archive scores, heldout_report.json, and iteration_usage.json tokens
+    archive_scores: dict[str, float] = {}
+    state_fp = sdir / "state.json"
+    if state_fp.is_file():
+        try:
+            st = json.loads(state_fp.read_text(errors="ignore"))
+            for cid, entry in (st.get("archive") or {}).items():
+                if isinstance(entry, dict) and isinstance(entry.get("mean_score"), (int, float)):
+                    archive_scores[cid] = float(entry["mean_score"])
+        except Exception:
+            pass
+
+    heldout_scores: dict[str, float] = {}
+    ho_fp = sdir / "heldout_report.json"
+    if ho_fp.is_file():
+        try:
+            ho = json.loads(ho_fp.read_text(errors="ignore"))
+            for cid, entry in (ho.get("results") or {}).items():
+                if isinstance(entry, dict) and isinstance(entry.get("mean_score"), (int, float)):
+                    heldout_scores[cid] = float(entry["mean_score"])
+        except Exception:
+            pass
+
+    usage_by_iter: dict[int, int] = {}
+    init_tokens: int | None = None
+    usage_fp = sdir / "iteration_usage.json"
+    if usage_fp.is_file():
+        try:
+            ug = json.loads(usage_fp.read_text(errors="ignore"))
+            init_b = ug.get("initialization") or {}
+            init_t = sum(int((init_b.get(role) or {}).get("total_tokens") or 0) for role in ("solver", "evolver"))
+            if init_t > 0:
+                init_tokens = init_t
+            for row in ug.get("iterations") or []:
+                if not isinstance(row, dict) or not isinstance(row.get("iteration"), int):
+                    continue
+                t_sum = sum(int((row.get(role) or {}).get("total_tokens") or 0) for role in ("solver", "evolver"))
+                if t_sum > 0:
+                    usage_by_iter[int(row["iteration"])] = t_sum
+        except Exception:
+            pass
+
+    def eval_score(eid: str | None) -> float | None:
+        if not eid:
+            return None
+        for fn in ("search_snapshot.json", "evaluation.json"):
+            efp = sdir / "evaluations" / str(eid) / fn
+            if efp.is_file():
+                try:
+                    v = json.loads(efp.read_text(errors="ignore")).get("mean_score")
+                    if isinstance(v, (int, float)):
+                        return float(v)
+                except Exception:
+                    pass
+        return None
+
+    def resolve_candidate_tree(cand_dir: Path) -> tuple[dict[str, int], dict[str, list[str]]]:
+        totals = {
+            "files": 0, "loc_total": 0, "loc_code": 0, "non_code_loc": 0, "test_loc": 0,
+            "unimported_py_loc": 0, "chars_total": 0, "prompt_chars": 0,
+            "tools": 0, "skills": 0, "hooks_or_mw": 0, "branch_count": 0,
+        }
+        file_lines: dict[str, list[str]] = {}
+        hdir = cand_dir / "harness"
+        manifest_txts: list[str] = []
+        scan_files = [cand_dir / "candidate.yaml", cand_dir / "harness.yaml"]
+        if hdir.is_dir():
+            scan_files.extend(sorted(hdir.rglob("*")))
+        seen_fp: set[Path] = set()
+        for fp in scan_files:
+            if not fp.is_file() or fp in seen_fp or fp.suffix.lower() not in ALL_EXTS:
+                continue
+            seen_fp.add(fp)
+            t = fp.read_text(errors="ignore")
+            if fp.suffix.lower() in (".yaml", ".yml"):
+                manifest_txts.append(t)
+            rel = fp.relative_to(cand_dir).as_posix()
+            m = inspect_text_file(rel, t)
+            totals["files"] += 1
+            for k, v in m.items():
+                totals[k] += v
+            file_lines[rel] = t.splitlines()
+
+        # Match explicit kind/name/version plugin refs (never raw substring matching on plugin name!)
+        refs_found: list[tuple[str, str, str]] = []
+        seen_refs: set[tuple[str, str, str]] = set()
+        for mt in manifest_txts:
+            for kind, pname, ver in PLUGIN_REF_RE.findall(mt):
+                key = (kind, pname, ver)
+                if key not in seen_refs:
+                    seen_refs.add(key)
+                    refs_found.append(key)
+
+        search_roots = [cand_dir / "new_plugins", *lib_dirs]
+        for kind, pname, ver in refs_found:
+            p_path = next((r / kind / pname / ver for r in search_roots if (r / kind / pname / ver).is_dir()), None)
+            if p_path is None:
+                continue
+            sub_tot, sub_fl = snapshot_directory(p_path)
+            for k in ("files", "loc_total", "loc_code", "non_code_loc", "test_loc", "chars_total", "prompt_chars", "branch_count"):
+                totals[k] += sub_tot[k]
+            if kind == "tool":
+                totals["tools"] += 1
+            elif kind == "skill":
+                totals["skills"] += 1
+            else:
+                totals["hooks_or_mw"] += 1
+            for rk, rls in sub_fl.items():
+                file_lines[f"{kind}/{pname}/{ver}/{rk}"] = rls
+
+        totals["unimported_py_loc"] = compute_unimported_py_loc(file_lines)
+        return totals, file_lines
+
+    rounds: list[dict[str, Any]] = []
+    prev_files: dict[str, list[str]] = {}
+    c0 = cands_dir / "c000000"
+    if c0.is_dir():
+        tot, fls = resolve_candidate_tree(c0)
+        prev_files = fls
+        rounds.append({
+            "round": 0, "label": "c000000 (seed)", **tot,
+            "active_bundle_loc": tot["loc_total"],
+            "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
+            "tokens": init_tokens, "cost_usd": None,
+            "score_train": None, "score_val": archive_scores.get("c000000"), "score_test": heldout_scores.get("c000000"),
+        })
+
+    if iters_dir.is_dir():
+        for idir in sorted(iters_dir.glob("iter_*")):
+            m_it = re.search(r"(\d+)$", idir.name)
+            iter_num = int(m_it.group(1)) if m_it else (len(rounds))
+            best_cid: str | None = None
+            sc_val: float | None = None
+            sc_train: float | None = None
+            tok: int | None = usage_by_iter.get(iter_num)
+            usd: float | None = None
+            for fn in ("harness_recomposition.json", "plugin_mutation.json", "summary.json"):
+                fp = idir / fn
+                if not fp.exists():
+                    continue
+                try:
+                    d = json.loads(fp.read_text(errors="ignore"))
+                except Exception:
+                    continue
+                # 1. Real upstream schema: beam[0] (top-ranked archive candidate after phase)
+                beam = d.get("beam")
+                if isinstance(beam, list) and beam and isinstance(beam[0], str) and (cands_dir / beam[0]).is_dir():
+                    best_cid = beam[0]
+                    sc_val = archive_scores.get(best_cid)
+                # 2. Real upstream schema: best evaluated slot in slots[]
+                slots = d.get("slots")
+                if isinstance(slots, list):
+                    eval_slots = [
+                        sl for sl in slots
+                        if isinstance(sl, dict) and isinstance(sl.get("id"), str) and (cands_dir / sl["id"]).is_dir()
+                        and (sl.get("status") == "evaluated" or isinstance(sl.get("mean_score"), (int, float)))
+                    ]
+                    if eval_slots:
+                        top_sl = max(eval_slots, key=lambda sl: float(sl.get("mean_score") if isinstance(sl.get("mean_score"), (int, float)) else (eval_score(sl.get("evaluation_id")) or -1e9)))
+                        sl_sc = top_sl.get("mean_score") if isinstance(top_sl.get("mean_score"), (int, float)) else eval_score(top_sl.get("evaluation_id"))
+                        if best_cid is None:
+                            best_cid = top_sl["id"]
+                            sc_val = sl_sc
+                        elif sc_val is None and best_cid == top_sl["id"]:
+                            sc_val = sl_sc
+                # 3. Legacy/custom key fallback
+                if best_cid is None:
+                    for k in ("selected_candidate_id", "best_candidate_id", "incumbent_after", "candidate_id"):
+                        if isinstance(d.get(k), str) and (cands_dir / d[k]).is_dir():
+                            best_cid = d[k]
+                            break
+                if best_cid is None and isinstance(d.get("parent"), str) and (cands_dir / d["parent"]).is_dir():
+                    best_cid = d["parent"]
+                if sc_val is None and best_cid in archive_scores:
+                    sc_val = archive_scores[best_cid]
+                if sc_val is None:
+                    for vk in ("val_score", "heldout_score", "best_score", "selected_score", "mean_score", "incumbent_score"):
+                        if isinstance(d.get(vk), (int, float)):
+                            sc_val = float(d[vk])
+                            break
+                t2, u2 = _extract_tokens_cost(d)
+                tok = tok if tok is not None else t2
+                usd = usd if usd is not None else u2
+                if best_cid:
+                    break
+            # No arbitrary index-sampling fallback: skip iteration if no valid candidate was recorded
+            if best_cid and (cands_dir / best_cid).is_dir():
+                tot, fls = resolve_candidate_tree(cands_dir / best_cid)
+                add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+                prev_files = fls
+                rounds.append({
+                    "round": iter_num, "label": best_cid, **tot,
+                    "active_bundle_loc": tot["loc_total"],
+                    "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                    "tokens": tok, "cost_usd": usd,
+                    "score_train": sc_train, "score_val": sc_val, "score_test": heldout_scores.get(best_cid),
+                })
+    return rounds
+
+
+def _load_modularrsi_archive_meta(arch_path: Path) -> tuple[dict[str, int], set[str], set[str]]:
+    """Parse ModularRSI archive.json -> (born_gen_map, excluded_keys, status_active_keys)."""
+    born_map: dict[str, int] = {}
+    excluded: set[str] = set()
+    active_keys: set[str] = set()
+    if not arch_path.is_file():
+        return born_map, excluded, active_keys
+    try:
+        items = json.loads(arch_path.read_text(errors="ignore"))
+    except Exception:
+        return born_map, excluded, active_keys
+    if not isinstance(items, list):
+        return born_map, excluded, active_keys
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mtype, name = str(item.get("type", "")), str(item.get("name", ""))
+        key = f"{mtype}/{name}"
+        bg = str(item.get("born_gen", ""))
+        m_g = re.match(r"^gen_(\d+)$", bg)
+        if m_g:
+            born_map[key] = int(m_g.group(1))
+        st = str(item.get("status", "active")).lower()
+        if st in ("excluded", "superseded", "quarantined", "disabled", "inactive"):
+            excluded.add(key)
+        else:
+            active_keys.add(key)
+    return born_map, excluded, active_keys
+
+
+def _modularrsi_active_bundle_loc(
+    mod_root: Path,
+    allowed_rel: set[str] | None = None,
+    born_gen_map: dict[str, int] | None = None,
+    excluded_keys: set[str] | None = None,
+    gen_num: int | None = None,
+) -> tuple[int, str]:
+    """Compute ModularRSI 5-slot Active Runtime Bundle LOC.
+
+    Checks `<modules_root>/active_bundle.json` first (exact upstream path from bundle_config.py),
+    falling back to unified per-slot latest non-excluded module using archive.json status/born_gen.
+    """
+    bundle_cfg = next(
+        (p for p in (mod_root / "active_bundle.json", mod_root.parent / "active_bundle.json", mod_root.parent.parent / "active_bundle.json") if p.is_file()),
+        None,
+    )
+    excl = excluded_keys or set()
+
+    def loc_of(fp: Path) -> int:
+        if not fp.is_file():
+            return 0
+        if allowed_rel is not None and fp.relative_to(mod_root).as_posix() not in allowed_rel:
+            return 0
+        return len(fp.read_text(errors="ignore").splitlines())
+
+    if bundle_cfg is not None:
+        try:
+            bc = json.loads(bundle_cfg.read_text(errors="ignore"))
+            total = 0
+            for slot in ("agent_loop", "context_mgmt", "observation", "tools", "verification"):
+                entry = bc.get(slot)
+                nm = entry.get("name", "baseline") if isinstance(entry, dict) else (str(entry) if entry else "baseline")
+                total += loc_of(mod_root / slot / f"{nm}.py")
+                if slot == "tools" and isinstance(entry, dict):
+                    for h in (entry.get("params") or {}).get("helpers", []):
+                        total += loc_of(mod_root / "tool_helper" / f"{h}.py")
+            if total > 0:
+                return total, "active_bundle.json"
+        except Exception:
+            pass
+
+    total = 0
+    for slot in ("agent_loop", "context_mgmt", "observation", "tools", "verification"):
+        sdir = mod_root / slot
+        if not sdir.is_dir():
+            continue
+        cands = [
+            p for p in sorted(sdir.glob("*.py"))
+            if p.stem != "__init__" and f"{slot}/{p.stem}" not in excl
+            and (allowed_rel is None or p.relative_to(mod_root).as_posix() in allowed_rel)
+        ]
+        if not cands:
+            continue
+        base_fp = next((p for p in cands if p.stem == "baseline"), None)
+        if gen_num == 0 and base_fp is not None:
+            chosen = base_fp
+        elif born_gen_map:
+            evolved = [p for p in cands if born_gen_map.get(f"{slot}/{p.stem}", 0) > 0]
+            chosen = max(evolved, key=lambda p: (born_gen_map.get(f"{slot}/{p.stem}", 0), p.stem)) if evolved else (base_fp or cands[0])
+        else:
+            non_base = [p for p in cands if p.stem != "baseline"]
+            chosen = non_base[-1] if non_base else cands[0]
+        total += loc_of(chosen)
+    th_dir = mod_root / "tool_helper"
+    if th_dir.is_dir():
+        for p in sorted(th_dir.glob("*.py")):
+            if p.stem != "__init__" and f"tool_helper/{p.stem}" not in excl:
+                total += loc_of(p)
+    return total, "heuristic_per_slot_latest"
+
+
+def _modularrsi_status_active_loc(mod_root: Path, cur_files: dict[str, list[str]], excluded_keys: set[str]) -> int:
+    total = 0
+    for rel, ls in cur_files.items():
+        if not rel.endswith(".py") or Path(rel).stem == "__init__":
+            continue
+        parts = rel.split("/")
+        key = f"{parts[0]}/{Path(rel).stem}" if len(parts) >= 2 else Path(rel).stem
+        if key not in excluded_keys:
+            total += len(ls)
+    return total
+
+
+def collect_modularrsi(run_dir: Path) -> list[dict[str, Any]]:
+    """Collect per-generation snapshots from ModularRSI reporting library, status=active, and active_bundle scopes."""
+    gdirs = sorted(
+        (d for d in run_dir.glob("gen_*") if d.is_dir() and re.match(r"^gen_\d+$", d.name) and (d / "modules").is_dir()),
+        key=lambda d: int(d.name.split("_")[1]),
+    )
+    if not gdirs:
+        raise FileNotFoundError(f"No gen_*/modules directories found under {run_dir}")
+
+    arch_fp = run_dir / "archive.json"
+    born_map, excluded_keys, _ = _load_modularrsi_archive_meta(arch_fp)
+
+    if len(gdirs) == 1 and arch_fp.exists():
+        try:
+            arch = json.loads(arch_fp.read_text(errors="ignore"))
+        except Exception:
+            arch = []
+        gens_in_arch = sorted({
+            int(item["born_gen"].split("_")[1])
+            for item in arch
+            if isinstance(item, dict) and re.match(r"^gen_\d+$", str(item.get("born_gen", "")))
+        })
+        if len(gens_in_arch) > 1:
+            mod_root = gdirs[0] / "modules"
+            rounds: list[dict[str, Any]] = []
+            prev_files: dict[str, list[str]] = {}
+            for g in gens_in_arch:
+                totals = {
+                    "files": 0, "loc_total": 0, "loc_code": 0, "non_code_loc": 0, "test_loc": 0,
+                    "unimported_py_loc": 0, "chars_total": 0, "prompt_chars": 0,
+                    "tools": 0, "skills": 0, "hooks_or_mw": 0, "branch_count": 0,
+                }
+                cur_files: dict[str, list[str]] = {}
+                for item in arch:
+                    bg = str(item.get("born_gen", ""))
+                    if not re.match(r"^gen_\d+$", bg) or int(bg.split("_")[1]) > g:
+                        continue
+                    mtype, name = str(item.get("type", "")), str(item.get("name", ""))
+                    fp = mod_root / mtype / f"{name}.py"
+                    if not fp.exists():
+                        alts = list(mod_root.rglob(f"{name}.py"))
+                        fp = alts[0] if alts else fp
+                    if not fp.is_file():
+                        continue
+                    rel = fp.relative_to(mod_root).as_posix()
+                    if rel in cur_files:
+                        continue
+                    txt = fp.read_text(errors="ignore")
+                    m = inspect_text_file(rel, txt)
+                    totals["files"] += 1
+                    for k, v in m.items():
+                        totals[k] += v
+                    if mtype in ("tools", "tool_helper"):
+                        totals["tools"] += 1
+                    cur_files[rel] = txt.splitlines()
+                totals["unimported_py_loc"] = compute_unimported_py_loc(cur_files)
+                add, rem, ed = diff_trees(prev_files, cur_files) if prev_files else (0, 0, 0)
+                prev_files = cur_files
+                act_loc, act_src = _modularrsi_active_bundle_loc(
+                    mod_root, set(cur_files.keys()), born_gen_map=born_map, excluded_keys=excluded_keys, gen_num=g,
+                )
+                stat_act = _modularrsi_status_active_loc(mod_root, cur_files, excluded_keys)
+                rounds.append({
+                    "round": g, "label": f"gen_{g} (act={act_loc}/lib={totals['loc_total']})", **totals,
+                    "active_bundle_loc": act_loc, "active_bundle_source": act_src, "status_active_loc": stat_act,
+                    "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                    "tokens": None, "cost_usd": None,
+                    "score_train": None, "score_val": None, "score_test": None,
+                })
+            return rounds
+
+    # Live ModularRSI self_evo run (gen_0..gen_N + progress.json with real gen_used + nested summary tokens)
+    scores_by_gen: dict[int, list[float]] = {}
+    toks_by_gen: dict[int, list[int]] = {}
+    cost_by_gen: dict[int, list[float]] = {}
+    prog_fp = run_dir / "progress.json"
+    if prog_fp.exists():
+        try:
+            entries = json.loads(prog_fp.read_text(errors="ignore"))
+            if isinstance(entries, list):
+                for ent in entries:
+                    if not isinstance(ent, dict):
+                        continue
+                    g_num: int | None = None
+                    # 1. Real upstream field: gen_used (path string like ".../gen_2" or ".../gen_2/modules")
+                    gu = ent.get("gen_used")
+                    if isinstance(gu, str):
+                        mg = re.search(r"\bgen_(\d+)\b", gu)
+                        if mg:
+                            g_num = int(mg.group(1))
+                    # 2. Backward-compat fallback fields
+                    if g_num is None:
+                        gv = ent.get("gen") or ent.get("generation") or ent.get("gen_n")
+                        if isinstance(gv, int):
+                            g_num = gv
+                        elif isinstance(gv, str):
+                            mg = re.search(r"(\d+)$", gv)
+                            if mg:
+                                g_num = int(mg.group(1))
+                    if g_num is None:
+                        continue  # Never dump unrecognized generation records silently into gen_0
+                    for sk in ("reward", "pass_rate", "mean_reward", "score"):
+                        if isinstance(ent.get(sk), (int, float)) and not isinstance(ent.get(sk), bool):
+                            scores_by_gen.setdefault(g_num, []).append(float(ent[sk]))
+                            break
+                    t, u = _extract_tokens_cost(ent)
+                    if t is not None:
+                        toks_by_gen.setdefault(g_num, []).append(t)
+                    if u is not None:
+                        cost_by_gen.setdefault(g_num, []).append(u)
+        except Exception:
+            pass
+
+    rounds = []
+    prev_files = {}
+    for idx, gdir in enumerate(gdirs):
+        g_num = int(gdir.name.split("_")[1])
+        mod_root = gdir / "modules"
+        # Use per-gen archive.json if present, else run-root archive.json
+        g_born, g_excl = born_map, excluded_keys
+        if (gdir / "archive.json").is_file():
+            g_born, g_excl, _ = _load_modularrsi_archive_meta(gdir / "archive.json")
+        tot, fls = snapshot_directory(mod_root)
+        add, rem, ed = diff_trees(prev_files, fls) if idx > 0 and prev_files else (0, 0, 0)
+        prev_files = fls
+        act_loc, act_src = _modularrsi_active_bundle_loc(
+            mod_root, born_gen_map=g_born or None, excluded_keys=g_excl, gen_num=g_num,
+        )
+        stat_act = _modularrsi_status_active_loc(mod_root, fls, g_excl)
+        sc_tr = round(statistics.mean(scores_by_gen[g_num]), 4) if g_num in scores_by_gen else None
+        tok = int(sum(toks_by_gen[g_num])) if g_num in toks_by_gen else None
+        usd = round(sum(cost_by_gen[g_num]), 5) if g_num in cost_by_gen else None
+        rounds.append({
+            "round": g_num, "label": f"gen_{g_num} (act={act_loc}/lib={tot['loc_total']})", **tot,
+            "active_bundle_loc": act_loc, "active_bundle_source": act_src, "status_active_loc": stat_act,
+            "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+            "tokens": tok, "cost_usd": usd,
+            "score_train": sc_tr, "score_val": None, "score_test": None,
+        })
+    return rounds
+
+
+def _parse_ahe_iteration_scores(yaml_fp: Path) -> dict[int, float]:
+    """Parse AHE experiment/iteration_scores.yaml into {iteration: pass_at_1} using pure Python stdlib (or PyYAML if available)."""
+    out: dict[int, float] = {}
+    if not yaml_fp.is_file():
+        return out
+    txt = yaml_fp.read_text(errors="ignore")
+    try:
+        import yaml  # type: ignore
+        data = yaml.safe_load(txt) or {}
+        for row in data.get("scores") or []:
+            if not isinstance(row, dict) or not isinstance(row.get("iteration"), int):
+                continue
+            pa = row.get("pass_at") or {}
+            sc = pa.get(1, pa.get("1", row.get("pass_rate")))
+            if isinstance(sc, (int, float)):
+                out[int(row["iteration"])] = round(float(sc), 4)
+        if out:
+            return out
+    except Exception:
+        pass
+    # Pure-stdlib fallback parser for AHE's standard scores list
+    cur_iter: int | None = None
+    in_pass_at = False
+    for raw_ln in txt.splitlines():
+        m_it = re.match(r"^\s*-\s*iteration\s*:\s*(\d+)\s*$", raw_ln)
+        if m_it:
+            cur_iter = int(m_it.group(1))
+            in_pass_at = False
+            continue
+        if cur_iter is None:
+            continue
+        if re.match(r"^\s*pass_at\s*:\s*$", raw_ln):
+            in_pass_at = True
+            continue
+        if in_pass_at:
+            m_p1 = re.match(r"^\s*['\"]?1['\"]?\s*:\s*([0-9.eE+-]+)", raw_ln)
+            if m_p1:
+                out[cur_iter] = round(float(m_p1.group(1)), 4)
+                in_pass_at = False
+                continue
+            if raw_ln.strip() and not raw_ln.startswith(("      ", "\t\t")):
+                in_pass_at = False
+        m_pr = re.match(r"^\s*pass_rate\s*:\s*([0-9.eE+-]+)", raw_ln)
+        if m_pr and cur_iter not in out:
+            out[cur_iter] = round(float(m_pr.group(1)), 4)
+    return out
+
+
+def _ahe_trials_metrics(root_dir: Path) -> tuple[float | None, int | None, float | None]:
+    """Read Harbor trial result.json files -> (mean_pass_rate, total_tokens, total_cost_usd)."""
+    if not root_dir.is_dir():
+        return None, None, None
+    rewards_by_task: dict[str, list[float]] = {}
+    tok_sum = 0
+    has_tok = False
+    cost_sum = 0.0
+    has_cost = False
+    for rf in sorted(root_dir.rglob("result.json")):
+        try:
+            d = json.loads(rf.read_text(errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(d, dict):
+            continue
+        # Only trial-level result.json has agent_result or verifier_result (skip job-level summary result.json)
+        if "verifier_result" not in d and "agent_result" not in d and "exception_info" not in d:
+            continue
+        tname = str(d.get("task_name") or rf.parent.name.split("__", 1)[0])
+        vr = d.get("verifier_result") or {}
+        rews = vr.get("rewards") if isinstance(vr, dict) else None
+        val = None
+        if isinstance(rews, dict) and "reward" in rews and isinstance(rews["reward"], (int, float)):
+            val = 1.0 if float(rews["reward"]) >= 1.0 else 0.0
+        elif isinstance(d.get("reward"), (int, float)):
+            val = 1.0 if float(d["reward"]) >= 1.0 else 0.0
+        else:
+            val = 0.0
+        rewards_by_task.setdefault(tname, []).append(val)
+        ar = d.get("agent_result")
+        if isinstance(ar, dict):
+            t, u = _extract_tokens_cost(ar)
+            if t is not None:
+                tok_sum += t
+                has_tok = True
+            if u is not None:
+                cost_sum += u
+                has_cost = True
+    if not rewards_by_task:
+        return None, (tok_sum if has_tok else None), (round(cost_sum, 5) if has_cost else None)
+    mean_pass = round(statistics.mean(statistics.mean(vs) for vs in rewards_by_task.values()), 4)
+    return mean_pass, (tok_sum if has_tok else None), (round(cost_sum, 5) if has_cost else None)
+
+
+def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
+    """Collect per-iteration NexAU workspace snapshots from AHE (`evolve.py` or `ahe-evo-run`).
+
+    In AHE, `experiment/runs/iteration_001/input/workspace` is the seed (round 0),
+    `iteration_NNN/input/workspace` is the harness evaluated at iteration NNN (= output of evolve step NNN-1),
+    and `experiment/workspace` is the final harness after the last evolve step.
+    """
+    exp = run_dir / "experiment" if (run_dir / "experiment").is_dir() else run_dir
+    runs_dir = exp / "runs"
+    scores_by_iter = _parse_ahe_iteration_scores(exp / "iteration_scores.yaml")
+
+    iter_dirs = sorted(
+        (d for d in runs_dir.glob("iteration_*") if d.is_dir() and re.match(r"^iteration_\d+$", d.name)),
+        key=lambda d: int(d.name.split("_")[1]),
+    ) if runs_dir.is_dir() else []
+
+    if not iter_dirs:
+        raise FileNotFoundError(f"No experiment/runs/iteration_* directories found under {run_dir}")
+
+    rounds: list[dict[str, Any]] = []
+    prev_files: dict[str, list[str]] = {}
+    last_iter_num = 0
+
+    for idir in iter_dirs:
+        it_num = int(idir.name.split("_")[1])
+        last_iter_num = it_num
+        r_idx = it_num - 1  # iteration_001 evaluates the seed -> round 0
+        ws_snap = idir / "input" / "workspace"
+        if not ws_snap.is_dir():
+            continue
+        tot, fls = snapshot_directory(ws_snap)
+        add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+        prev_files = fls
+        bench_pass, bench_tok, bench_cost = _ahe_trials_metrics(idir / "input" / "benchmark")
+        sc_val = scores_by_iter.get(it_num, bench_pass)
+        ho_pass, _, _ = _ahe_trials_metrics(run_dir / "heldout" / f"iteration_{it_num:03d}")
+        rounds.append({
+            "round": r_idx,
+            "label": "seed (iter_001)" if r_idx == 0 else f"iter_{it_num:03d}",
+            **tot,
+            "active_bundle_loc": tot["loc_total"] - tot["non_code_loc"] - tot["test_loc"],
+            "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+            "tokens": bench_tok, "cost_usd": bench_cost,
+            "score_train": sc_val, "score_val": sc_val, "score_test": ho_pass,
+        })
+
+    # Final workspace after the last evolve step (only append if changed from last evaluated snapshot)
+    final_ws = exp / "workspace"
+    if final_ws.is_dir():
+        tot, fls = snapshot_directory(final_ws)
+        add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+        if not rounds or add or rem or ed:
+            ho_final, _, _ = _ahe_trials_metrics(run_dir / "heldout" / "final")
+            fs_pass, fs_tok, fs_cost = _ahe_trials_metrics(run_dir / "final_eval" / "final")
+            rounds.append({
+                "round": last_iter_num,
+                "label": "final (post-evolve)",
+                **tot,
+                "active_bundle_loc": tot["loc_total"] - tot["non_code_loc"] - tot["test_loc"],
+                "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                "tokens": fs_tok, "cost_usd": fs_cost,
+                "score_train": fs_pass, "score_val": fs_pass, "score_test": ho_final,
+            })
+    return rounds
+
+
+# ---------------------------------------------------------------------------
+# Generic Git Repo Collector
+# ---------------------------------------------------------------------------
+
+def collect_generic_git(repo_dir: Path, subdir: str = "") -> list[dict[str, Any]]:
+    shas = [s.strip() for s in subprocess.check_output(["git", "-C", str(repo_dir), "rev-list", "--reverse", "HEAD"], text=True).splitlines() if s.strip()]
+    rounds, prev_files = [], {}
+    for idx, sha in enumerate(shas):
+        msg = subprocess.check_output(["git", "-C", str(repo_dir), "show", "-s", "--format=%s", sha], text=True).strip()[:28]
+        ls_args = ["git", "-C", str(repo_dir), "ls-tree", "-r", "--name-only", sha] + ([subdir] if subdir else [])
+        paths = [p.strip() for p in subprocess.check_output(ls_args, text=True).splitlines() if p.strip()]
+        totals = {"files": 0, "loc_total": 0, "loc_code": 0, "non_code_loc": 0, "test_loc": 0, "unimported_py_loc": 0, "chars_total": 0, "prompt_chars": 0, "tools": 0, "skills": 0, "hooks_or_mw": 0, "branch_count": 0}
+        cur_files: dict[str, list[str]] = {}
+        for rel in paths:
+            if (set(rel.split("/")) & SKIP_DIRS) or Path(rel).suffix.lower() not in ALL_EXTS:
+                continue
+            try:
+                blob = subprocess.check_output(["git", "-C", str(repo_dir), "show", f"{sha}:{rel}"], text=True, errors="ignore")
+            except Exception:
+                continue
+            m = inspect_text_file(rel, blob)
+            totals["files"] += 1
+            for k, v in m.items():
+                totals[k] += v
+            cur_files[rel] = blob.splitlines()
+        totals["unimported_py_loc"] = compute_unimported_py_loc(cur_files)
+        add, rem, ed = diff_trees(prev_files, cur_files) if idx > 0 else (0, 0, 0)
+        prev_files = cur_files
+        rounds.append({
+            "round": idx, "label": f"{sha[:7]} {msg}"[:28], **totals,
+            "active_bundle_loc": totals["loc_total"] - totals["non_code_loc"] - totals["test_loc"],
+            "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+            "tokens": None, "cost_usd": None,
+            "score_train": None, "score_val": None, "score_test": None,
+        })
+    return rounds
+
+
+def summarize_rounds(
+    framework: str,
+    run_name: str,
+    rounds: list[dict[str, Any]],
+    proposer_model: str = "",
+    solver_model: str = "",
+) -> dict[str, Any]:
+    if not rounds:
+        return {"framework": framework, "run_name": run_name, "rounds": [], "summary": {}}
+    r0, rl = rounds[0], rounds[-1]
+    base_loc = max(r0.get("loc_total") or 1, 1)
+    base_act = max(r0.get("active_bundle_loc") or base_loc, 1)
+    max_loc = max(r.get("loc_total", 0) for r in rounds)
+    steps = [r for r in rounds[1:] if (r.get("added", 0) or r.get("removed", 0) or r.get("edited", 0))]
+    tot_add = sum(r.get("added", 0) for r in rounds[1:])
+    tot_rem = sum(r.get("removed", 0) for r in rounds[1:])
+    tot_ed = sum(r.get("edited", 0) for r in rounds[1:])
+    toks = [r["tokens"] for r in rounds if isinstance(r.get("tokens"), (int, float))]
+    costs = [r["cost_usd"] for r in rounds if isinstance(r.get("cost_usd"), (int, float))]
+    summary = {
+        "n_rounds": len(rounds) - 1,
+        "loc_start": r0.get("loc_total", 0),
+        "loc_end": rl.get("loc_total", 0),
+        "loc_max": max_loc,
+        "loc_ratio_end": round((rl.get("loc_total") or 0) / base_loc, 2),
+        "active_start": r0.get("active_bundle_loc") if r0.get("active_bundle_loc") is not None else r0.get("loc_total", 0),
+        "active_end": rl.get("active_bundle_loc") if rl.get("active_bundle_loc") is not None else rl.get("loc_total", 0),
+        "active_ratio_end": round((rl.get("active_bundle_loc") if rl.get("active_bundle_loc") is not None else (rl.get("loc_total") or 0)) / base_act, 2),
+        "tools_start": r0.get("tools"),
+        "tools_end": rl.get("tools"),
+        "skills_start": r0.get("skills"),
+        "skills_end": rl.get("skills"),
+        "prompt_chars_start": r0.get("prompt_chars"),
+        "prompt_chars_end": rl.get("prompt_chars"),
+        "non_code_loc_end": rl.get("non_code_loc"),
+        "test_loc_end": rl.get("test_loc"),
+        "unimported_py_loc_end": rl.get("unimported_py_loc"),
+        "branch_start": r0.get("branch_count"),
+        "branch_end": rl.get("branch_count"),
+        "total_added": tot_add,
+        "total_removed": tot_rem,
+        "total_edited": tot_ed,
+        "add_del_ratio": round(tot_add / max(tot_rem, 1), 2),
+        "net_grow_steps": sum(1 for r in steps if r.get("net_delta", 0) > 0),
+        "net_shrink_steps": sum(1 for r in steps if r.get("net_delta", 0) < 0),
+        "active_steps": len(steps),
+        "total_tokens": int(sum(toks)) if toks else None,
+        "total_cost_usd": round(sum(costs), 4) if costs else None,
+        "score_start": r0.get("score_val") if r0.get("score_val") is not None else r0.get("score_train"),
+        "score_end": rl.get("score_val") if rl.get("score_val") is not None else rl.get("score_train"),
+        "score_test_end": rl.get("score_test"),
+    }
+    if r0.get("status_active_loc") is not None and rl.get("status_active_loc") is not None:
+        sa0 = max(r0["status_active_loc"], 1)
+        summary["status_active_start"] = r0["status_active_loc"]
+        summary["status_active_end"] = rl["status_active_loc"]
+        summary["status_active_ratio_end"] = round(rl["status_active_loc"] / sa0, 2)
+    if rl.get("active_bundle_source"):
+        summary["active_bundle_source"] = rl["active_bundle_source"]
+    if proposer_model:
+        summary["proposer_model"] = proposer_model
+    if solver_model:
+        summary["solver_model"] = solver_model
+    return {
+        "framework": framework,
+        "run_name": run_name,
+        "summary": summary,
+        "rounds": rounds,
+    }
+
+
+def write_snapshot(payload: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    jp, cp = out_dir / "rounds.json", out_dir / "rounds.csv"
+    jp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
+    fields = [
+        "round", "label", "files", "loc_total", "loc_code", "active_bundle_loc", "status_active_loc",
+        "non_code_loc", "test_loc", "unimported_py_loc", "chars_total", "prompt_chars",
+        "added", "removed", "edited", "net_delta", "tools", "skills", "hooks_or_mw",
+        "branch_count", "tokens", "cost_usd", "score_train", "score_val", "score_test",
+    ]
+    with cp.open("w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        for r in payload["rounds"]:
+            w.writerow(r)
+    return jp, cp
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Extract strict per-round harness bloat snapshots (v5).")
+    ap.add_argument("--framework", required=True, choices=list(FRAMEWORKS))
+    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--name", default="")
+    ap.add_argument("--subdir", default="")
+    ap.add_argument("--proposer", default="", help="Actual proposer model used (recorded in summary)")
+    ap.add_argument("--solver", default="", help="Actual solver/executor model used (recorded in summary)")
+    ap.add_argument("--out-dir", required=True)
+    args = ap.parse_args()
+
+    rdir = Path(args.run_dir).expanduser().resolve()
+    name = args.name or rdir.name
+    if args.framework == "generic-git":
+        rounds = collect_generic_git(rdir, subdir=args.subdir)
+    elif args.framework == "meta-harness":
+        rounds = collect_meta_harness(rdir, run_name=name)
+    else:
+        dispatch = {
+            "pluginrsi": collect_pluginrsi,
+            "modularrsi": collect_modularrsi,
+            "ahe": collect_ahe,
+        }
+        rounds = dispatch[args.framework](rdir)
+    payload = summarize_rounds(args.framework, name, rounds, proposer_model=args.proposer, solver_model=args.solver)
+    jp, cp = write_snapshot(payload, Path(args.out_dir))
+    s = payload["summary"]
+    act_note = f" | active {s.get('active_start')}->{s.get('active_end')} ({s.get('active_ratio_end')}x)" if s.get("active_end") != s.get("loc_end") else ""
+    print(f"[snapshot] {args.framework}/{name}: {s.get('n_rounds', 0)}r | LOC {s.get('loc_start')}->{s.get('loc_end')} ({s.get('loc_ratio_end')}x){act_note} | "
+          f"+{s.get('total_added')}/-{s.get('total_removed')} | unimp_py={s.get('unimported_py_loc_end')} | tests={s.get('test_loc_end')}")
+    print(f"[snapshot] wrote {jp} and {cp}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

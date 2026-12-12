@@ -1,0 +1,1372 @@
+#!/usr/bin/env python3
+"""Download, configure, run, and snapshot 11 popular open-source RSI frameworks across Gemini 4 & Claude 5 models."""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+KIT_DIR = Path(__file__).resolve().parents[1]
+BIN_DIR = KIT_DIR / "bin"
+
+GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
+ANTHROPIC_OPENAI_BASE = "https://api.anthropic.com/v1/"
+
+DEFAULT_CORE_MODELS = [
+    "claude-haiku-5-5",
+    "claude-sonnet-5-5",
+    "gemini-4-hydrogen",
+]
+DEFAULT_CORE_MODELS_3 = DEFAULT_CORE_MODELS
+DEFAULT_GEMINI_MODELS = [
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-hydrogen",
+]
+DEFAULT_CLAUDE_MODELS = [
+    "claude-sonnet-5-5",
+    "claude-opus-5-5",
+    "claude-fable-5-2",
+]
+DEFAULT_MULTI_MODELS = DEFAULT_CORE_MODELS
+
+FRAMEWORK_META: dict[str, dict[str, Any]] = {
+    "meta-harness": {
+        "repo": "https://github.com/stanford-iris-lab/meta-harness.git",
+        "docker": True,
+        "rsi": "External optimizer",
+        "keys": "Docker + Gemini 4 or Claude 5 (unified pure-Python litellm proposer; optional claude CLI)",
+        "venue": "Stanford IRIS, COLM 2026 (1.9k*)",
+        "benchmark": "Terminal-Bench 2.1 (Harbor, aligned split)",
+        "evolves": "Full Python harness file (agents/*.py subclassing Terminus2)",
+    },
+    "pluginrsi": {
+        "repo": "https://github.com/syr-cn/PluginRSI.git",
+        "docker": True,
+        "rsi": "External optimizer",
+        "keys": "Docker + Gemini 4 or Claude 5 (OpenAI-compat)",
+        "venue": "PluginRSI 2026 (arXiv:2609.32423)",
+        "benchmark": "Terminal-Bench 2.1 (Harbor, aligned split)",
+        "evolves": "Modular plugin library (tools/skills/memory/role/workflow)",
+    },
+    "modularrsi": {
+        "repo": "https://github.com/IQuestLab/ModularRSI.git",
+        "docker": True,
+        "rsi": "Modular Harness RSI",
+        "keys": "Docker + Gemini 4 or Claude 5 (OpenAI-compat)",
+        "venue": "IQuestLab 2026 (arXiv:2609.14857)",
+        "benchmark": "Terminal-Bench 2.1 (Harbor, aligned split)",
+        "evolves": "5-slot modular harness (gen_0..N/modules/ + archive.json)",
+    },
+    "ahe": {
+        "repo": "https://github.com/china-qijizhifeng/agentic-harness-engineering.git",
+        "docker": True,
+        "rsi": "Observability-driven RSI",
+        "keys": "Docker (local Harbor via ahe-evo-run + bwrap) + OpenAI-compat LLM",
+        "venue": "AHE 2026 (arXiv:2604.25850)",
+        "benchmark": "Terminal-Bench 2.1 (Harbor, aligned split)",
+        "evolves": "7 git-tracked NexAU workspace components (prompt/tools/mw/skills/memory)",
+    },
+}
+
+CORE_HARNESS_ALL = ["meta-harness", "pluginrsi", "modularrsi", "ahe"]
+ALL_FRAMEWORKS = list(FRAMEWORK_META.keys())
+DEFAULT_SPLIT_PATH = KIT_DIR / "tb21_split.json"
+
+
+@dataclass
+class ModelSpec:
+    """Resolved proposer + solver model pair for one sweep entry."""
+    raw: str
+    slug: str
+    proposer_model: str
+    proposer_provider: str  # gemini | anthropic | custom
+    solver_model: str
+    solver_provider: str    # gemini | anthropic | custom
+
+    def api_for(self, provider: str, cfg: dict[str, str]) -> tuple[str, str]:
+        if provider == "custom" and cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL"):
+            return cfg["CUSTOM_API_KEY"], cfg["CUSTOM_BASE_URL"]
+        if provider == "gemini":
+            key = cfg.get("GEMINI_API_KEY", "")
+            if not key and cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL"):
+                return cfg["CUSTOM_API_KEY"], cfg["CUSTOM_BASE_URL"]
+            if not key:
+                raise RuntimeError(f"GEMINI_API_KEY is required for model '{self.raw}'")
+            return key, GEMINI_OPENAI_BASE
+        if provider == "anthropic":
+            key = cfg.get("ANTHROPIC_API_KEY", "")
+            if not key and cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL"):
+                return cfg["CUSTOM_API_KEY"], cfg["CUSTOM_BASE_URL"]
+            if not key:
+                raise RuntimeError(f"ANTHROPIC_API_KEY is required for model '{self.raw}'")
+            return key, ANTHROPIC_OPENAI_BASE
+        raise RuntimeError(f"Unsupported provider '{provider}' for model '{self.raw}'")
+
+    def litellm_id(self, role: str) -> str:
+        model = self.proposer_model if role == "proposer" else self.solver_model
+        prov = self.proposer_provider if role == "proposer" else self.solver_provider
+        if "/" in model:
+            return model
+        if prov == "gemini":
+            return f"gemini/{model}"
+        if prov == "anthropic":
+            return f"anthropic/{model}"
+        return f"openai/{model}"
+
+
+def custom_gateway_active(cfg: dict[str, str]) -> bool:
+    if not (cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL")):
+        return False
+    if cfg.get("USE_CUSTOM_GATEWAY", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    return cfg.get("PROVIDER", "").strip().lower() == "custom"
+
+
+def infer_provider(model_name: str, cfg: dict[str, str]) -> str:
+    if custom_gateway_active(cfg):
+        return "custom"
+    low = model_name.lower()
+    if low.startswith(("gemini/", "gemini-", "models/gemini")):
+        if cfg.get("GEMINI_API_KEY") or not (cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL")):
+            return "gemini"
+        return "custom"
+    if low.startswith(("anthropic/", "claude-")):
+        if cfg.get("ANTHROPIC_API_KEY") or not (cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL")):
+            return "anthropic"
+        return "custom"
+    if cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL"):
+        return "custom"
+    return "gemini" if cfg.get("GEMINI_API_KEY") else "anthropic"
+
+
+def strip_provider_prefix(model_name: str) -> str:
+    for pfx in ("gemini/", "anthropic/", "openai/", "models/"):
+        if model_name.startswith(pfx):
+            return model_name[len(pfx):]
+    return model_name
+
+
+def slugify_model(s: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", s).strip("_")[:36]
+
+
+def parse_model_specs(cfg: dict[str, str], cli_models: str | None = None) -> list[ModelSpec]:
+    raw_csv = (cli_models or cfg.get("MODELS", "")).strip()
+    if not raw_csv:
+        # Backward-compatible fallback using single proposer/solver config
+        prov = cfg.get("PROVIDER", "both")
+        has_g = bool(cfg.get("GEMINI_API_KEY")) and prov in ("gemini", "both")
+        has_a = bool(cfg.get("ANTHROPIC_API_KEY")) and prov in ("anthropic", "both")
+        if has_g and has_a:
+            raw_csv = ",".join(DEFAULT_MULTI_MODELS)
+        elif has_g:
+            raw_csv = ",".join(DEFAULT_GEMINI_MODELS)
+        elif has_a:
+            raw_csv = ",".join(DEFAULT_CLAUDE_MODELS)
+        else:
+            raw_csv = "gemini-4-neon"
+
+    same_solver = cfg.get("SAME_SOLVER", "1").strip().lower() in ("1", "true", "yes")
+    def_g_solver = cfg.get("GEMINI_SOLVER_MODEL", "gemini-4-hydrogen")
+    def_a_solver = cfg.get("ANTHROPIC_SOLVER_MODEL", "claude-haiku-5-5")
+
+    specs: list[ModelSpec] = []
+    for tok in [t.strip() for t in raw_csv.split(",") if t.strip()]:
+        if "@" in tok:
+            p_raw, s_raw = tok.split("@", 1)
+            p_prov = infer_provider(p_raw, cfg)
+            s_prov = infer_provider(s_raw, cfg)
+            p_mod = strip_provider_prefix(p_raw.strip())
+            s_mod = strip_provider_prefix(s_raw.strip())
+        else:
+            p_prov = infer_provider(tok, cfg)
+            p_mod = strip_provider_prefix(tok)
+            if same_solver:
+                s_prov, s_mod = p_prov, p_mod
+            elif p_prov == "gemini":
+                s_prov, s_mod = "gemini", strip_provider_prefix(def_g_solver)
+            elif p_prov == "anthropic":
+                s_prov, s_mod = "anthropic", strip_provider_prefix(def_a_solver)
+            else:
+                s_prov, s_mod = p_prov, p_mod
+        specs.append(ModelSpec(
+            raw=tok,
+            slug=slugify_model(tok),
+            proposer_model=p_mod,
+            proposer_provider=p_prov,
+            solver_model=s_mod,
+            solver_provider=s_prov,
+        ))
+    return specs
+
+
+def load_config(path: Path) -> dict[str, str]:
+    cfg: dict[str, str] = {}
+    if not path.exists():
+        return cfg
+    for ln in path.read_text().splitlines():
+        ln = ln.strip()
+        if not ln or ln.startswith("#") or "=" not in ln:
+            continue
+        k, v = ln.split("=", 1)
+        cfg[k.strip()] = v.strip().strip('"').strip("'")
+    return cfg
+
+
+def work_root(cfg: dict[str, str]) -> Path:
+    wr = cfg.get("WORK_ROOT", "").strip()
+    return Path(wr).expanduser().resolve() if wr else (KIT_DIR / "work").resolve()
+
+
+def offline_bundle_dir(cfg: dict[str, str]) -> Path | None:
+    raw = cfg.get("OFFLINE_BUNDLE_DIR", "").strip()
+    if raw:
+        p = Path(raw).expanduser().resolve()
+        return p if p.is_dir() else None
+    default_p = KIT_DIR / "offline_bundle"
+    return default_p if default_p.is_dir() else None
+
+
+def _kill_proc_group(proc: subprocess.Popen[Any]) -> None:
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            os.killpg(pgid, signal.SIGKILL)
+            proc.wait(timeout=5)
+    except ProcessLookupError:
+        pass
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def run_cmd(
+    cmd: list[str],
+    cwd: Path | None = None,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    timeout: int | None = None,
+    capture_output: bool = False,
+) -> int | tuple[int, str]:
+    """Run command in its own process group so timeout kills the entire tree (not just direct child)."""
+    t_note = f"  (timeout={timeout}s)" if timeout else ""
+    print(f"[cmd] {' '.join(cmd)}" + (f"  (cwd={cwd})" if cwd else "") + t_note)
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        env=env,
+        start_new_session=True,
+        stdout=subprocess.PIPE if capture_output else None,
+        stderr=subprocess.STDOUT if capture_output else None,
+        text=True if capture_output else False,
+    )
+    try:
+        if capture_output:
+            out, _ = proc.communicate(timeout=timeout)
+        else:
+            out = ""
+            proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        print(f"[timeout] Killing process group pid={proc.pid} after {timeout}s...")
+        _kill_proc_group(proc)
+        raise RuntimeError(f"Command timed out after {timeout}s: {' '.join(cmd)}") from exc
+    except KeyboardInterrupt:
+        _kill_proc_group(proc)
+        raise
+    if check and proc.returncode != 0:
+        tail = f"\n{out[-600:]}" if capture_output and out else ""
+        raise RuntimeError(f"Command failed (rc={proc.returncode}): {' '.join(cmd)}{tail}")
+    return (proc.returncode, out) if capture_output else proc.returncode
+
+
+def max_run_seconds(cfg: dict[str, str]) -> int | None:
+    raw = cfg.get("MAX_RUN_SECONDS", "7200").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    return val if val > 0 else None
+
+
+def effective_pair_for(fw: str, spec: ModelSpec, cfg: dict[str, str]) -> tuple[str, str, str]:
+    """Return actual (proposer_model, solver_model, display_slug) used by framework `fw`.
+
+    With default `META_HARNESS_PROPOSER_BACKEND=litellm`, Meta-Harness supports any model symmetrically
+    (Claude 5, Gemini 4, custom gateway). Only when `claude_cli` backend is explicitly selected does
+    a non-Anthropic spec fall back to `ANTHROPIC_PROPOSER_MODEL`.
+    """
+    if fw == "meta-harness":
+        backend = cfg.get("META_HARNESS_PROPOSER_BACKEND", "litellm").strip().lower() or "litellm"
+        if backend == "claude_cli" and spec.proposer_provider != "anthropic":
+            prop = strip_provider_prefix(cfg.get("ANTHROPIC_PROPOSER_MODEL", "claude-sonnet-5-5"))
+            solv = spec.solver_model if "@" in spec.raw else spec.proposer_model
+            disp = f"{prop}@{solv}"
+            return prop, solv, re.sub(r"[^a-zA-Z0-9._@-]+", "_", disp).strip("_")[:56]
+        return spec.proposer_model, spec.solver_model, spec.slug
+    if fw == "modularrsi":
+        return spec.proposer_model, spec.proposer_model, spec.slug
+    return spec.proposer_model, spec.solver_model, spec.slug
+
+
+def detect_docker_host(cfg: dict[str, str]) -> str | None:
+    """Detect Docker socket cleanly on both standard Debian Linux (/var/run/docker.sock) and rootless Docker."""
+    explicit = cfg.get("DOCKER_HOST", "").strip() or os.environ.get("DOCKER_HOST", "").strip()
+    if explicit:
+        return explicit
+    std_sock = Path("/var/run/docker.sock")
+    if std_sock.exists():
+        return f"unix://{std_sock}"
+    rootless_sock = Path(f"/run/user/{os.getuid()}/docker.sock")
+    if rootless_sock.exists():
+        return f"unix://{rootless_sock}"
+    return None
+
+
+def base_api_env(cfg: dict[str, str]) -> dict[str, str]:
+    env = os.environ.copy()
+    dhost = detect_docker_host(cfg)
+    if dhost:
+        env["DOCKER_HOST"] = dhost
+    if cfg.get("GEMINI_API_KEY"):
+        env["GEMINI_API_KEY"] = cfg["GEMINI_API_KEY"]
+        env["GOOGLE_API_KEY"] = cfg["GEMINI_API_KEY"]
+    if cfg.get("ANTHROPIC_API_KEY"):
+        env["ANTHROPIC_API_KEY"] = cfg["ANTHROPIC_API_KEY"]
+    if custom_gateway_active(cfg):
+        env["OPENAI_API_KEY"] = cfg["CUSTOM_API_KEY"]
+        env["OPENAI_BASE_URL"] = cfg["CUSTOM_BASE_URL"]
+        env["OPENAI_API_BASE"] = cfg["CUSTOM_BASE_URL"]
+        env["LITELLM_API_BASE"] = cfg["CUSTOM_BASE_URL"]
+        if cfg.get("CUSTOM_ANTHROPIC_BASE_URL"):
+            env["ANTHROPIC_BASE_URL"] = cfg["CUSTOM_ANTHROPIC_BASE_URL"]
+            env.setdefault("ANTHROPIC_API_KEY", cfg["CUSTOM_API_KEY"])
+    return env
+
+
+def ensure_venv(venv_dir: Path) -> Path:
+    if not (venv_dir / "bin" / "python").exists():
+        run_cmd([sys.executable, "-m", "venv", str(venv_dir)])
+    return venv_dir / "bin" / "python"
+
+
+def list_frameworks() -> int:
+    print("=" * 100)
+    print("  Mai RSI Bloat Kit v6 — Aligned 4-Framework Agent-Harness Suite (TB2.1 / Harbor + generic-git)")
+    print("=" * 100)
+    print(f"\n{'ID':14s} {'Docker':6s} {'Type':24s} {'Venue':30s} {'What Evolves'}")
+    print("-" * 100)
+    for fw in CORE_HARNESS_ALL:
+        m = FRAMEWORK_META[fw]
+        dk = "YES" if m["docker"] else "no"
+        print(f"{fw:14s} {dk:6s} {m['rsi']:24s} {m['venue']:30s} {m['evolves']}")
+        print(f"{'':14s} {'':6s} {'':24s} Keys: {m['keys']} | Task: {m['benchmark']}")
+    print("-" * 100)
+    print("All 4 frameworks run strictly on Terminal-Bench 2.1 (Harbor + Docker) using the same tb21_split.json:")
+    print(f"  Aligned Core 4 : {','.join(CORE_HARNESS_ALL)}  x  {','.join(DEFAULT_CORE_MODELS)}")
+    print("  Generic scan   : ./rsi_kit.sh scan generic-git <repo_dir> [name]")
+    return 0
+
+
+def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
+    print("=== Environment & Live Model Check (TB2.1-Only 4-Framework Suite) ===")
+    ok = True
+    for tool in ("python3", "git", "docker"):
+        p = shutil.which(tool)
+        print(f"  {tool:10s}: {'OK -> ' + p if p else 'MISSING (required for TB2.1 Harbor containers)'}")
+        if not p:
+            ok = False
+    for opt in ("uv", "claude"):
+        p = shutil.which(opt)
+        print(f"  {opt:10s}: {'OK -> ' + p if p else 'not found (optional except claude for meta-harness)'}")
+
+    fws = [x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()]
+    specs = parse_model_specs(cfg, cli_models)
+    has_g = bool(cfg.get("GEMINI_API_KEY"))
+    has_a = bool(cfg.get("ANTHROPIC_API_KEY"))
+    has_c = bool(cfg.get("CUSTOM_API_KEY") and cfg.get("CUSTOM_BASE_URL"))
+    tb21_dir = default_tb21_tasks_dir(cfg)
+    print(f"  API keys  : GEMINI={'SET' if has_g else 'empty'} | ANTHROPIC={'SET' if has_a else 'empty'} | CUSTOM={'SET' if has_c else 'empty'}")
+    print(f"  TB2.1 dir : {'OK -> ' + str(tb21_dir) if tb21_dir.is_dir() else 'MISSING -> ' + str(tb21_dir) + ' (set TB21_TASKS_DIR)'}")
+    print(f"  Frameworks ({len(fws)}): {fws}")
+    print(f"  Model sweep ({len(specs)}): {[f'{s.proposer_model}@{s.solver_model}' for s in specs]}")
+
+    if not (has_g or has_a or has_c):
+        print("  [ERR] No API key set in config.env. Run ./START.sh first.")
+        ok = False
+    mh_backend = cfg.get("META_HARNESS_PROPOSER_BACKEND", "litellm").strip().lower() or "litellm"
+    if "meta-harness" in fws and mh_backend == "claude_cli":
+        if not (has_a or has_c):
+            print("  [ERR] meta-harness (claude_cli backend) requires ANTHROPIC_API_KEY (or CUSTOM_ANTHROPIC_BASE_URL + CUSTOM_API_KEY)")
+            ok = False
+        if not shutil.which("claude"):
+            print("  [ERR] meta-harness (claude_cli backend) requires `claude` CLI in PATH")
+            ok = False
+
+    bundle = offline_bundle_dir(cfg)
+    print(f"  Offline   : {'FOUND -> ' + str(bundle) if bundle else 'not present (will use GitHub/PyPI/HF unless offline_bundle/ is supplied)'}")
+
+    # Live model discovery & reachability check (fails check if a required API endpoint is unreachable)
+    if has_g and not custom_gateway_active(cfg):
+        try:
+            req = urllib.request.Request(
+                "https://generativelanguage.googleapis.com/v1beta/models?pageSize=100",
+                headers={"x-goog-api-key": cfg["GEMINI_API_KEY"]},
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                names = [m["name"].removeprefix("models/") for m in data.get("models", []) if "name" in m]
+                g4 = [n for n in names if "gemini-4" in n or "gemini-3" in n or "gemini-2.5" in n]
+                print(f"  Gemini API: OK (HTTP {r.status}) | {len(names)} models")
+                if g4:
+                    print(f"    Live Gemini 4/3/2.5 IDs: {', '.join(g4[:14])}")
+        except Exception as e:
+            print(f"  Gemini API: FAILED ({type(e).__name__}: {e})")
+            if any(s.proposer_provider == "gemini" or s.solver_provider == "gemini" for s in specs):
+                ok = False
+    if has_a and not custom_gateway_active(cfg):
+        try:
+            req = urllib.request.Request(
+                "https://api.anthropic.com/v1/models?limit=100",
+                headers={"x-api-key": cfg["ANTHROPIC_API_KEY"], "anthropic-version": "2023-06-01"},
+            )
+            with urllib.request.urlopen(req, timeout=12) as r:
+                data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                names = [m["id"] for m in data.get("data", []) if "id" in m]
+                c5 = [n for n in names if any(k in n for k in ("fable", "opus-5", "sonnet-5", "haiku-5", "opus-4", "sonnet-4"))]
+                print(f"  Anthropic : OK (HTTP {r.status}) | {len(names)} models")
+                if c5:
+                    print(f"    Live Claude 5/4 IDs    : {', '.join(c5[:14])}")
+        except Exception as e:
+            print(f"  Anthropic : FAILED ({type(e).__name__}: {e})")
+            if any(s.proposer_provider == "anthropic" or s.solver_provider == "anthropic" for s in specs) or "meta-harness" in fws:
+                ok = False
+    if has_c:
+        try:
+            url = cfg["CUSTOM_BASE_URL"].rstrip("/") + "/models"
+            req = urllib.request.Request(url, headers={"Authorization": f"Bearer {cfg['CUSTOM_API_KEY']}"})
+            with urllib.request.urlopen(req, timeout=12) as r:
+                data = json.loads(r.read().decode("utf-8", errors="ignore"))
+                names = [m.get("id", "") for m in data.get("data", []) if isinstance(m, dict)]
+                print(f"  Custom GW : OK (HTTP {r.status}) | {len(names)} models at {url}")
+        except Exception as e:
+            print(f"  Custom GW : FAILED ({type(e).__name__}: {e})")
+            if custom_gateway_active(cfg):
+                ok = False
+
+    return 0 if ok else 1
+
+
+def build_aligned_tb21_views(
+    wr: Path,
+    tb21_tasks_dir: Path,
+    m_tasks: int = 0,
+    k_search: int = 2,
+    k_heldout: int = 3,
+    split_path: Path = DEFAULT_SPLIT_PATH,
+) -> dict[str, Any]:
+    """Materialize strictly aligned TB2.1 train/held-out views for all 4 frameworks (zero held-out leakage).
+
+    Reads canonical `tb21_split.json` (57 train / 30 held-out, 0 overlap) and selects the deterministic
+    first `m_tasks` train IDs (or all 57 when m_tasks <= 0 / >= 57) so Meta-Harness, PluginRSI, ModularRSI,
+    and AHE see the EXACT same train task IDs and order, while held-out 30 stays strictly isolated.
+    For PluginRSI (whose runner evaluates 1 rollout per distinct task ID), expands `k_search` / `k_heldout`
+    via `<id>__r1..rK` rows pointing to the exact same `task_path` (zero upstream patch needed).
+    """
+    tb_root = tb21_tasks_dir.expanduser().resolve()
+    if not tb_root.is_dir():
+        raise FileNotFoundError(
+            f"TB2.1 flat tasks directory not found: {tb_root}. "
+            "Set TB21_TASKS_DIR in config.env (e.g. ~/Code/rsi-baselines/tb21-tasks prepared via common/prepare_tb21_tasks.sh)."
+        )
+    split = json.loads(split_path.read_text())
+    all_train: list[str] = list(split["train"])
+    heldout_ids: list[str] = list(split["heldout"])
+    digests: dict[str, str] = split.get("digests") or {}
+    if set(all_train) & set(heldout_ids):
+        raise ValueError("tb21_split.json has overlap between train and heldout!")
+
+    train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
+    for tid in train_ids + heldout_ids:
+        tdir = tb_root / tid
+        if not (tdir / "task.toml").is_file():
+            raise FileNotFoundError(f"Missing TB2.1 task.toml under {tdir}")
+
+    k_s = max(1, int(k_search))
+    k_h = max(1, int(k_heldout))
+    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}"
+    train_sym = view_root / "train_tasks"
+    held_sym = view_root / "heldout_tasks"
+    mrsi_dir = view_root / "modularrsi_support"
+    mrsi_tasks = mrsi_dir / "tasks"
+    for d in (train_sym, held_sym, mrsi_tasks):
+        if d.exists():
+            shutil.rmtree(d)
+        d.mkdir(parents=True, exist_ok=True)
+
+    mrsi_rows = []
+    pr_train_lines = []
+    for idx, tid in enumerate(train_ids, 1):
+        src = (tb_root / tid).resolve()
+        os.symlink(src, train_sym / tid)
+        os.symlink(src, mrsi_tasks / tid)
+        mrsi_rows.append({"index": idx, "name": tid, "split": "train", "digest": digests.get(tid, "")})
+        if k_s == 1:
+            pr_train_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
+        else:
+            for rep in range(1, k_s + 1):
+                pr_train_lines.append(json.dumps({"id": f"{tid}__r{rep}", "task_path": str(src)}))
+
+    pr_held_lines = []
+    for tid in heldout_ids:
+        src = (tb_root / tid).resolve()
+        os.symlink(src, held_sym / tid)
+        if k_h == 1:
+            pr_held_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
+        else:
+            for rep in range(1, k_h + 1):
+                pr_held_lines.append(json.dumps({"id": f"{tid}__r{rep}", "task_path": str(src)}))
+
+    (mrsi_dir / "manifest.json").write_text(json.dumps({
+        "source": "tb21_split.json", "pool_size": len(mrsi_rows),
+        "training_size": len(mrsi_rows), "tasks": mrsi_rows,
+    }, indent=2) + "\n")
+    pr_train_jsonl = view_root / "pluginrsi_train.jsonl"
+    pr_held_jsonl = view_root / "pluginrsi_heldout.jsonl"
+    pr_train_jsonl.write_text("\n".join(pr_train_lines) + "\n")
+    pr_held_jsonl.write_text("\n".join(pr_held_lines) + "\n")
+    manifest_fp = view_root / "split_manifest.json"
+    manifest_fp.write_text(json.dumps({
+        "tb21_tasks_dir": str(tb_root),
+        "m_train": len(train_ids),
+        "n_heldout": len(heldout_ids),
+        "k_search": k_s,
+        "k_heldout": k_h,
+        "pluginrsi_train_rows": len(pr_train_lines),
+        "pluginrsi_heldout_rows": len(pr_held_lines),
+        "train_ids": train_ids,
+        "heldout_ids": heldout_ids,
+    }, indent=2) + "\n")
+    return {
+        "view_root": view_root,
+        "train_ids": train_ids,
+        "heldout_ids": heldout_ids,
+        "m_train": len(train_ids),
+        "n_heldout": len(heldout_ids),
+        "k_search": k_s,
+        "k_heldout": k_h,
+        "pluginrsi_train_rows": len(pr_train_lines),
+        "pluginrsi_heldout_rows": len(pr_held_lines),
+        "train_tasks_dir": train_sym,
+        "heldout_tasks_dir": held_sym,
+        "pluginrsi_train_jsonl": pr_train_jsonl,
+        "pluginrsi_heldout_jsonl": pr_held_jsonl,
+        "modularrsi_support_dir": mrsi_dir,
+        "manifest": manifest_fp,
+    }
+
+
+def default_tb21_tasks_dir(cfg: dict[str, str]) -> Path:
+    tb_raw = cfg.get("TB21_TASKS_DIR", "").strip()
+    if tb_raw:
+        return Path(tb_raw).expanduser().resolve()
+    bundle = offline_bundle_dir(cfg)
+    if bundle and (bundle / "tb21-tasks").is_dir():
+        return (bundle / "tb21-tasks").resolve()
+    return (KIT_DIR.parent / "tb21-tasks").resolve()
+
+
+def _resolve_tb21_views(cfg: dict[str, str], wr: Path) -> dict[str, Any]:
+    tb_dir = default_tb21_tasks_dir(cfg)
+    m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
+    k_s = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
+    k_h = int(cfg.get("HELDOUT_TRIALS", "3") or "3")
+    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h)
+
+
+def _pip_cmd(py: Path, args: list[str], bundle: Path | None) -> list[str]:
+    pip = str(py.parent / "pip")
+    if bundle and (bundle / "wheels").is_dir():
+        return [pip, "install", "-q", "--no-index", "--find-links", str(bundle / "wheels"), *args]
+    return [pip, "install", "-q", *args]
+
+
+def _clone_or_extract_repo(fw: str, dest: Path, bundle: Path | None) -> None:
+    if (dest / ".git").exists() or (dest.is_dir() and any(dest.iterdir())):
+        print(f"[download] {fw} already present at {dest}")
+        return
+    if bundle:
+        b_bundle = bundle / "repos" / f"{fw}.bundle"
+        b_tar = bundle / "repos" / f"{fw}.tar.gz"
+        b_dir = bundle / "repos" / fw
+        if b_bundle.is_file():
+            print(f"[offline] Cloning {fw} from local git bundle {b_bundle}")
+            run_cmd(["git", "clone", str(b_bundle), str(dest)])
+            return
+        if b_tar.is_file():
+            print(f"[offline] Extracting {fw} from local archive {b_tar}")
+            dest.mkdir(parents=True, exist_ok=True)
+            with tarfile.open(b_tar, "r:gz") as tf:
+                tf.extractall(dest)
+            return
+        if b_dir.is_dir():
+            print(f"[offline] Copying {fw} from local directory {b_dir}")
+            shutil.copytree(b_dir, dest)
+            return
+    run_cmd(["git", "clone", "--depth", "1", FRAMEWORK_META[fw]["repo"], str(dest)])
+
+
+def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
+    wr = work_root(cfg)
+    repos_dir = wr / "repos"
+    repos_dir.mkdir(parents=True, exist_ok=True)
+    bundle = offline_bundle_dir(cfg)
+    for fw in targets:
+        if fw not in FRAMEWORK_META:
+            print(f"[skip] Unknown framework: {fw}")
+            continue
+        dest = repos_dir / fw
+        print(f"\n--- Downloading & setting up {fw} ({FRAMEWORK_META[fw]['venue']}) ---")
+        _clone_or_extract_repo(fw, dest, bundle)
+
+        if fw == "meta-harness":
+            tb2 = dest / "reference_examples" / "terminal_bench_2"
+            if shutil.which("uv") and not (bundle and (bundle / "wheels").is_dir()):
+                run_cmd(["uv", "sync"], cwd=tb2)
+            else:
+                py = ensure_venv(tb2 / ".venv")
+                run_cmd(_pip_cmd(py, ["-e", "."], bundle), cwd=tb2, check=False)
+
+        elif fw == "pluginrsi":
+            py = ensure_venv(dest / ".venv")
+            run_cmd(_pip_cmd(py, ["-e", "."], bundle), cwd=dest)
+
+        elif fw == "modularrsi":
+            py = ensure_venv(dest / ".venv")
+            run_cmd(_pip_cmd(py, ["-e", "."], bundle), cwd=dest)
+
+        elif fw == "ahe":
+            # Stage sibling local-Docker adapters (ahe-evo-run, ahe-run, harbor-ljh, common) next to repos/ahe
+            if bundle and (bundle / "ahe_local_docker").is_dir():
+                for sub_nm in ("ahe-evo-run", "ahe-run", "harbor-ljh", "common"):
+                    src_sub = bundle / "ahe_local_docker" / sub_nm
+                    dst_sub = repos_dir / sub_nm
+                    if src_sub.is_dir() and not dst_sub.exists():
+                        print(f"[offline] Staging {sub_nm} -> {dst_sub}")
+                        shutil.copytree(src_sub, dst_sub)
+            evo_dir = repos_dir / "ahe-evo-run"
+            if evo_dir.is_dir():
+                py = ensure_venv(evo_dir / ".venv")
+                run_cmd(_pip_cmd(py, ["pyyaml", "python-dotenv", "e2b", "greenlet>=3.0.0"], bundle), cwd=evo_dir)
+                adb_src = evo_dir / ".build" / "adb_src"
+                if not adb_src.exists() and (dest / "agents/evolve_agent/skills/agent-debugger-cli/_source").is_dir():
+                    adb_src.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(dest / "agents/evolve_agent/skills/agent-debugger-cli/_source", adb_src)
+                    strip_code = f"""
+import yaml
+p = {str(adb_src / 'agent_debugger_core/runtime/agent_config.yaml')!r}
+y = yaml.safe_load(open(p))
+y['tools'] = [t for t in y.get('tools', []) if t.get('name') not in ('web_search', 'web_read')]
+yaml.safe_dump(y, open(p, 'w'), sort_keys=False, allow_unicode=True)
+"""
+                    run_cmd([str(py), "-c", strip_code], cwd=evo_dir)
+                # Prefer offline bundled nexau snapshot (unpacked dir or tar.gz) if present; else pinned upstream commit
+                nexau_dir = repos_dir / "nexau"
+                if bundle and not nexau_dir.exists():
+                    if (bundle / "repos" / "nexau").is_dir():
+                        shutil.copytree(bundle / "repos" / "nexau", nexau_dir)
+                    elif (bundle / "repos" / "nexau.tar.gz").is_file():
+                        nexau_dir.mkdir(parents=True, exist_ok=True)
+                        with tarfile.open(bundle / "repos" / "nexau.tar.gz", "r:gz") as tf:
+                            tf.extractall(nexau_dir)
+                nexau_spec = str(nexau_dir) if nexau_dir.is_dir() else "nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32"
+                install_pkgs = ["-e", str(repos_dir / "harbor-ljh"), nexau_spec]
+                if adb_src.is_dir():
+                    install_pkgs.append(str(adb_src))
+                c_txt = evo_dir / "constraints.txt"
+                if c_txt.is_file():
+                    install_pkgs = ["-c", str(c_txt), *install_pkgs]
+                run_cmd(_pip_cmd(py, install_pkgs, bundle), cwd=evo_dir)
+            else:
+                if shutil.which("uv") and not (bundle and (bundle / "wheels").is_dir()):
+                    run_cmd(["uv", "sync"], cwd=dest)
+                else:
+                    py = ensure_venv(dest / ".venv")
+                    run_cmd(_pip_cmd(py, ["-e", "."], bundle), cwd=dest, check=False)
+
+
+class PartialRunError(RuntimeError):
+    """Raised when a run fails or times out AFTER producing partial rounds that were successfully snapshotted."""
+    def __init__(self, message: str, snapshot_path: Path | None = None, timed_out: bool = False):
+        super().__init__(message)
+        self.snapshot_path = snapshot_path
+        self.timed_out = timed_out
+
+
+def _try_collect_partial(
+    framework: str,
+    run_dir: Path,
+    run_name: str,
+    out_dir: Path,
+    proposer_model: str,
+    solver_model: str,
+    err: Exception,
+) -> None:
+    snap_path: Path | None = None
+    try:
+        if run_dir.exists():
+            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model)
+            print(f"[partial] Saved partial snapshot before abort -> {snap_path}")
+    except Exception as snap_err:
+        print(f"[partial] No collectable rounds yet for {framework}/{run_name}: {snap_err}")
+    raise PartialRunError(str(err), snapshot_path=snap_path, timed_out="timed out" in str(err).lower()) from err
+
+
+def _collect_snapshot(
+    framework: str,
+    run_dir: Path,
+    run_name: str,
+    out_dir: Path,
+    proposer_model: str = "",
+    solver_model: str = "",
+) -> Path:
+    cmd = [
+        sys.executable, str(BIN_DIR / "snapshot_collector.py"),
+        "--framework", framework, "--run-dir", str(run_dir),
+        "--name", run_name, "--out-dir", str(out_dir),
+    ]
+    if proposer_model:
+        cmd.extend(["--proposer", proposer_model])
+    if solver_model:
+        cmd.extend(["--solver", solver_model])
+    run_cmd(cmd)
+    return out_dir / "rounds.json"
+
+
+# ---------------------------------------------------------------------------
+# Individual framework runners (all accept ModelSpec for multi-model sweeps)
+# ---------------------------------------------------------------------------
+
+def _patch_meta_harness_tb2(tb2: Path) -> None:
+    """Idempotently patch Meta-Harness TB2 scripts for local Docker, aligned train dir, and unified litellm proposer."""
+    shutil.copy2(BIN_DIR / "mh_litellm_proposer.py", tb2 / "mh_litellm_proposer.py")
+    mh_py = tb2 / "meta_harness.py"
+    bkp = mh_py.with_suffix(".py.orig")
+    if not bkp.exists():
+        shutil.copy2(mh_py, bkp)
+    src = bkp.read_text()
+    src = src.replace(
+        "import claude_wrapper",
+        "import claude_wrapper\nimport mh_litellm_proposer",
+        1,
+    )
+    src = src.replace(
+        'MODEL = "anthropic/claude-opus-4-6"',
+        'MODEL = os.environ.get("HARBOR_MODEL", "anthropic/claude-opus-4-6")',
+    )
+    src = src.replace(
+        "N_EVAL_TASKS = 89  # full official TB2 dataset used in the paper runs",
+        'N_EVAL_TASKS = int(os.environ.get("META_HARNESS_N_EVAL_TASKS", "89"))',
+    )
+    src = src.replace(
+        'saved_key = os.environ.pop("ANTHROPIC_API_KEY", None)',
+        'saved_key = None if (os.environ.get("META_HARNESS_PROPOSER_BACKEND", "litellm") == "litellm" or os.environ.get("META_HARNESS_USE_API_KEY") == "1") else os.environ.pop("ANTHROPIC_API_KEY", None)',
+    )
+    src = src.replace(
+        "    result = claude_wrapper.run(",
+        '    _proposer_run = mh_litellm_proposer.run if os.environ.get("META_HARNESS_PROPOSER_BACKEND", "litellm") == "litellm" else claude_wrapper.run\n    result = _proposer_run(',
+    )
+    src = src.replace(
+        'model="opus",',
+        'model=os.environ.get("META_HARNESS_PROPOSER_MODEL", MODEL),',
+    )
+    mh_py.write_text(src)
+
+    re_sh = tb2 / "scripts" / "run_eval.sh"
+    if re_sh.exists():
+        bkp_sh = re_sh.with_suffix(".sh.orig")
+        if not bkp_sh.exists():
+            shutil.copy2(re_sh, bkp_sh)
+        sh_src = bkp_sh.read_text()
+        sh_src = sh_src.replace(
+            "    runloop|modal) ;;",
+            "    runloop|modal|docker) ;;",
+        )
+        sh_src = sh_src.replace(
+            '    -d "terminal-bench@2.0"',
+            '    ${HARBOR_TASKS_DIR:+-p} "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
+        )
+        # Ensure -d is used only when HARBOR_TASKS_DIR is unset
+        sh_src = sh_src.replace(
+            '    ${HARBOR_TASKS_DIR:+-p} "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
+            '    $( [ -n "${HARBOR_TASKS_DIR:-}" ] && echo -p || echo -d ) "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
+        )
+        re_sh.write_text(sh_src)
+        try:
+            os.chmod(re_sh, 0o755)
+        except OSError:
+            pass
+
+
+def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
+    wr = work_root(cfg)
+    tb2 = wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
+    if not tb2.exists():
+        raise FileNotFoundError(f"Run `./rsi_kit.sh download meta-harness` first ({tb2} missing)")
+    if not shutil.which("docker"):
+        raise RuntimeError("meta-harness (TB2.1) requires Docker")
+
+    backend = cfg.get("META_HARNESS_PROPOSER_BACKEND", "litellm").strip().lower() or "litellm"
+    if backend == "claude_cli":
+        if not (cfg.get("ANTHROPIC_API_KEY") or custom_gateway_active(cfg)):
+            raise RuntimeError("meta-harness (claude_cli) requires ANTHROPIC_API_KEY (or custom gateway)")
+        if not shutil.which("claude"):
+            raise RuntimeError("meta-harness (claude_cli) requires `claude` CLI in PATH")
+
+    views = _resolve_tb21_views(cfg, wr)
+    _patch_meta_harness_tb2(tb2)
+
+    proposer_mod, exec_model, eff_slug = effective_pair_for("meta-harness", spec, cfg)
+    prop_prov = infer_provider(proposer_mod, cfg)
+    exec_prov = infer_provider(exec_model, cfg)
+    use_gw_prop = custom_gateway_active(cfg) or prop_prov == "custom"
+    use_gw_exec = custom_gateway_active(cfg) or exec_prov == "custom"
+    prop_litellm = (
+        f"openai/{proposer_mod}" if use_gw_prop
+        else (f"{prop_prov}/{proposer_mod}" if prop_prov in ("gemini", "anthropic") and "/" not in proposer_mod else f"openai/{proposer_mod}")
+    )
+    exec_litellm = (
+        f"openai/{exec_model}" if use_gw_exec
+        else (f"{exec_prov}/{exec_model}" if exec_prov in ("gemini", "anthropic") and "/" not in exec_model else f"openai/{exec_model}")
+    )
+    conc = int(cfg.get("CONCURRENCY", "6"))
+    trials = views["k_search"]
+
+    env = base_api_env(cfg)
+    env["META_HARNESS_PROPOSER_BACKEND"] = backend
+    env["META_HARNESS_USE_API_KEY"] = "1"
+    env["META_HARNESS_PROPOSER_MODEL"] = prop_litellm if backend == "litellm" else proposer_mod
+    env["META_HARNESS_N_EVAL_TASKS"] = str(views["m_train"])
+    env["HARBOR_MODEL"] = exec_litellm
+    env["HARBOR_ENVIRONMENT"] = "docker"
+    env["HARBOR_TASKS_DIR"] = str(views["train_tasks_dir"])
+    if (use_gw_prop or use_gw_exec) and cfg.get("CUSTOM_API_KEY"):
+        env["OPENAI_API_KEY"] = cfg["CUSTOM_API_KEY"]
+        env["OPENAI_API_BASE"] = cfg.get("CUSTOM_BASE_URL", "")
+        env["LITELLM_API_BASE"] = cfg.get("CUSTOM_BASE_URL", "")
+
+    run_name = f"{eff_slug}_tb21_m{views['m_train']}_{iters}r"
+    print(f"[meta-harness] TB2.1 aligned ({backend} proposer): {views['m_train']} train tasks x {iters}r (k={trials}) | proposer={env['META_HARNESS_PROPOSER_MODEL']} | solver={exec_litellm}")
+    py = ["uv", "run", "python"] if (shutil.which("uv") and not (tb2 / ".venv" / "bin" / "python").exists()) else [str(tb2 / ".venv" / "bin" / "python")]
+    timeout_s = max_run_seconds(cfg)
+    try:
+        run_cmd(
+            [*py, "meta_harness.py", "--iterations", str(iters), "--trials", str(trials),
+             "--concurrent", str(conc), "--run-name", run_name, "--fresh", "--skip-smoke"],
+            cwd=tb2, env=env, timeout=timeout_s,
+        )
+        # Offline 30 x k_heldout evaluation on baseline + best evolved agent (never touches search loop)
+        if cfg.get("MH_POSTEVAL_HELDOUT", "1").strip() == "1":
+            ho_env = env.copy()
+            ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
+            log_dir = tb2 / "logs" / run_name
+            eval_targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
+            fv_fp = log_dir / "frontier_val.json"
+            if fv_fp.is_file():
+                try:
+                    best_meta = json.loads(fv_fp.read_text()).get("_best") or {}
+                    b_imp = best_meta.get("import_path") or ""
+                    b_ag = best_meta.get("agent") or ""
+                    if b_imp and b_imp != "agents.baseline_kira:AgentHarness":
+                        stem = b_imp.split(":", 1)[0].split(".")[-1]
+                        eval_targets.append((stem or b_ag, b_imp))
+                except Exception:
+                    pass
+            ho_summary: dict[str, Any] = {}
+            ho_jobs_dir = tb2 / "jobs" / run_name / "heldout"
+            ho_jobs_dir.mkdir(parents=True, exist_ok=True)
+            for label, imp_path in eval_targets:
+                jname = f"heldout_{label}"
+                run_cmd(
+                    ["bash", "scripts/run_eval.sh", imp_path, "full", str(views["k_heldout"]), str(conc),
+                     "--job-name", jname, "--jobs-dir", str(ho_jobs_dir)],
+                    cwd=tb2, env=ho_env, timeout=timeout_s, check=False,
+                )
+                jdir = ho_jobs_dir / jname
+                if jdir.is_dir():
+                    rews: dict[str, list[float]] = {}
+                    for rf in sorted(jdir.rglob("result.json")):
+                        try:
+                            rd = json.loads(rf.read_text(errors="ignore"))
+                        except Exception:
+                            continue
+                        if "verifier_result" not in rd and "agent_result" not in rd:
+                            continue
+                        tn = str(rd.get("task_name") or rf.parent.name.split("__", 1)[0])
+                        rv = ((rd.get("verifier_result") or {}).get("rewards") or {}).get("reward")
+                        rews.setdefault(tn, []).append(1.0 if isinstance(rv, (int, float)) and float(rv) >= 1.0 else 0.0)
+                    if rews:
+                        ho_summary[label] = {
+                            "avg_pass_rate": round(sum(sum(v) / len(v) for v in rews.values()) / len(rews), 4),
+                            "n_tasks": len(rews),
+                            "k_heldout": views["k_heldout"],
+                        }
+            if ho_summary:
+                res_dir = log_dir / "results"
+                res_dir.mkdir(parents=True, exist_ok=True)
+                (res_dir / "heldout_summary.json").write_text(json.dumps(ho_summary, indent=2) + "\n")
+    except Exception as err:
+        _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err)
+    return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model)
+
+
+def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
+    wr = work_root(cfg)
+    pr = wr / "repos" / "pluginrsi"
+    if not pr.exists():
+        raise FileNotFoundError(f"Run `./rsi_kit.sh download pluginrsi` first ({pr} missing)")
+    if not shutil.which("docker"):
+        raise RuntimeError("pluginrsi (TB2.1) requires Docker")
+
+    views = _resolve_tb21_views(cfg, wr)
+    m_train = views["m_train"]
+    pr_train_rows = views["pluginrsi_train_rows"]
+    pr_held_rows = views["pluginrsi_heldout_rows"]
+    offspring = int(cfg.get("PLUGINRSI_OFFSPRING", "8"))
+    fb_batch = min(pr_train_rows, int(cfg.get("PLUGINRSI_FEEDBACK_BATCH", str(20 * views["k_search"]))))
+
+    e_key, e_base = spec.api_for(spec.proposer_provider, cfg)
+    s_key, s_base = spec.api_for(spec.solver_provider, cfg)
+    conc = int(cfg.get("CONCURRENCY", "6"))
+    safe_run_id = re.sub(r"[^A-Za-z0-9_-]+", "_", f"{spec.slug}_tb21_m{m_train}_{iters}r").strip("_") or f"run_{iters}r"
+    run_name = f"{spec.slug}_tb21_m{m_train}_{iters}r"
+    py = str(pr / ".venv" / "bin" / "python")
+
+    env_dir = wr / "pluginrsi_env"
+    env_dir.mkdir(parents=True, exist_ok=True)
+    env_file = env_dir / f"{safe_run_id}.env"
+    env_file.write_text(
+        f"SOLVER_API_KEY={s_key}\n"
+        f"SOLVER_BASE_URL={s_base}\n"
+        f"EVOLVER_API_KEY={e_key}\n"
+        f"EVOLVER_BASE_URL={e_base}\n"
+    )
+    try:
+        os.chmod(env_file, 0o600)
+    except OSError:
+        pass
+
+    custom_cfg = pr / "configs" / f"mai_{safe_run_id}.yaml"
+    planned_rollouts = pr_train_rows + iters * (offspring * fb_batch + 1 * pr_train_rows) + 2 * pr_held_rows + 500
+    patch_code = f"""
+import yaml
+d = yaml.safe_load(open({str(pr / 'configs' / 'terminal_bench.yaml')!r}))
+d['experiment']['name'] = {('mai_' + safe_run_id)!r}
+d['experiment']['env_files'] = [{str(env_file)!r}]
+d['experiment']['expected_feedback_tasks'] = {pr_train_rows}
+d['experiment']['expected_selection_tasks'] = {pr_train_rows}
+d['experiment']['expected_heldout_tasks'] = {pr_held_rows}
+d['search']['iterations'] = {iters}
+d['search']['offspring_per_phase'] = {offspring}
+d['search']['recomposition_offspring'] = 1
+d['search']['feedback_batch_size'] = {fb_batch}
+d['search']['local_failure_tasks'] = {max(1, fb_batch // 2)}
+d['search']['max_task_rollouts'] = {planned_rollouts}
+d['evaluation']['feedback_tasks'] = {str(views['pluginrsi_train_jsonl'])!r}
+d['evaluation']['selection_tasks'] = {str(views['pluginrsi_train_jsonl'])!r}
+d['evaluation']['heldout_tasks'] = {str(views['pluginrsi_heldout_jsonl'])!r}
+d['evaluation']['concurrency'] = {conc}
+d['evaluation']['parallel_heldout'] = False
+d['evaluation']['benchmark_options']['environment'] = {{'type': 'docker'}}
+d['solver']['model'] = {spec.solver_model!r}
+d['solver']['reasoning_effort'] = 'none'
+d['proposer']['concurrency'] = min({conc}, 4)
+d['proposer']['agent']['model'] = {spec.proposer_model!r}
+d['proposer']['agent']['reasoning_effort'] = 'medium'
+yaml.safe_dump(d, open({str(custom_cfg)!r}, 'w'), sort_keys=False)
+"""
+    run_cmd([py, "-c", patch_code], cwd=pr)
+
+    env = base_api_env(cfg)
+    env["SOLVER_API_KEY"] = s_key
+    env["SOLVER_BASE_URL"] = s_base
+    env["EVOLVER_API_KEY"] = e_key
+    env["EVOLVER_BASE_URL"] = e_base
+
+    run_id = f"{safe_run_id}_{int(time.time())}"
+    _, prep_out = run_cmd(
+        [py, "scripts/experiment.py", "prepare", "--config", str(custom_cfg), "--run-id", run_id],
+        cwd=pr, env=env, capture_output=True,
+    )
+    prepared_dir: Path | None = None
+    for line in reversed(prep_out.splitlines()):
+        line = line.strip()
+        if line.startswith("{") and line.endswith("}"):
+            try:
+                prepared_dir = Path(json.loads(line)["experiment"]).resolve()
+                break
+            except Exception:
+                pass
+    if prepared_dir is None:
+        cand_dirs = sorted((pr / "runs" / f"mai_{safe_run_id}").glob("*")) if (pr / "runs" / f"mai_{safe_run_id}").is_dir() else []
+        if not cand_dirs:
+            raise RuntimeError(f"PluginRSI prepare did not report an experiment directory:\n{prep_out[-500:]}")
+        prepared_dir = cand_dirs[-1].resolve()
+
+    snap_src = prepared_dir / "code_snapshot" / "src"
+    run_env = env.copy()
+    run_env["PYTHONPATH"] = str(snap_src) + (os.pathsep + run_env["PYTHONPATH"] if run_env.get("PYTHONPATH") else "")
+    full_exp_script = prepared_dir / "code_snapshot" / "scripts" / "run_full_experiment.py"
+    try:
+        run_cmd(
+            [
+                py, "-u", str(full_exp_script),
+                "--config", str(prepared_dir / "config.yaml"),
+                "--env-file", str(env_file),
+                "--max-infra-resumes", "0",
+                "--report-on-budget-stop",
+            ],
+            cwd=pr, env=run_env, timeout=max_run_seconds(cfg),
+        )
+    except Exception as err:
+        _try_collect_partial("pluginrsi", prepared_dir, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
+    return _collect_snapshot("pluginrsi", prepared_dir, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
+
+
+def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
+    """Run AHE strictly on aligned TB2.1 split via `ahe_evo.py` (Debian Linux rootful & rootless Docker compatible)."""
+    wr = work_root(cfg)
+    views = _resolve_tb21_views(cfg, wr)
+    m_train = views["m_train"]
+    explicit_ahe_evo = cfg.get("AHE_EVO_RUN_DIR", "").strip()
+    if explicit_ahe_evo:
+        ahe_evo_dir = Path(explicit_ahe_evo).expanduser().resolve()
+    elif (wr / "repos" / "ahe-evo-run" / "ahe_evo.py").is_file():
+        ahe_evo_dir = (wr / "repos" / "ahe-evo-run").resolve()
+    else:
+        ahe_evo_dir = (KIT_DIR.parent / "ahe-evo-run").resolve()
+    ahe_evo_py = ahe_evo_dir / "ahe_evo.py"
+    if not ahe_evo_py.is_file():
+        raise FileNotFoundError(
+            f"AHE local-Docker adapter `ahe_evo.py` not found at {ahe_evo_dir}. "
+            "Run `./rsi_kit.sh download ahe` or set AHE_EVO_RUN_DIR in config.env."
+        )
+    if not shutil.which("docker"):
+        raise RuntimeError("ahe (TB2.1 local Docker) requires Docker")
+
+    run_name = f"{spec.slug}_tb21_m{m_train}_{iters}r"
+    p_key, p_base = spec.api_for(spec.proposer_provider, cfg)
+    s_key, s_base = spec.api_for(spec.solver_provider, cfg)
+    out_root = wr / "ahe_out"
+    out_root.mkdir(parents=True, exist_ok=True)
+    run_out = out_root / run_name
+    tb_dir = default_tb21_tasks_dir(cfg)
+
+    py_cand = ahe_evo_dir / ".venv" / "bin" / "python"
+    py = str(py_cand if py_cand.exists() else (wr / "repos" / "ahe" / ".venv" / "bin" / "python"))
+    if not Path(py).exists():
+        py = sys.executable
+
+    sandbox_mode = cfg.get("AGENT_SANDBOX", "").strip()
+    if not sandbox_mode:
+        sandbox_mode = "bwrap" if shutil.which("bwrap") else "off"
+        if sandbox_mode == "off":
+            print("[ahe][WARN] `bwrap` (bubblewrap) not found; running with AGENT_SANDBOX=off (install via `sudo apt install bubblewrap` for isolation).")
+
+    ahe_root = ahe_evo_dir.parent
+    env = base_api_env(cfg)
+    env["USE_BP_E2B"] = "False"
+    env["AGENT_SANDBOX"] = sandbox_mode
+    env["TMPDIR"] = str(run_out / "tmp")
+    env["PYTHONPATH"] = f"{ahe_root / 'ahe-run'}{os.pathsep}{ahe_evo_dir}" + (
+        f"{os.pathsep}{env['PYTHONPATH']}" if env.get("PYTHONPATH") else ""
+    )
+    env["PATH"] = f"{Path(py).parent}{os.pathsep}{env.get('PATH', '')}"
+    env["AHE_SOLVER_API_KEY"] = s_key
+    env["AHE_EVOLVE_API_KEY"] = p_key
+
+    conc = min(int(cfg.get("CONCURRENCY", "6")), 8)
+    prep_cmd = [
+        py, str(ahe_evo_py), "prepare",
+        "--run-dir", str(run_out),
+        "--mode", "split",
+        "--task-dir", str(tb_dir),
+        "--iterations", str(iters),
+        "--k", str(views["k_search"]),
+        "--concurrency", str(conc),
+        "--heldout-k", str(views["k_heldout"]),
+        "--install", cfg.get("AHE_INSTALL", "local"),
+        "--solver-model", spec.solver_model,
+        "--solver-effort", cfg.get("SOLVER_EFFORT", "medium"),
+        "--solver-base-url", s_base.rstrip("/"),
+        "--solver-key-var", "AHE_SOLVER_API_KEY",
+        "--solver-api-type", cfg.get("AHE_API_TYPE", "openai_chat_completion"),
+        "--evolve-model", spec.proposer_model,
+        "--evolve-effort", cfg.get("EVOLVE_EFFORT", "high"),
+        "--evolve-base-url", p_base.rstrip("/"),
+        "--evolve-key-var", "AHE_EVOLVE_API_KEY",
+        "--evolve-api-type", cfg.get("AHE_API_TYPE", "openai_chat_completion"),
+        "--adb-model", spec.proposer_model,
+        "--adb-base-url", p_base.rstrip("/"),
+        "--adb-key-var", "AHE_EVOLVE_API_KEY",
+        "--adb-concurrency", str(conc),
+    ]
+    try:
+        if not (run_out / "run.json").exists():
+            run_cmd(prep_cmd, cwd=ahe_evo_dir, env=env, timeout=300)
+            if m_train < 57:
+                ts_dir = run_out / "tasks-search"
+                allowed = set(views["train_ids"])
+                if ts_dir.is_dir():
+                    for link in list(ts_dir.iterdir()):
+                        if link.name not in allowed:
+                            link.unlink()
+                rj = run_out / "run.json"
+                if rj.is_file():
+                    meta = json.loads(rj.read_text())
+                    meta["n_search_tasks"] = m_train
+                    rj.write_text(json.dumps(meta, indent=1) + "\n")
+        run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
+                cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+        if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1":
+            run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
+                    cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+    except Exception as err:
+        _try_collect_partial("ahe", run_out, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
+    return _collect_snapshot("ahe", run_out, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
+
+
+MODULARRSI_ALL_SLOTS = ("agent_loop", "context_mgmt", "observation", "tools", "verification")
+
+
+def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
+    wr = work_root(cfg)
+    mr = wr / "repos" / "modularrsi"
+    if not mr.exists():
+        raise FileNotFoundError(f"Run `./rsi_kit.sh download modularrsi` first ({mr} missing)")
+    if not shutil.which("docker"):
+        raise RuntimeError("modularrsi (TB2.1) requires Docker")
+
+    views = _resolve_tb21_views(cfg, wr)
+    m_train = views["m_train"]
+    p_key, p_base = spec.api_for(spec.proposer_provider, cfg)
+    py = str(mr / ".venv" / "bin" / "python")
+
+    raw_mod = cfg.get("MODULARRSI_MODULE", "all").strip() or "all"
+    slots = list(MODULARRSI_ALL_SLOTS) if raw_mod.lower() == "all" else [s.strip() for s in raw_mod.split(",") if s.strip()]
+    conc = min(int(cfg.get("CONCURRENCY", "6")), 4)
+    attempts = views["k_search"]
+    # Paper setup: REFLECT_EVERY=10 across all 5 slots (on 57 tasks, 20 reflections => ceil(20*10/57)=4 epochs/slot)
+    reflect_every = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
+    max_tasks = m_train
+    epochs = max(1, math.ceil(iters * reflect_every / max(max_tasks, 1)))
+
+    last_snap: Path | None = None
+    for locked_mod in slots:
+        total_trials = max_tasks * epochs * attempts
+        print(
+            f"[modularrsi] TB2.1 paper setup ({locked_mod}): {max_tasks} tasks x {epochs} epochs x {attempts} attempts = "
+            f"{total_trials} Docker trials (reflect_every={reflect_every}, ~{max_tasks * epochs // reflect_every} reflections)"
+        )
+        run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
+        arch_root = wr / "modularrsi_out" / run_name
+        arch_root.mkdir(parents=True, exist_ok=True)
+        slot_snap_dir = snap_dir if len(slots) == 1 else (snap_dir.parent / f"{snap_dir.name}__{locked_mod}")
+
+        env = base_api_env(cfg)
+        env["PYTHON_BIN"] = py
+        env["MODEL"] = f"openai/{spec.proposer_model}"
+        env["API_BASE"] = p_base.rstrip("/")
+        env["HARBOR_EVO_API_KEY"] = p_key
+        env["OPENAI_API_KEY"] = p_key
+        env["ENVIRONMENT"] = "docker"
+        env["SUPPORT_DATASET_DIR"] = str(views["modularrsi_support_dir"])
+        env["SUPPORT_SPLIT"] = "train"
+        env["SANITY_SOURCE"] = "batch"
+        env["HARBOR_SANITY_SOURCE"] = "batch"
+        env["HARBOR_SANITY_TASK_ROOT"] = str(views["modularrsi_support_dir"] / "tasks")
+        env["HARBOR_SANITY_N"] = "2"
+        env["LOCKED_MODULE"] = locked_mod
+        env["PROFILE"] = "train"
+        env["REFLECT_EVERY"] = str(reflect_every)
+        env["TASK_CONCURRENCY"] = str(conc)
+        env["EPOCHS"] = str(epochs)
+        env["MAX_TASKS"] = str(max_tasks)
+        env["ATTEMPTS"] = str(attempts)
+        env["MAX_LANES"] = "2"
+        env["RUN_ID"] = run_name
+        env["ARCHIVE_ROOT"] = str(arch_root)
+
+        try:
+            run_cmd(["bash", "scripts/evolve.sh"], cwd=mr, env=env, timeout=max_run_seconds(cfg))
+        except Exception as err:
+            _try_collect_partial("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model, spec.proposer_model, err)
+        last_snap = _collect_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
+    assert last_snap is not None
+    return last_snap
+
+
+RUNNERS = {
+    "meta-harness": run_meta_harness,
+    "pluginrsi": run_pluginrsi,
+    "modularrsi": run_modularrsi,
+    "ahe": run_ahe,
+}
+
+
+def build_combined_report(cfg: dict[str, str], print_qr: bool = False) -> int:
+    wr = work_root(cfg)
+    snap_files = sorted(wr.glob("snapshots/*/rounds.json"))
+    if not snap_files:
+        print(f"[report] No rounds.json found under {wr / 'snapshots'}")
+        return 1
+    cmd = [
+        sys.executable, str(BIN_DIR / "render_photo_report.py"),
+        *[str(p) for p in snap_files],
+        "--out-dir", str(wr / "report"),
+    ]
+    if print_qr:
+        cmd.append("--print-qr")
+    return run_cmd(cmd)
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="Mai RSI Bloat Kit runner (4 core Agent-Harness RSI frameworks x multi-model sweep)")
+    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "qr"])
+    ap.add_argument("frameworks", nargs="*", help=f"Optional framework subset: {', '.join(ALL_FRAMEWORKS)}")
+    ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
+    ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
+    ap.add_argument("--iters", type=int, default=None, help="Override ITERATIONS")
+    ap.add_argument("--max-cost-usd", type=float, default=None, help="Override MAX_COST_USD outer budget stop")
+    ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS per-run wall timeout")
+    ap.add_argument("--skip-done", action="store_true", help="Skip (framework, model) pairs that already have rounds.json")
+    args = ap.parse_args()
+
+    if args.action == "list":
+        return list_frameworks()
+
+    cfg = load_config(Path(args.config))
+    targets = args.frameworks or [
+        x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()
+    ]
+    iters = args.iters if args.iters is not None else int(cfg.get("ITERATIONS", "20"))
+    max_cost = args.max_cost_usd if args.max_cost_usd is not None else float(cfg.get("MAX_COST_USD", "50.0"))
+    cfg["MAX_COST_USD"] = str(max_cost)
+    if args.max_run_seconds is not None:
+        cfg["MAX_RUN_SECONDS"] = str(args.max_run_seconds)
+    run_timeout = max_run_seconds(cfg)
+
+    if args.action == "check":
+        return check_env(cfg, args.models)
+    if args.action == "download":
+        download_frameworks(cfg, targets)
+        return 0
+    if args.action == "run":
+        specs = parse_model_specs(cfg, args.models)
+        wr = work_root(cfg)
+        wr.mkdir(parents=True, exist_ok=True)
+        status_path = wr / "run_status.json"
+        status: dict[str, Any] = json.loads(status_path.read_text()) if status_path.exists() else {}
+
+        print(
+            f"=== Planned Sweep: {len(targets)} framework(s) x {len(specs)} model(s) = {len(targets) * len(specs)} runs "
+            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-run timeout={run_timeout}s) ==="
+        )
+        if "modularrsi" in targets:
+            m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
+            k_att = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
+            ref_ev = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
+            ep = max(1, math.ceil(iters * ref_ev / max(m_tasks, 1)))
+            raw_m = cfg.get("MODULARRSI_MODULE", "all").strip() or "all"
+            n_slots = 5 if raw_m.lower() == "all" else len([s for s in raw_m.split(",") if s.strip()])
+            print(f"[note] modularrsi TB2.1 paper setup: {n_slots} slot(s) x {m_tasks} tasks x {ep} epochs x {k_att} attempts = {n_slots * m_tasks * ep * k_att} Docker trials/model (REFLECT_EVERY={ref_ev})")
+
+        cumulative_cost_usd = 0.0
+        budget_stopped = False
+        for fw in targets:
+            if budget_stopped:
+                break
+            if fw not in RUNNERS:
+                print(f"[warn] Unknown framework: {fw} (run ./rsi_kit.sh list)")
+                continue
+            for spec in specs:
+                eff_prop, eff_solv, eff_slug = effective_pair_for(fw, spec, cfg)
+                pair_id = f"{fw}__{eff_slug}"
+                snap_dir = wr / "snapshots" / pair_id
+                snap_fp = snap_dir / "rounds.json"
+                if args.skip_done and snap_fp.exists():
+                    print(f"[skip] {pair_id} already has snapshot at {snap_fp}")
+                    continue
+                if max_cost > 0 and cumulative_cost_usd >= max_cost:
+                    print(
+                        f"[BUDGET STOP] Cumulative logged sweep cost (${cumulative_cost_usd:.2f}) >= "
+                        f"MAX_COST_USD (${max_cost:.2f}); stopping before {pair_id}."
+                    )
+                    budget_stopped = True
+                    break
+                print(f"\n================ RUNNING {fw} | proposer={eff_prop} | solver={eff_solv} | {iters}r ================")
+                t0 = time.time()
+                try:
+                    out_jp = RUNNERS[fw](cfg, iters, spec, snap_dir)
+                    run_cost = None
+                    try:
+                        snap_sum = json.loads(Path(out_jp).read_text()).get("summary", {})
+                        if isinstance(snap_sum.get("total_cost_usd"), (int, float)):
+                            run_cost = float(snap_sum["total_cost_usd"])
+                            cumulative_cost_usd += run_cost
+                    except Exception:
+                        pass
+                    status[pair_id] = {
+                        "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": "ok",
+                        "elapsed_s": round(time.time() - t0, 1), "logged_cost_usd": run_cost, "snapshot": str(out_jp),
+                    }
+                except PartialRunError as pe:
+                    st_label = "partial_timeout" if pe.timed_out else "partial_error"
+                    print(f"[{st_label.upper()}] {pair_id} after {time.time() - t0:.1f}s: {pe}")
+                    if pe.snapshot_path:
+                        print(f"[continue] Partial snapshot preserved at {pe.snapshot_path}")
+                    status[pair_id] = {
+                        "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": st_label,
+                        "elapsed_s": round(time.time() - t0, 1), "error": str(pe),
+                        "snapshot": str(pe.snapshot_path) if pe.snapshot_path else None,
+                    }
+                except Exception as e:
+                    print(f"[ERROR] {pair_id} failed after {time.time() - t0:.1f}s: {e}")
+                    print("[continue] Keeping going with remaining runs...")
+                    status[pair_id] = {
+                        "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": "failed",
+                        "elapsed_s": round(time.time() - t0, 1), "error": str(e),
+                    }
+                status_path.write_text(json.dumps(status, indent=2) + "\n")
+
+        print(f"\n=== Sweep Summary (cumulative logged cost=${cumulative_cost_usd:.2f}) ===")
+        for pid, st in status.items():
+            c_s = f" | ${st['logged_cost_usd']:.2f}" if isinstance(st.get("logged_cost_usd"), (int, float)) else ""
+            print(f"  {pid:42s}: {st['status']:6s} ({st.get('elapsed_s', 0)}s{c_s})" + (f" -> {st.get('error', '')[:70]}" if st['status'] != 'ok' else ""))
+        return build_combined_report(cfg, print_qr=False)
+
+    if args.action == "report":
+        return build_combined_report(cfg, print_qr=False)
+    if args.action == "qr":
+        return build_combined_report(cfg, print_qr=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

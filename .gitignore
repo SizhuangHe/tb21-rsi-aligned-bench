@@ -1,0 +1,8 @@
+# Local config with API keys (created by START.sh) — never commit
+/config.env
+# Run outputs, venvs, caches
+/work/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store

@@ -1,0 +1,465 @@
+#!/usr/bin/env python3
+"""Zero-API offline self-test using REAL upstream file layouts, schemas, killpg timeout, CSV header check, and Vision QR roundtrip."""
+from __future__ import annotations
+
+import csv
+import json
+import os
+import platform
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import zlib
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN))
+import decode_qr  # noqa: E402
+import mh_litellm_proposer  # noqa: E402
+import qr_pure  # noqa: E402
+import render_photo_report  # noqa: E402
+import runner  # noqa: E402
+import snapshot_collector  # noqa: E402
+
+
+def _write_qr_png(matrix: list[list[bool]], out_path: Path, scale: int = 6, quiet: int = 4) -> None:
+    """Pure-stdlib 8-bit grayscale PNG writer for real macOS Vision barcode decoding test."""
+    n = len(matrix)
+    dim = (n + 2 * quiet) * scale
+    rows = []
+    for y in range(dim):
+        my = y // scale - quiet
+        row = bytearray([0])  # filter type 0
+        for x in range(dim):
+            mx = x // scale - quiet
+            dark = (0 <= my < n and 0 <= mx < n and matrix[my][mx])
+            row.append(0 if dark else 255)
+        rows.append(bytes(row))
+    raw = b"".join(rows)
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 0, 0, 0, 0)
+    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
+    out_path.write_bytes(png)
+
+
+def main() -> int:
+    # 0a. Multi-model parser: symmetric default (SAME_SOLVER=1) + asymmetric override + custom gateway routing (KF-7)
+    cfg = {
+        "GEMINI_API_KEY": "dummy_g",
+        "ANTHROPIC_API_KEY": "dummy_a",
+        "SAME_SOLVER": "1",
+    }
+    sym_specs = runner.parse_model_specs(cfg, "claude-haiku-5-5,claude-sonnet-5-5,gemini-4-hydrogen")
+    assert len(sym_specs) == 3
+    assert all(s.proposer_model == s.solver_model for s in sym_specs), f"expected symmetric pairs: {sym_specs}"
+    assert (sym_specs[0].proposer_provider, sym_specs[2].proposer_provider) == ("anthropic", "gemini")
+
+    asym_cfg = {**cfg, "SAME_SOLVER": "0", "GEMINI_SOLVER_MODEL": "gemini-4-hydrogen", "ANTHROPIC_SOLVER_MODEL": "claude-haiku-5-5"}
+    specs = runner.parse_model_specs(
+        asym_cfg,
+        "gemini-4-carbon,gemini-4-neon,claude-sonnet-5-5,claude-opus-5-5,claude-fable-5-2@gemini-4-hydrogen",
+    )
+    assert len(specs) == 5
+    assert specs[0].proposer_provider == "gemini" and specs[0].solver_model == "gemini-4-hydrogen"
+    assert specs[4].proposer_provider == "anthropic" and specs[4].solver_provider == "gemini"
+
+    gw_cfg = {
+        "USE_CUSTOM_GATEWAY": "1",
+        "CUSTOM_BASE_URL": "https://gw.corp.local/v1",
+        "CUSTOM_API_KEY": "gw_key",
+    }
+    gw_specs = runner.parse_model_specs(gw_cfg, "gemini-4-neon,claude-sonnet-5-5")
+    assert all(s.proposer_provider == "custom" for s in gw_specs), f"custom gateway must override prefix: {gw_specs}"
+    assert gw_specs[0].api_for("custom", gw_cfg) == ("gw_key", "https://gw.corp.local/v1")
+
+    # 0b. Meta-Harness symmetric default (litellm backend) vs claude_cli fallback attribution
+    g_spec = runner.parse_model_specs(cfg, "gemini-4-hydrogen")[0]
+    p_lit, s_lit, slug_lit = runner.effective_pair_for("meta-harness", g_spec, cfg)
+    assert (p_lit, s_lit, slug_lit) == ("gemini-4-hydrogen", "gemini-4-hydrogen", "gemini-4-hydrogen")
+    cli_cfg = {**cfg, "META_HARNESS_PROPOSER_BACKEND": "claude_cli", "ANTHROPIC_PROPOSER_MODEL": "claude-sonnet-5-5"}
+    p_cli, s_cli, slug_cli = runner.effective_pair_for("meta-harness", g_spec, cli_cfg)
+    assert (p_cli, s_cli, slug_cli) == ("claude-sonnet-5-5", "gemini-4-hydrogen", "claude-sonnet-5-5@gemini-4-hydrogen")
+
+    with tempfile.TemporaryDirectory(prefix="mai_rsi_selftest_") as td:
+        tmp = Path(td)
+
+        # 0c. Process-group timeout kills grandchild process (KF-5 / KC-9)
+        pid_file = tmp / "grandchild.pid"
+        timed_out = False
+        try:
+            runner.run_cmd(
+                ["bash", "-c", f"sleep 30 & echo $! > {pid_file}; wait"],
+                timeout=1,
+            )
+        except RuntimeError as e:
+            timed_out = "timed out" in str(e).lower()
+        assert timed_out, "expected timeout RuntimeError"
+        time.sleep(0.15)
+        if pid_file.exists():
+            gc_pid = int(pid_file.read_text().strip())
+            alive = True
+            try:
+                os.kill(gc_pid, 0)
+            except OSError:
+                alive = False
+            assert not alive, f"grandchild pid {gc_pid} survived timeout killpg!"
+
+        # 0d. Test TB2.1-only aligned view builder (zero overlap, identical M tasks across all 4 frameworks) + MH TB2 patch
+        tb_mock = tmp / "tb21_mock"
+        split_data = json.loads(runner.DEFAULT_SPLIT_PATH.read_text())
+        for tid in split_data["train"] + split_data["heldout"]:
+            (tb_mock / tid).mkdir(parents=True)
+            (tb_mock / tid / "task.toml").write_text("[task]\nname = 'mock'\n")
+        views = runner.build_aligned_tb21_views(tmp / "work_align", tb_mock, m_tasks=57, k_search=2, k_heldout=3)
+        assert views["m_train"] == 57 and views["n_heldout"] == 30
+        assert views["pluginrsi_train_rows"] == 114 and views["pluginrsi_heldout_rows"] == 90
+        assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
+        assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
+        assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])
+        pr_tr_base = [json.loads(l)["id"].split("__r", 1)[0] for l in views["pluginrsi_train_jsonl"].read_text().splitlines() if l.strip()]
+        mrsi_tr_ids = [r["name"] for r in json.loads((views["modularrsi_support_dir"] / "manifest.json").read_text())["tasks"]]
+        assert sorted(set(pr_tr_base)) == sorted(views["train_ids"]) and views["train_ids"] == mrsi_tr_ids, "aligned TB2.1 train task IDs diverged across frameworks!"
+
+        mh_tb_patch_dir = tmp / "mh_tb_patch"
+        (mh_tb_patch_dir / "scripts").mkdir(parents=True)
+        (mh_tb_patch_dir / "meta_harness.py").write_text(
+            'import claude_wrapper\nMODEL = "anthropic/claude-opus-4-6"\nN_EVAL_TASKS = 89  # full official TB2 dataset used in the paper runs\n'
+            'saved_key = os.environ.pop("ANTHROPIC_API_KEY", None)\n    result = claude_wrapper.run(\nmodel="opus",\n'
+        )
+        (mh_tb_patch_dir / "scripts" / "run_eval.sh").write_text(
+            'case "$HARBOR_ENVIRONMENT" in\n    runloop|modal) ;;\nesac\n    -d "terminal-bench@2.0"\n'
+        )
+        runner._patch_meta_harness_tb2(mh_tb_patch_dir)
+        assert (mh_tb_patch_dir / "mh_litellm_proposer.py").is_file()
+        assert "runloop|modal|docker" in (mh_tb_patch_dir / "scripts" / "run_eval.sh").read_text()
+        assert "HARBOR_TASKS_DIR" in (mh_tb_patch_dir / "scripts" / "run_eval.sh").read_text()
+        mh_patched_src = (mh_tb_patch_dir / "meta_harness.py").read_text()
+        assert "HARBOR_MODEL" in mh_patched_src and "mh_litellm_proposer.run" in mh_patched_src
+
+        # 0d2. End-to-end 3-turn mock test of pure-Python mh_litellm_proposer (tool calls + path confinement + JSON log)
+        prop_ws = tmp / "mh_proposer_ws"
+        (prop_ws / "agents").mkdir(parents=True)
+        (prop_ws / "agents" / "baseline_kira.py").write_text("class AgentHarness:\n    pass\n")
+        (prop_ws / "skill").mkdir()
+        (prop_ws / "skill" / "SKILL.md").write_text("# Meta-Harness TB2 Skill\nProduce 1 variant.\n")
+        turn_idx = {"n": 0}
+        def _mock_completion(**kw):
+            turn_idx["n"] += 1
+            if turn_idx["n"] == 1:
+                assert "Meta-Harness TB2 Skill" in kw["messages"][0]["content"]
+                return {
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 120},
+                    "choices": [{"message": {"content": "", "tool_calls": [
+                        {"id": "t1", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "agents/baseline_kira.py"})}},
+                        {"id": "t2", "type": "function", "function": {"name": "read_file", "arguments": json.dumps({"path": "../../etc/passwd"})}},
+                    ]}}],
+                }
+            if turn_idx["n"] == 2:
+                return {
+                    "usage": {"prompt_tokens": 800, "completion_tokens": 200},
+                    "choices": [{"message": {"content": "", "tool_calls": [
+                        {"id": "t3", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "agents/iter1_sym.py", "content": "class AgentHarness:\n    x = 1\n"})}},
+                        {"id": "t4", "type": "function", "function": {"name": "write_file", "arguments": json.dumps({"path": "logs/pending_eval.json", "content": json.dumps({"candidates": [{"name": "iter1_sym", "import_path": "agents.iter1_sym:AgentHarness"}]})})}},
+                    ]}}],
+                }
+            return {
+                "usage": {"prompt_tokens": 900, "completion_tokens": 80},
+                "choices": [{"message": {"content": "Proposed iter1_sym."}}],
+            }
+        pres = mh_litellm_proposer.run(
+            prompt="Run iteration 1", model="gemini/gemini-4-hydrogen",
+            skills=[str(prop_ws / "skill")], cwd=str(prop_ws),
+            log_dir=str(prop_ws / "logs" / "claude_sessions"), name="iter1",
+            completion_fn=_mock_completion,
+        )
+        assert pres.exit_code == 0 and (prop_ws / "logs" / "pending_eval.json").is_file()
+        assert pres.tool_calls[1].is_error and "escapes workspace" in pres.tool_calls[1].output
+        assert pres.token_usage["total_tokens"] == 2600 and (prop_ws / "logs" / "claude_sessions" / "iter1.json").is_file()
+
+        # 0e. Keep split_diff_chunks +++ /dev/null deletion coverage (used by v4 audit & diff utilities)
+        del_diff = "diff --git a/old.py b/old.py\ndeleted file mode 100644\n--- a/old.py\n+++ /dev/null\n@@ -1,3 +0,0 @@\n-a\n-b\n-c\n"
+        chunks_del = snapshot_collector.split_diff_chunks(del_diff)
+        assert len(chunks_del) == 1 and chunks_del[0][0] == "old.py" and chunks_del[0][2] is True
+        assert snapshot_collector.diff_counts_from_unified(chunks_del[0][1]) == (0, 3, 0)
+
+        payloads = []
+
+        # 1a. meta-harness REAL upstream layout: logs/<run_name>/evolution_summary.jsonl (avg_val) + results/**/test.json (KC-3)
+        mh_dir = tmp / "mh_run"
+        (mh_dir / "agents").mkdir(parents=True)
+        (mh_dir / "agents" / "__init__.py").write_text("")
+        (mh_dir / "agents" / "no_memory.py").write_text("def run(x):\n    return x\n")
+        (mh_dir / "agents" / "fewshot_memory.py").write_text("def run(x):\n    return x\n")
+        (mh_dir / "agents" / "fewshot_all.py").write_text('"""Base."""\ndef run(x):\n    return x\n')
+        (mh_dir / "agents" / "evo_a.py").write_text('"""A."""\ndef run(x):\n    return x + 1\n')
+        (mh_dir / "agents" / "evo_b.py").write_text('"""B."""\n@tool\ndef check(): pass\n@tool\ndef extra(): pass\ndef run(x):\n    return x + 2\n')
+        mh_log = mh_dir / "logs" / "claude_sonnet_2r"
+        (mh_log / "results" / "m1" / "USPTO" / "evo_b").mkdir(parents=True)
+        (mh_log / "evolution_summary.jsonl").write_text(
+            json.dumps({"iteration": 1, "system": "evo_a", "avg_val": 40.0, "axis": "ctx"}) + "\n"
+            + json.dumps({"iteration": 1, "system": "evo_b", "avg_val": 62.5, "axis": "ctx"}) + "\n"
+        )
+        (mh_log / "results" / "m1" / "USPTO" / "evo_b" / "test.json").write_text(
+            json.dumps({"memory_system": "evo_b", "accuracy": 0.68, "llm_input_tokens": 1000, "llm_output_tokens": 200})
+        )
+        mh_r = snapshot_collector.collect_meta_harness(mh_dir, run_name="claude_sonnet_2r")
+        assert len(mh_r) == 2 and mh_r[1]["label"] == "evo_b" and mh_r[1]["score_val"] == 62.5
+        assert mh_r[1]["score_test"] == 68.0 and mh_r[1]["tokens"] == 1200 and mh_r[1]["unimported_py_loc"] is None
+        payloads.append(snapshot_collector.summarize_rounds("meta-harness", "claude-sonnet-5-5_1r", mh_r))
+        payloads.append(snapshot_collector.summarize_rounds("meta-harness", "claude-sonnet-5-5@gemini-4-neon_1r", mh_r))
+
+        # 1b. meta-harness mtime fallback must exclude all 3 BASELINE_FILES (KC-3)
+        mh_fb = tmp / "mh_fallback"
+        (mh_fb / "agents").mkdir(parents=True)
+        for fn in ("__init__.py", "no_memory.py", "fewshot_memory.py", "fewshot_all.py"):
+            (mh_fb / "agents" / fn).write_text("def run(x):\n    return x\n")
+        (mh_fb / "agents" / "evo_only.py").write_text("def run(x):\n    y = x + 1\n    return y\n")
+        mh_fb_r = snapshot_collector.collect_meta_harness(mh_fb)
+        assert [r["label"] for r in mh_fb_r] == ["fewshot_all", "evo_only"], f"baseline leaked into rounds: {mh_fb_r}"
+
+        # 1c. meta-harness REAL Terminal-Bench 2 layout (`agent`, `import_path`, `avg_pass_rate`, `rollout_metrics`, `baseline_kira.py`)
+        mh_tb = tmp / "mh_tb2"
+        (mh_tb / "agents").mkdir(parents=True)
+        (mh_tb / "agents" / "baseline_kira.py").write_text("class AgentHarness:\n    pass\n")
+        (mh_tb / "agents" / "iter1_ctx.py").write_text("class AgentHarness:\n    def run(self):\n        return 1\n")
+        (mh_tb / "logs" / "tb2_run" / "results").mkdir(parents=True)
+        (mh_tb / "logs" / "tb2_run" / "evolution_summary.jsonl").write_text(
+            json.dumps({
+                "iteration": 1, "agent": "iter1-ctx", "import_path": "agents.iter1_ctx:AgentHarness",
+                "avg_pass_rate": 0.65, "rollout_metrics": {"total_tokens": 14000, "cost_usd": 0.42},
+            }) + "\n"
+        )
+        (mh_tb / "logs" / "tb2_run" / "results" / "heldout_summary.json").write_text(
+            json.dumps({"baseline_kira": {"avg_pass_rate": 0.4}, "iter1_ctx": {"avg_pass_rate": 0.55}})
+        )
+        mh_tb_r = snapshot_collector.collect_meta_harness(mh_tb, run_name="tb2_run")
+        assert len(mh_tb_r) == 2 and mh_tb_r[0]["label"] == "baseline_kira" and mh_tb_r[0]["score_test"] == 0.4
+        assert mh_tb_r[1]["label"] == "iter1_ctx" and mh_tb_r[1]["score_val"] == 0.65 and mh_tb_r[1]["score_test"] == 0.55
+        assert mh_tb_r[1]["tokens"] == 14000 and mh_tb_r[1]["cost_usd"] == 0.42
+
+        # 2. pluginrsi REAL upstream layout: run/ + harness.yaml ref + beam/slots + state.json + heldout_report.json + iteration_usage.json (KC-4)
+        pr_exp = tmp / "pr_exp"
+        pr_run = pr_exp / "run"
+        for cid, refs in [
+            ("c000000", []),
+            ("c000001", ["tool/calc_tool/v0001"]),
+            ("c000002", ["tool/calc_tool/v0001"]),
+            ("c000003", ["tool/calc_tool/v0001", "skill/qa_skill/v0001"]),
+        ]:
+            (pr_run / "candidates" / cid / "harness").mkdir(parents=True)
+            h_yaml = "schema_version: 1\nplugins:\n" + "".join(f"  p{i}:\n    ref: {r}\n" for i, r in enumerate(refs))
+            (pr_run / "candidates" / cid / "harness" / "harness.yaml").write_text(h_yaml)
+            (pr_run / "candidates" / cid / "harness" / "workflow.py").write_text("class Workflow:\n    pass\n")
+        (pr_run / "plugin_library" / "tool" / "calc_tool" / "v0001").mkdir(parents=True)
+        (pr_run / "plugin_library" / "tool" / "calc_tool" / "v0001" / "tool.py").write_text("def run(x):\n    return x\n")
+        # Short-named decoy plugin 'a' that must NOT be falsely substring-matched in harness.yaml!
+        (pr_run / "plugin_library" / "tool" / "a" / "v0001").mkdir(parents=True)
+        (pr_run / "plugin_library" / "tool" / "a" / "v0001" / "tool.py").write_text("def decoy():\n    return 0\n")
+        (pr_run / "plugin_library" / "skill" / "qa_skill" / "v0001").mkdir(parents=True)
+        (pr_run / "plugin_library" / "skill" / "qa_skill" / "v0001" / "SKILL.md").write_text("# QA Skill\nCheck facts.\n")
+        (pr_run / "state.json").write_text(json.dumps({
+            "archive": {"c000000": {"mean_score": 0.45}, "c000003": {"mean_score": 0.72}},
+            "beam": ["c000003"],
+        }))
+        (pr_run / "heldout_report.json").write_text(json.dumps({
+            "results": {"c000000": {"mean_score": 0.40, "valid": True}, "c000003": {"mean_score": 0.68, "valid": True}}
+        }))
+        (pr_run / "iteration_usage.json").write_text(json.dumps({
+            "initialization": {"solver": {"total_tokens": 2000}, "evolver": {"total_tokens": 0}},
+            "iterations": [{"iteration": 1, "solver": {"total_tokens": 7000}, "evolver": {"total_tokens": 2500}}],
+        }))
+        (pr_run / "iterations" / "iter_0001").mkdir(parents=True)
+        (pr_run / "iterations" / "iter_0001" / "harness_recomposition.json").write_text(json.dumps({
+            "iteration": 1, "phase": "harness_recomposition", "completed": True, "parent": "c000000",
+            "beam": ["c000003"],
+            "slots": [
+                {"id": "c000001", "status": "evaluated", "mean_score": 0.50},
+                {"id": "c000003", "status": "evaluated", "mean_score": 0.72},
+            ],
+        }))
+        pr_r = snapshot_collector.collect_pluginrsi(pr_exp)
+        assert len(pr_r) == 2 and pr_r[1]["label"] == "c000003"
+        assert pr_r[1]["tools"] == 1 and pr_r[1]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[1]}"
+        assert pr_r[1]["score_val"] == 0.72 and pr_r[1]["score_test"] == 0.68 and pr_r[1]["tokens"] == 9500
+        payloads.append(snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_1r", pr_r))
+
+        # 3. modularrsi REAL upstream layout: gen_used path + nested summary tokens + <modules_root>/active_bundle.json + archive status (KC-2, KC-5, MR-6)
+        mr_dir = tmp / "mr_live"
+        for g in (0, 1, 2):
+            (mr_dir / f"gen_{g}" / "modules" / "tools").mkdir(parents=True)
+            (mr_dir / f"gen_{g}" / "modules" / "agent_loop").mkdir(parents=True)
+            (mr_dir / f"gen_{g}" / "modules" / "tools" / "baseline.py").write_text("def run(x):\n    return x\n")
+            (mr_dir / f"gen_{g}" / "modules" / "agent_loop" / "baseline.py").write_text("def loop():\n    return 1\n")
+        # gen_1 has explicit <modules_root>/active_bundle.json choosing custom_tool (5 LOC) + agent_loop/baseline (2 LOC) = 7 LOC
+        (mr_dir / "gen_1" / "modules" / "tools" / "custom_tool.py").write_text("def run(x):\n    a = 1\n    b = 2\n    c = a + b\n    return x + c\n")
+        (mr_dir / "gen_1" / "modules" / "active_bundle.json").write_text(json.dumps({
+            "tools": {"name": "custom_tool"}, "agent_loop": {"name": "baseline"},
+        }))
+        # gen_2 adds an excluded variant `bad_excl.py` (status=excluded in archive.json) -> must NOT be chosen in active_bundle_loc or status_active_loc
+        (mr_dir / "gen_2" / "modules" / "tools" / "custom_tool.py").write_text("def run(x):\n    a = 1\n    b = 2\n    c = a + b\n    return x + c\n")
+        (mr_dir / "gen_2" / "modules" / "tools" / "bad_excl.py").write_text("def broken():\n    return -1\n    # line3\n    # line4\n")
+        (mr_dir / "archive.json").write_text(json.dumps([
+            {"name": "baseline", "type": "tools", "born_gen": "gen_0", "status": "active"},
+            {"name": "baseline", "type": "agent_loop", "born_gen": "gen_0", "status": "active"},
+            {"name": "custom_tool", "type": "tools", "born_gen": "gen_1", "status": "active"},
+            {"name": "bad_excl", "type": "tools", "born_gen": "gen_2", "status": "excluded"},
+        ]))
+        (mr_dir / "progress.json").write_text(json.dumps([
+            {"task_idx": 0, "task_name": "t1", "gen_used": str(mr_dir / "gen_0"), "reward": 0.25, "summary": {"n_input_tokens": 2000, "n_output_tokens": 500}},
+            {"task_idx": 1, "task_name": "t2", "gen_used": str(mr_dir / "gen_1"), "reward": 0.50, "summary": {"n_input_tokens": 3000, "n_output_tokens": 600}},
+            {"task_idx": 2, "task_name": "t3", "gen_used": str(mr_dir / "gen_2"), "reward": 0.75, "summary": {"n_input_tokens": 4000, "n_output_tokens": 700}},
+        ]))
+        mr_r = snapshot_collector.collect_modularrsi(mr_dir)
+        assert len(mr_r) == 3
+        assert [r["score_train"] for r in mr_r] == [0.25, 0.5, 0.75], f"gen_used scores misbucketed: {mr_r}"
+        assert [r["tokens"] for r in mr_r] == [2500, 3600, 4700], f"nested summary tokens missing: {mr_r}"
+        assert mr_r[1]["active_bundle_source"] == "active_bundle.json" and mr_r[1]["active_bundle_loc"] == 7
+        assert mr_r[2]["active_bundle_loc"] == 7 and mr_r[2]["status_active_loc"] == 9 and mr_r[2]["loc_total"] == 13
+        assert mr_r[2]["unimported_py_loc"] == 0, f"slot modules falsely flagged as unimported: {mr_r[2]}"
+        payloads.append(snapshot_collector.summarize_rounds("modularrsi", "gemini-4-neon_tools_2r", mr_r))
+
+        # 3b. Cross-file unimported_py_loc edge cases (KC-6)
+        cf_files = {
+            "agent.py": ["import used_mod", "# old_dead_code mentioned only in comment", "used_mod.go()"],
+            "run.sh": ["python3 cli_wrapper.py"],
+            "cli_wrapper.py": ["print('ok')"],
+            "run_eval.py": ["print('entry')"],
+            "conftest.py": ["import pytest"],
+            "pkg/__main__.py": ["print('main')"],
+            "agent_loop/custom_loop.py": ["def step(): pass"],
+            "utils/used_mod.py": ["def go():", "    return 1"],
+            "utils/old_dead_code.py": ["def never():", "    return 2", "    return 3"],
+            "utils/only_tests_use.py": ["def helper():", "    return 4"],
+            "tests/test_only.py": ["import only_tests_use"],
+        }
+        assert snapshot_collector.compute_unimported_py_loc(cf_files) == 5, (
+            f"expected 3 (old_dead_code) + 2 (only_tests_use) = 5, got {snapshot_collector.compute_unimported_py_loc(cf_files)}"
+        )
+
+        # 4. ahe REAL upstream / ahe-evo-run layout: experiment/runs/iteration_NNN/input/workspace + iteration_scores.yaml + heldout/
+        ahe_dir = tmp / "ahe_run"
+        for it, extra_code, extra_mw in [
+            (1, "", ""),
+            (2, "def check_env():\n    if True:\n        return 1\n", "class GuardMiddleware:\n    def on_turn(self):\n        pass\n"),
+        ]:
+            ws_i = ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "input" / "workspace"
+            (ws_i / "tools").mkdir(parents=True)
+            (ws_i / "middleware").mkdir(parents=True)
+            (ws_i / "systemprompt.md").write_text("# System Prompt\nSolve tasks carefully.\n" + ("Check logs.\n" if it > 1 else ""))
+            (ws_i / "start.py").write_text("def start():\n    return True\n")
+            (ws_i / "tools" / "bash.py").write_text("def run_bash(cmd):\n    return cmd\n" + extra_code)
+            if extra_mw:
+                (ws_i / "middleware" / "guard.py").write_text(extra_mw)
+            # Search trial result.json with tokens
+            tr_dir = ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "input" / "benchmark" / "job1" / "t1__abc"
+            tr_dir.mkdir(parents=True)
+            (tr_dir / "result.json").write_text(json.dumps({
+                "task_name": "t1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
+                "agent_result": {"n_input_tokens": 5000 * it, "n_output_tokens": 1000 * it, "cost_usd": 0.15 * it},
+            }))
+            # Heldout trial result.json
+            ho_dir = ahe_dir / "heldout" / f"iteration_{it:03d}" / "jobs" / "j1" / "h1__xyz"
+            ho_dir.mkdir(parents=True)
+            (ho_dir / "result.json").write_text(json.dumps({
+                "task_name": "h1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
+            }))
+        (ahe_dir / "experiment" / "iteration_scores.yaml").write_text(
+            "scores:\n"
+            "  - iteration: 1\n"
+            "    pass_at:\n"
+            "      1: 0.40\n"
+            "  - iteration: 2\n"
+            "    pass_at:\n"
+            "      1: 0.65\n"
+        )
+        # Final post-evolve workspace with 1 more skill
+        fin_ws = ahe_dir / "experiment" / "workspace"
+        (fin_ws / "tools").mkdir(parents=True)
+        (fin_ws / "middleware").mkdir(parents=True)
+        (fin_ws / "skills" / "debug").mkdir(parents=True)
+        (fin_ws / "systemprompt.md").write_text("# System Prompt\nSolve tasks carefully.\nCheck logs.\n")
+        (fin_ws / "start.py").write_text("def start():\n    return True\n")
+        (fin_ws / "tools" / "bash.py").write_text("def run_bash(cmd):\n    return cmd\ndef check_env():\n    if True:\n        return 1\n")
+        (fin_ws / "middleware" / "guard.py").write_text("class GuardMiddleware:\n    def on_turn(self):\n        pass\n")
+        (fin_ws / "skills" / "debug" / "SKILL.md").write_text("# Debug Skill\nInspect stderr.\n")
+        ahe_r = snapshot_collector.collect_ahe(ahe_dir)
+        assert len(ahe_r) == 3 and ahe_r[0]["round"] == 0 and ahe_r[0]["score_val"] == 0.4 and ahe_r[0]["score_test"] == 0.0
+        assert ahe_r[1]["round"] == 1 and ahe_r[1]["score_val"] == 0.65 and ahe_r[1]["score_test"] == 1.0 and ahe_r[1]["tokens"] == 12000
+        assert ahe_r[2]["label"] == "final (post-evolve)" and ahe_r[2]["skills"] == 1 and ahe_r[2]["unimported_py_loc"] == 0
+        payloads.append(snapshot_collector.summarize_rounds("ahe", "claude-sonnet-5-5_2r", ahe_r))
+
+        # 5. generic-git
+        gdir = tmp / "git_run"
+        gdir.mkdir()
+        subprocess.run(["git", "-C", str(gdir), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(gdir), "config", "user.email", "test@local"], check=True)
+        subprocess.run(["git", "-C", str(gdir), "config", "user.name", "Test"], check=True)
+        (gdir / "agent.py").write_text("def main():\n    return 1\n")
+        subprocess.run(["git", "-C", str(gdir), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(gdir), "commit", "-q", "-m", "init"], check=True)
+        (gdir / "skills" / "s1").mkdir(parents=True)
+        (gdir / "skills" / "s1" / "SKILL.md").write_text("# Skill 1\nDo checks.\n")
+        subprocess.run(["git", "-C", str(gdir), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(gdir), "commit", "-q", "-m", "add skill"], check=True)
+        payloads.append(snapshot_collector.summarize_rounds("generic-git", "t_git", snapshot_collector.collect_generic_git(gdir)))
+
+        # 12. Render SCORECARD + HTML + QR roundtrip + STRICT 21-col CSV alignment check (KC-1) + macOS Vision PNG roundtrip (KC-13)
+        payload = {"runs": payloads}
+        chunks = render_photo_report.pack_qr_chunks(payload)
+        assert len(chunks) >= 1
+
+        png_paths: list[Path] = []
+        decoded_chunk_strs: list[str] = []
+        for idx, ch in enumerate(chunks, 1):
+            q = qr_pure.QRCode(ch)
+            recovered = qr_pure.decode_matrix(q.matrix).decode("utf-8")
+            assert recovered == ch, "QR matrix roundtrip mismatch"
+            decoded_chunk_strs.append(recovered)
+            png_fp = tmp / f"qr_{idx}.png"
+            _write_qr_png(q.matrix, png_fp)
+            png_paths.append(png_fp)
+
+        vision_note = "matrix-only"
+        if platform.system() == "Darwin" and shutil.which("swift"):
+            vision_strs = decode_qr.decode_images_vision(png_paths)
+            assert set(vision_strs) == set(chunks), f"macOS Vision QR mismatch: got {len(vision_strs)} vs {len(chunks)}"
+            decoded_chunk_strs = vision_strs
+            vision_note = f"macOS-Vision-PNG ({len(png_paths)} PNGs)"
+
+        reassembled = decode_qr.reassemble_chunks(decoded_chunk_strs)
+        assert len(reassembled["runs"]) == len(payloads)
+
+        dec_out = tmp / "decoded_out"
+        decode_qr.write_decoded(reassembled, dec_out)
+        with (dec_out / "decoded_rounds.csv").open() as f:
+            csv_rows = list(csv.reader(f))
+        header = csv_rows[0]
+        assert len(header) == 21, f"expected 21 CSV headers, got {len(header)}: {header}"
+        assert header[:6] == ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added"]
+        assert header[-3:] == ["score_train", "score_val", "score_test"]
+        for row in csv_rows[1:]:
+            assert len(row) == len(header), f"CSV header/row column mismatch: {len(row)} != {len(header)}: {row}"
+        # Verify ModularRSI gen_2 row values line up cleanly with exact CSV columns
+        mr_csv = [r for r in csv_rows[1:] if r[0] == "modularrsi" and r[2] == "2"][0]
+        assert mr_csv[3] == "13" and mr_csv[4] == "7" and mr_csv[16] == "4700" and mr_csv[18] == "0.75", f"CSV column alignment error: {mr_csv}"
+
+        sc = render_photo_report.render_scorecard_txt(payloads)
+        html_out = render_photo_report.render_photo_html(payloads, sc, chunks)
+        assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out and "PHOTO 1 OF" in html_out
+        assert "N/A" in sc  # unmeasured metrics display N/A instead of fabricated 0
+
+        print(
+            f"[selftest] PASS: v5 real-schema fixtures ({len(payloads)} runs, killpg timeout, custom GW, "
+            f"+++ /dev/null deletions, 21-col CSV aligned, {vision_note}, {len(chunks)} QR card(s))"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

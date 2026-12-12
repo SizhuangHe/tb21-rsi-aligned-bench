@@ -1,0 +1,6 @@
+# from ahe/pyproject.toml [tool.uv] constraint-dependencies
+claude-agent-sdk<0.1.49
+huggingface-hub<1
+# ag-ui-protocol 1.0.0 removed ThinkingTextMessageContentEvent, which nexau@28511d9 imports
+# (nexau/archs/llm/llm_aggregators/events.py:43); nexau only requires >=0.1.10
+ag-ui-protocol<1

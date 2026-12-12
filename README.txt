@@ -1,0 +1,58 @@
+# Mai RSI Bloat Kit v5 — Agent-Harness 长程逐轮膨胀观测包（25–30 轮聚焦版）
+
+给 Mai 使用的实验工具包：用自己的 **Gemini 4 + Claude 5** API Key（或内部 OpenAI/Anthropic 兼容网关），围绕 **演化 Agent Harness 的 4 个核心开源框架**做长程运行，按轮采集代码体积、增删行数、得分与日志内的 token/费用字段，并生成**适合手机拍屏幕的汇总页与 CRC32 校验二维码卡片**。
+
+## 一、核心 4 大 Agent Harness 框架（默认向导直接配置）
+
+| ID | 开源仓库与来源 | 需 Docker? | 前置依赖与模型归属 | 逐轮采集项 |
+|---|---|---|---|---|
+| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期离线评 30×3 held-out | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`results/heldout_summary.json`、`agents/*.py` LOC |
+| `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；固定使用 `configs/terminal_bench.yaml`，按 `k=2`/`k=3` 展开为 `114` train / `90` held-out 行，保留论文原版 `offspring_per_phase=8`、`recomposition_offspring=1`、`feedback_batch_size=40`（20 题×k=2） | `iterations/iter_*` (`beam`/`slots`) 选中候选及其 `harness.yaml` 显式引用插件 LOC、`iteration_usage.json` token、selection/heldout 得分 |
+| `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`（20 反思/槽位 → `4` epochs） | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
+| `ahe` | `china-qijizhifeng/agentic-harness-engineering` (`arXiv:2604.25850`) | **是** | Docker（通过本地 `ahe-evo-run` Harbor+`bwrap` 适配器）+ OpenAI-compat；指向同一批 `M` 题 `tasks-search/`、`ITERATIONS=R`、`K=K`，循环结束后对 30 道 held-out 执行 `POSTEVAL=heldout` | 逐轮 `experiment/runs/iteration_NNN/input/workspace`（含 7 类 NexAU 组件）与最终 `experiment/workspace` LOC、`iteration_scores.yaml` 搜索分、`heldout/` 留出分与 trial token/费用 |
+
+> **统一数据切分（TB2.1-only）**：4 个框架共享工具包根目录下的 `tb21_split.json`（57 train / 30 held-out，0 重叠，与 `Harmony RSI` 同源）。运行时由 `build_aligned_tb21_views` 生成完全一致的 `M` 题训练集视图与 30 题离线留出视图。此前 7 个扩展对照框架与 `hyperagents` 均已移除（旧版备份在 Mac mini `_snapshots/mai-rsi-bloat-kit-v5-11fw/`）。
+
+## 二、网络依赖、安全隔离与费用控制（务必先读）
+
+1. **外网依赖与离线交付（若公司网络无法访问 GitHub/HF/Docker Hub）**：
+   - 在线模式下需要访问：`github.com`（4 个框架仓库与 NexAU）、`pypi.org`、`huggingface.co`（PluginRSI `qa_transfer` 与 ModularRSI 题目子集）、`registry-1.docker.io`（TB2.1 `alexgshaw/*` 题目镜像）、`npmjs.org`（`claude` CLI）。
+   - 若使用内网网关调模型，在 `config.env` 设置 `USE_CUSTOM_GATEWAY=1`、`CUSTOM_BASE_URL`、`CUSTOM_API_KEY`（以及可选 `CUSTOM_ANTHROPIC_BASE_URL`）。
+   - 若需要离线运行，可在 `OFFLINE_BUNDLE_DIR`（默认 `./offline_bundle`）放置提前打包好的 `repos/*.bundle`、`wheels/` 与 `datasets/`，`./rsi_kit.sh download` 会优先从本地离线包加载。
+2. **模型生成代码的隔离风险**：
+   - `meta-harness` 上游以 `claude --dangerously-skip-permissions` 运行提案并直接在宿主机执行生成的 `agents/*.py`；
+   - `ahe` 上游默认在宿主机 shell 运行 evolve agent（使用 `ahe-evo-run` 时默认以 `AGENT_SANDBOX=bwrap` 隔离，但请仍保持最小权限）。
+   - **强烈建议在独立 VM 或无敏感权限的专用账号下运行，不要在存放敏感凭据的主工作环境下直接运行。**
+3. **费用护栏与耗时提醒**：
+   - **4 个核心框架上游均无运行中美元硬上限**（`MAX_COST_USD` 仅在跨组外层累计已知 `total_cost_usd`，日志缺失费用字段时为 `null`）。
+   - **开跑前务必在 Gemini / Anthropic 控制台为 API Key 设置消费上限**，并先跑一次 2–3 轮冒烟测试测出单轮实际费用与耗时：
+     ```bash
+     ./rsi_kit.sh run --iters 3 meta-harness
+     ```
+   - `MAX_RUN_SECONDS`（默认 `7200` 秒）作用于每个单步命令，超时时会用 `start_new_session` + `os.killpg` 终止整个进程组，并**自动对已完成轮次补采快照**（标记为 `partial_timeout`，不会丢失已跑轮次）。
+   - 未实际测量的列（如单文件框架的 `unimported_py_loc`、无日志字段时的 `tokens`/`cost_usd`、纯 patch 框架未读取源码时的 `branch_count`/`chars_total`）统一记录为 `null`（报表显示 `N/A`），不以 `0` 或估算值填充。
+
+## 三、三步上手（建议在 `tmux` 中跑）
+
+1. **交互向导（填 API Key + 选套件 + 自动跑 `$0` 离线自检）**：
+   ```bash
+   ./START.sh
+   ```
+2. **先做连通性检查与 3 轮冒烟测试，再跑 25 轮长程**：
+   ```bash
+   ./rsi_kit.sh check
+   ./rsi_kit.sh download
+   ./rsi_kit.sh run --iters 3 meta-harness   # 先测单轮费用与耗时
+   ./rsi_kit.sh run                          # 全量 25 轮（支持 --skip-done 断点续跑）
+   ```
+   若任意目录中途中断，也可用 `scan` 手动补采并更新报告：
+   ```bash
+   ./rsi_kit.sh scan <framework> <run_dir> [name]
+   ```
+3. **手机拍屏幕回传给 Sizhuang**：
+   - 打开 `work/report/PHOTO_SUMMARY.html`，拍摄趋势图与汇总表，再逐张拍清 **`PHOTO N OF M`** 二维码卡（按运行组数与压缩率通常约 **4–21 张**；也可按单个框架分批生成以减少单次拍摄张数）。
+   - Sizhuang 在 Mac mini 上运行：
+     ```bash
+     python3 ~/Code/rsi-baselines/mai-rsi-bloat-kit/bin/decode_qr.py photo*.jpg --out-dir decoded_mai
+     ```
+     通过 macOS Vision 解码并校验 CRC32，还原 `decoded.json` 与表头严格对齐的 21 列 `decoded_rounds.csv`。

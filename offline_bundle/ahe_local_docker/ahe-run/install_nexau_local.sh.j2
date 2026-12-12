@@ -1,0 +1,37 @@
+#!/bin/bash
+# Same pins as ahe/agents/install_nexau.sh.j2. Only difference: apt and the uv
+# bootstrap are skipped when the tools already exist, and the installs retry.
+set -euo pipefail
+export PATH="$HOME/.local/bin:$PATH"
+
+missing=""
+for t in curl git gcc make tmux; do
+  command -v "$t" >/dev/null 2>&1 || missing="$missing $t"
+done
+if [ -n "$missing" ]; then
+  echo "[install] missing:$missing -> trying apt"
+  if ! (apt-get update && apt-get install -y curl git build-essential tmux); then
+    echo "[install] apt failed"
+    command -v curl >/dev/null 2>&1 || { echo "[install] no curl, cannot continue"; exit 1; }
+    command -v git >/dev/null 2>&1 || { echo "[install] no git, cannot continue"; exit 1; }
+  fi
+fi
+
+if ! command -v uv >/dev/null 2>&1; then
+  for i in 1 2 3; do
+    curl -LsSf https://astral.sh/uv/install.sh | sh && break || sleep 5
+  done
+fi
+export PATH="$HOME/.local/bin:$PATH"
+command -v uv >/dev/null 2>&1 || { echo "[install] uv not available"; exit 1; }
+
+export NEXAU_VENV="/opt/nexau-venv"
+mkdir -p /opt
+uv venv "$NEXAU_VENV" --python 3.13 --clear
+source "$NEXAU_VENV/bin/activate"
+for i in 1 2 3; do
+  uv pip install \
+    git+https://github.com/Curry09/NexAU-harbor.git@981704263b98560071b1f7219d20dfdc64b98dba \
+    git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32 && break || sleep 10
+done
+test -x "$NEXAU_VENV/bin/nexau-harbor"
