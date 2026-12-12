@@ -39,7 +39,7 @@
    - 默认 Meta-Harness proposer 是 `litellm`，不需要 Node.js / npm / `claude` CLI；kit 代码本身不从 `huggingface.co` 下载；但 train 里的 `hf-model-inference`、`count-dataset-tokens` 两道题要求 agent 在容器里从 Hugging Face 下载模型/数据集。
    - 仍需要的网络访问：
      - `pypi.org`：`./rsi_kit.sh download` 里的 `pip install`（pluginrsi、modularrsi、ahe-evo-run 的依赖、harbor-ljh、nexau；`bin/runner.py` `download_frameworks`、`_pip_cmd`）。
-     - `github.com`（Meta-Harness 安装时）：有 `uv` 时 `uv sync` 按 `reference_examples/terminal_bench_2/pyproject.toml:17` 的 `[tool.uv.sources]` 从 GitHub 拉 `terminal-bench`（仓库里没有 `uv.lock`）。
+     - Meta-Harness 安装时不再需要 `github.com`：上游 `reference_examples/terminal_bench_2/pyproject.toml:17` 把 `terminal-bench` 钉在一个 GitHub 上已不存在的 commit，`download` 删掉这一行（`_mh_drop_dead_tb_pin`），`uv sync` 从 PyPI 装 `terminal-bench==0.2.18`。
      - Docker Hub（`registry-1.docker.io`）：87 道题的 `task.toml` 全部用 `alexgshaw/*` 镜像。
      - 题目容器内（验证阶段）：86/87 道题的 `tests/test.sh` 含 `apt-get`、`astral.sh` 或 `pip install`，要联网；其中 79 道 `apt-get` 装包并从 `astral.sh` 下载 uv（如 `adaptive-rejection-sampler/tests/test.sh`）。
      - 题目容器内（AHE 安装 agent）：`offline_bundle/ahe_local_docker/ahe-evo-run/install_nexau_evo.sh.j2` 在每个容器里 `apt-get`（缺工具时，第 15 行）、`curl https://astral.sh/uv/install.sh`（第 24 行），再从 `github.com` 安装 NexAU-harbor 和 nexau（第 36–37 行）。
@@ -48,7 +48,7 @@
 2. **模型生成代码的隔离风险**：
    - `meta-harness` 默认用 `litellm` proposer（`bin/mh_litellm_proposer.py`）：文件工具限制在 `terminal_bench_2` 工作区内，`run_bash` 在宿主机执行 `bash -lc`，不限制路径和网络；生成的 `agents/*.py` 也在宿主机被导入执行。切到 `claude_cli` 时上游以 `claude --dangerously-skip-permissions` 运行提案；
    - `ahe` 上游默认在宿主机 shell 运行 evolve agent（使用 `ahe-evo-run` 时默认以 `AGENT_SANDBOX=bwrap` 隔离，但请仍保持最小权限）。
-   - `meta-harness` 的 3 个模型共用一个 `terminal_bench_2` 工作区。每个模型开跑前，其他 run 的 `logs/<run>/`、`jobs/<run>/` 和非 baseline 的 `agents/*` 会被移到（不删除）`work/mh_archive/<run>/`；held-out 的 jobs 与 `heldout_summary.json` 写在工作区之外的 `work/mh_heldout/<run>/`。proposer 的文件工具读不到这两处（`run_bash` 不受此限）。
+   - `meta-harness` 的 3 个模型共用一个 `terminal_bench_2` 工作区。每个模型开跑前，其他 run 的 `logs/<run>/`、`jobs/<run>/` 和非 baseline 的 `agents/*` 会被移到（不删除）`work/mh_archive/<run>/`；同名 run 自己上一次留下的这三样移到 `work/mh_archive/<run>.prev<N>/`（上游 `--fresh` 不清 `jobs/<run>/`，harbor 遇到已有的 job 目录会直接退出）；held-out 的 jobs 与 `heldout_summary.json` 写在工作区之外的 `work/mh_heldout/<run>/`。proposer 的文件工具读不到这两处（`run_bash` 不受此限）。
    - **强烈建议在独立 VM 或无敏感权限的专用账号下运行，不要在存放敏感凭据的主工作环境下直接运行。**
 3. **费用护栏与耗时提醒**：
    - **4 个核心框架上游均无运行中美元硬上限**（`MAX_COST_USD` 仅在跨组外层累计已知 `total_cost_usd`，日志缺失费用字段时为 `null`）。
@@ -58,6 +58,16 @@
      ```
    - `MAX_RUN_SECONDS`（默认 `0` = 不限时）限制的是单个命令的墙钟时间。一个命令就包住整个搜索：Meta-Harness、PluginRSI（含其 held-out）、AHE 的 20 轮搜索各是一个命令，ModularRSI 每个槽位是一个命令；AHE 的 held-out、Meta-Harness 每个 held-out 目标、ModularRSI 每一轮的 held-out 各另算一个命令。所以设成非 0 值时，限制的是整个搜索，不是单轮。超时时用 `start_new_session` + `os.killpg` 终止整个进程组，并**对已完成轮次补采快照**（标记为 `partial_timeout`）。
    - 未实际测量的列（如单文件框架的 `unimported_py_loc`、无日志字段时的 `tokens`/`cost_usd`、纯 patch 框架未读取源码时的 `branch_count`/`chars_total`）统一记录为 `null`（报表显示 `N/A`），不以 `0` 或估算值填充。
+
+4. **安装与冒烟测试的几点说明**：
+   - venv：`download` 用 `python3 -m venv` 建 venv；建出来没有 pip 时（Debian/Ubuntu 没装 `python3-venv`）改用 `uv venv --seed`。两者都不行时，报错里给出 venv 命令的返回码和两种修法：装 `python3-venv`，或装 uv。
+   - AHE 安装：用自带的 nexau 时，`download` 把暂存副本 `work/repos/ahe-evo-run/.build/adb_src/pyproject.toml` 里的 nexau 依赖从 git 地址改成 `nexau`，否则 pip 报 ResolutionImpossible。自带的 nexau 就是那个 commit（28511d9）。`offline_bundle/` 不改。
+   - PluginRSI 的 train 题少于 20 道时（只用于冒烟测试）：上游不接受比 train 集大的 feedback batch，这时 `feedback_batch_size` = train 题数，`local_failure_tasks` = min(10, 题数 − 1)；少于 2 道直接报错。20 道及以上（全量 57 道）完全用上游配置。
+   - ModularRSI 的 solver temperature：Claude 5 不接受任何 temperature（HTTP 400），上游 ModularRSI 发 0。`MODULARRSI_SOLVER_TEMPERATURE=auto`（默认）在 solver 是 `claude-*` 时不发 temperature，其他模型保持上游值；设 `unset` 或一个数字可以覆盖。搜索（`evolve.sh`）和 held-out 都按这个设置。
+5. **held-out 的标记**：
+   - 4 个方法都一样：没有 `result.json` 的 held-out 试验记 0 分。
+   - `rounds.json` 每行有 `heldout_n_missing`（因没有结果记 0 的试验数；PluginRSI 是它自己从均值里排除的 held-out 行数）和 `heldout_error`（已知时填）。这两项不进 CSV 和二维码。
+   - 一个 held-out job 一个试验结果都没有时，分数是 None（不是 0），`heldout_error` 写 `no trial results`。
 
 ## 三、三步上手（建议在 `tmux` 中跑）
 

@@ -41,7 +41,21 @@ Trials per model (one run of each method):
 
 PluginRSI `max_task_rollouts` = (4,397 + 1,890) x (1 + infra_retry_attempts 1) = 12,574. Note: upstream `evaluation_timeout_seconds` is 3600 per evaluation, and the selection (57 rows) and held-out (90 rows) evaluations share `CONCURRENCY` slots; with 6 slots, rows not done within 3600 s count as invalid.
 
-The upstream sources and the TB2.1 tasks are in this repo, so `download` does not clone them from GitHub. Still needed from the network: Python packages (PyPI, unless an `offline_bundle/wheels/` dir is added); GitHub for the Meta-Harness `uv sync` (terminal-bench git source) and for the AHE agent install inside each task container; Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub); apt and the astral.sh uv installer inside the task containers during tests (86 of 87 tasks install packages at test time); Hugging Face for 2 train tasks; and the model APIs. Details with file references: README.txt section 2.
+The upstream sources and the TB2.1 tasks are in this repo, so `download` does not clone them from GitHub. Still needed from the network: Python packages (PyPI, unless an `offline_bundle/wheels/` dir is added; Meta-Harness `uv sync` gets terminal-bench 0.2.18 from PyPI, because `download` drops the upstream git pin whose commit is gone from GitHub); GitHub for the AHE agent install inside each task container; Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub); apt and the astral.sh uv installer inside the task containers during tests (86 of 87 tasks install packages at test time); Hugging Face for 2 train tasks; and the model APIs. Details with file references: README.txt section 2.
+
+## Setup and smoke-test notes
+
+- Venvs: `download` makes each venv with `python3 -m venv`. If that gives no pip (Debian/Ubuntu without the `python3-venv` package), it uses `uv venv --seed`. If uv is also missing, the error shows the venv return code and both fixes: install `python3-venv`, or install uv.
+- AHE install: when the bundled nexau is used, `download` changes the nexau requirement in the staged copy `work/repos/ahe-evo-run/.build/adb_src/pyproject.toml` from the git URL to plain `nexau`. Without this, pip stops with ResolutionImpossible. The bundled nexau is that same commit (28511d9). `offline_bundle/` is not changed.
+- PluginRSI with fewer than 20 train tasks (smoke tests only): upstream refuses a feedback batch larger than the train set. Then `feedback_batch_size` = number of train tasks and `local_failure_tasks` = min(10, tasks - 1). PluginRSI needs at least 2 train tasks. With 20 or more (full run: 57) the upstream config is used unchanged.
+- ModularRSI solver temperature: Claude 5 rejects any temperature (HTTP 400), and upstream ModularRSI sends 0. `MODULARRSI_SOLVER_TEMPERATURE=auto` (default) sends no temperature when the solver is a `claude-*` model and keeps the upstream value for other models. `unset` or a number overrides. It applies to the search (`evolve.sh`) and to the held-out runs.
+- Meta-Harness: before each search, the run's own earlier `logs/<run>/`, `jobs/<run>/` and non-baseline `agents/*.py` are moved (not deleted) to `work/mh_archive/<run>.prev<N>/`.
+
+## Held-out flags
+
+- A held-out trial with no `result.json` counts as 0 for every method.
+- Each row of `rounds.json` has `heldout_n_missing` (trials counted as 0 because they have no result; PluginRSI: held-out rows it left out of its own mean) and `heldout_error`, where known. They are not in the CSV or the QR cards.
+- A held-out job with no trial results at all keeps score None (not 0), and `heldout_error` is `no trial results`.
 
 ## Layout
 
