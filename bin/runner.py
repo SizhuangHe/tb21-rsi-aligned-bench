@@ -1115,6 +1115,44 @@ def mh_archive_other_runs(tb2: Path, archive_root: Path, run_name: str) -> list[
     return moved
 
 
+def mh_archive_own_previous(tb2: Path, archive_root: Path, run_name: str) -> list[Path]:
+    """Move (never delete) this run name's own previous data before a new search: tb2/logs/<run_name>,
+    tb2/jobs/<run_name> and the non-baseline agents/*.py, to <archive_root>/<run_name>.prev<N>/{logs,jobs,agents}.
+
+    Upstream --fresh clears agents/ and the log files but not jobs/<run_name>/: harbor refuses an existing job dir
+    and meta_harness.py then reads the old job's results. A search that fails before fresh_start would also leave
+    the old candidates for the held-out step. Returns the moved paths' new locations.
+    """
+    items: list[tuple[str, Path]] = []
+    for sub in ("logs", "jobs"):
+        d = tb2 / sub / run_name
+        if d.exists():
+            items.append((sub, d))
+    agents_dir = tb2 / "agents"
+    if agents_dir.is_dir():
+        items += [("agents", f) for f in sorted(agents_dir.iterdir())
+                  if f.is_file() and f.suffix == ".py" and f.name not in MH_KEEP_AGENT_FILES]
+    if not items:
+        return []
+    n = 1
+    while (archive_root / f"{run_name}.prev{n}").exists():
+        n += 1
+    dest_root = archive_root / f"{run_name}.prev{n}"
+    moved: list[Path] = []
+    if any(sub == "agents" for sub, _ in items):  # baseline copies, so `scan meta-harness <dest_root> <run_name>` works
+        (dest_root / "agents").mkdir(parents=True, exist_ok=True)
+        for keep in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
+            if (agents_dir / keep).is_file():
+                shutil.copy2(agents_dir / keep, dest_root / "agents" / keep)
+    for sub, src in items:
+        dest = _mh_unique_dest(dest_root / sub / src.name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+        moved.append(dest)
+    print(f"[meta-harness] Moved {len(moved)} item(s) of the previous '{run_name}' run out of the tb2 workspace -> {dest_root}")
+    return moved
+
+
 def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     tb2 = wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
@@ -1165,6 +1203,8 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     run_name = f"{eff_slug}_tb21_m{views['m_train']}_{iters}r"
     # Keep other model runs' logs/jobs/agents out of reach of this run's proposer (MH-4)
     mh_archive_other_runs(tb2, wr / "mh_archive", run_name)
+    # ... and this run name's own previous logs/jobs/candidates (harbor refuses an existing jobs/<run>/<job> dir)
+    mh_archive_own_previous(tb2, wr / "mh_archive", run_name)
     # Held-out jobs and summary live outside tb2 so no later proposer can read them
     ho_root = wr / "mh_heldout" / run_name
     ho_sum_fp = ho_root / "heldout_summary.json"

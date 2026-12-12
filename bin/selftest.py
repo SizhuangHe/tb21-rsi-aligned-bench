@@ -402,6 +402,19 @@ def main() -> int:
         ho_out.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.2}}))
         ws_r = snapshot_collector.collect_meta_harness(mh_ws, run_name="runB", heldout_summary=ho_out)
         assert ws_r[0]["label"] == "baseline_kira" and ws_r[0]["score_test"] == 0.2, ws_r
+        # S1: a re-run with the same run name moves its own previous logs/jobs/candidates aside (prev1, prev2, ...)
+        (mh_ws / "logs" / "runB" / "evolution_summary.jsonl").write_text("{}\n")
+        (mh_ws / "jobs" / "runB" / "kira-baseline-t2").mkdir(parents=True)
+        (mh_ws / "agents" / "iter1_b.py").write_text("class AgentHarness:\n    pass\n")
+        own = runner.mh_archive_own_previous(mh_ws, mh_arch, "runB")
+        assert len(own) == 3 and not (mh_ws / "logs" / "runB").exists() and not (mh_ws / "jobs" / "runB").exists(), own
+        assert sorted(p.name for p in (mh_ws / "agents").iterdir()) == ["__init__.py", "baseline_kira.py", "baseline_terminus2.py"]
+        assert (mh_arch / "runB.prev1" / "logs" / "runB" / "evolution_summary.jsonl").is_file()
+        assert (mh_arch / "runB.prev1" / "jobs" / "runB" / "kira-baseline-t2").is_dir()
+        assert (mh_arch / "runB.prev1" / "agents" / "iter1_b.py").is_file()
+        (mh_ws / "jobs" / "runB").mkdir(parents=True)
+        runner.mh_archive_own_previous(mh_ws, mh_arch, "runB")
+        assert (mh_arch / "runB.prev2" / "jobs" / "runB").is_dir() and runner.mh_archive_own_previous(mh_ws, mh_arch, "runB") == []
 
         # 1d. D2: MH held-out targets = baseline_kira (round 0) + EVERY candidate benchmarked on train in each iteration
         # (upstream evolution_summary rows: per_task {} = never benchmarked, meta_harness.py:741-747 / :828)
@@ -501,6 +514,31 @@ def main() -> int:
         e2e_sum = json.loads(next((e2e_wr / "mh_heldout").glob("*/heldout_summary.json")).read_text())
         assert sorted(e2e_sum) == ["baseline_kira", "iter1_ctx"] and e2e_sum["iter1_ctx"]["avg_pass_rate"] == 1.0, e2e_sum
         assert e2e_sum["iter1_ctx"]["n_missing"] == 0 and e2e_sum["iter1_ctx"]["round"] == 1
+        # S1: same run name again, search fails before writing anything: the previous run's candidate is not evaluated
+        e2e_evals.clear()
+        e2e_fail_early = {"on": True}
+        real_e2e_run_cmd = e2e_run_cmd
+
+        def e2e_run_cmd_early(cmd, **kw):
+            if "meta_harness.py" in cmd and e2e_fail_early["on"]:
+                raise RuntimeError("Command failed (rc=1): meta_harness.py")
+            return real_e2e_run_cmd(cmd, **kw)
+        saved = (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+                 runner.mh_archive_other_runs, runner.shutil.which)
+        runner.run_cmd, runner._try_collect_partial = e2e_run_cmd_early, e2e_partial
+        runner._patch_meta_harness_tb2, runner._resolve_tb21_views = (lambda tb2: None), (lambda cfg, wr: e2e_views)
+        runner.mh_archive_other_runs, runner.shutil.which = (lambda *a, **k: []), (lambda *a, **k: "/usr/bin/x")
+        try:
+            try:
+                runner.run_meta_harness(e2e_cfg, 1, e2e_spec, tmp / "e2e_snap2")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError:
+                pass
+        finally:
+            (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+             runner.mh_archive_other_runs, runner.shutil.which) = saved
+        assert e2e_evals == ["agents.baseline_kira:AgentHarness"], e2e_evals
+        assert list((e2e_wr / "mh_archive").glob("*.prev1/logs/*/evolution_summary.jsonl")), "previous logs not archived"
         # helper contract (also used by AHE): held-out runs after a failed search, the search error is the one re-raised
         order: list[str] = []
         def _s() -> None:
