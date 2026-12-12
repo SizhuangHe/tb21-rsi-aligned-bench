@@ -246,6 +246,21 @@ def main() -> int:
         assert mh_tb_r[1]["label"] == "iter1_ctx" and mh_tb_r[1]["score_val"] == 0.65 and mh_tb_r[1]["score_test"] == 0.55
         assert mh_tb_r[1]["tokens"] == 14000 and mh_tb_r[1]["cost_usd"] == 0.42
 
+        # 1c2. Shared tb2 workspace: current run has no logs yet -> never use another run's logs (F4)
+        mh_sh = tmp / "mh_shared"
+        (mh_sh / "agents").mkdir(parents=True)
+        (mh_sh / "agents" / "baseline_kira.py").write_text("class AgentHarness:\n    pass\n")
+        prev_log = mh_sh / "logs" / "claude-haiku-5-5_tb21_m57_20r"
+        (prev_log / "results").mkdir(parents=True)
+        (prev_log / "evolution_summary.jsonl").write_text(json.dumps({
+            "iteration": 1, "agent": "iter1_prev", "import_path": "agents.iter1_prev:AgentHarness",
+            "avg_pass_rate": 0.5, "per_task": {"t1": 0.5}}) + "\n")
+        (prev_log / "results" / "heldout_summary.json").write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.33}}))
+        (mh_sh / "logs" / "claude-sonnet-5-5_tb21_m57_20r").mkdir(parents=True)
+        mh_sh_r = snapshot_collector.collect_meta_harness(mh_sh, run_name="claude-sonnet-5-5_tb21_m57_20r")
+        assert [r["label"] for r in mh_sh_r] == ["baseline_kira"], mh_sh_r
+        assert all(r["score_test"] is None and r["score_val"] is None for r in mh_sh_r), f"foreign run score attached: {mh_sh_r}"
+
         # 1d. MH held-out targets from upstream logs: frontier_val.json `_best` has no import_path (MH-1 / KF-10)
         mh_ho_log = tmp / "mh_ho" / "logs" / "run_x"
         mh_ho_log.mkdir(parents=True)

@@ -405,15 +405,23 @@ def collect_meta_harness(run_dir: Path, run_name: str = "") -> list[dict[str, An
     if not agents_dir.is_dir():
         raise FileNotFoundError(f"Missing agents/ under {run_dir}")
 
-    # Search logs/<run_name>/evolution_summary.jsonl (real upstream --run-name layout) as well as root/logs
-    cand_paths: list[Path] = [run_dir / "evolution_summary.jsonl"]
+    # With run_name: only logs/<run_name>/ (real upstream --run-name layout). The tb2 workspace is shared by
+    # all model runs, so never fall back to another run's logs (that would attach its scores to this run).
+    # Without run_name: root files, then the newest logs/*/evolution_summary.jsonl.
+    summary_path: Path | None = None
     if run_name:
-        cand_paths.append(run_dir / "logs" / run_name / "evolution_summary.jsonl")
-    cand_paths.append(run_dir / "logs" / "evolution_summary.jsonl")
-    summary_path = next((p for p in cand_paths if p.exists()), None)
-    if summary_path is None and (run_dir / "logs").is_dir():
-        named = sorted((run_dir / "logs").glob("*/evolution_summary.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
-        summary_path = named[0] if named else None
+        own = run_dir / "logs" / run_name / "evolution_summary.jsonl"
+        summary_path = own if own.exists() else None
+        if summary_path is None:
+            print(f"[meta-harness] No {own}; collecting run '{run_name}' without it (other runs' logs are not used).")
+    else:
+        cand_paths: list[Path] = [run_dir / "evolution_summary.jsonl", run_dir / "logs" / "evolution_summary.jsonl"]
+        summary_path = next((p for p in cand_paths if p.exists()), None)
+        if summary_path is None and (run_dir / "logs").is_dir():
+            named = sorted((run_dir / "logs").glob("*/evolution_summary.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+            summary_path = named[0] if named else None
+            if summary_path is not None:
+                print(f"[meta-harness] No run name given; using newest {summary_path}")
 
     baseline_fp = next(
         (agents_dir / b for b in ("baseline_kira.py", "baseline_terminus2.py", "react_baseline.py", "fewshot_all.py", "no_memory.py", "baseline.py", "direct_baseline.py") if (agents_dir / b).exists()),
@@ -423,7 +431,10 @@ def collect_meta_harness(run_dir: Path, run_name: str = "") -> list[dict[str, An
         pys = sorted(p for p in agents_dir.glob("*.py") if p.name != "__init__.py")
         baseline_fp = min(pys, key=lambda p: p.stat().st_size) if pys else None
 
-    log_root = summary_path.parent if summary_path else (run_dir / "logs" / run_name if run_name and (run_dir / "logs" / run_name).is_dir() else run_dir / "logs")
+    if run_name:
+        log_root = run_dir / "logs" / run_name
+    else:
+        log_root = summary_path.parent if summary_path else run_dir / "logs"
     val_accs_disk, val_toks_disk = _load_mh_split_metrics(log_root, "val.json")
     test_accs_disk, test_toks_disk = _load_mh_split_metrics(log_root / "results", "test.json")
     if not test_accs_disk:
@@ -1329,7 +1340,8 @@ def main() -> int:
     if args.framework == "generic-git":
         rounds = collect_generic_git(rdir, subdir=args.subdir)
     elif args.framework == "meta-harness":
-        rounds = collect_meta_harness(rdir, run_name=name)
+        # Only an explicit --name selects logs/<name>/; without it the newest logs/*/ is used.
+        rounds = collect_meta_harness(rdir, run_name=args.name)
     else:
         dispatch = {
             "pluginrsi": collect_pluginrsi,

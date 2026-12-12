@@ -14,9 +14,12 @@ case "$CMD" in
     FW="${1:?Usage: ./rsi_kit.sh scan <framework> <run_dir> [name]}"
     RDIR="${2:?Usage: ./rsi_kit.sh scan <framework> <run_dir> [name]}"
     NAME="${3:-$(basename "$RDIR")}"
+    # Pass --name only when given: for meta-harness it selects logs/<name>/ (no fallback to other runs)
+    NAME_ARGS=()
+    if [ -n "${3:-}" ]; then NAME_ARGS=(--name "$3"); fi
     WORK_ROOT_DIR="$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import runner; from pathlib import Path; print(runner.work_root(runner.load_config(Path(sys.argv[2]))))' "$KIT_DIR/bin" "$KIT_DIR/config.env")"
     OUT="$WORK_ROOT_DIR/snapshots/${FW}__${NAME}"
-    python3 "$KIT_DIR/bin/snapshot_collector.py" --framework "$FW" --run-dir "$RDIR" --name "$NAME" --out-dir "$OUT"
+    python3 "$KIT_DIR/bin/snapshot_collector.py" --framework "$FW" --run-dir "$RDIR" ${NAME_ARGS[@]+"${NAME_ARGS[@]}"} --out-dir "$OUT"
     python3 "$KIT_DIR/bin/runner.py" report
     ;;
   selftest)
