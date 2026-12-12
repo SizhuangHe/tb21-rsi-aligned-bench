@@ -661,6 +661,22 @@ def _clone_or_extract_repo(fw: str, dest: Path, bundle: Path | None) -> None:
     run_cmd(["git", "clone", "--depth", "1", FRAMEWORK_META[fw]["repo"], str(dest)])
 
 
+MH_DEAD_TB_PIN = "1a6ffa9674b571da0ed040c470cb40c4d85f9b9b"
+
+
+def _mh_drop_dead_tb_pin(pyproject: Path) -> None:
+    """Upstream pins terminal-bench to a git commit that no longer exists on GitHub
+    (`uv sync` fails with 'not our ref'). No TB2 code imports terminal_bench, so drop
+    the git source and let uv install terminal-bench==0.2.18 from PyPI."""
+    if not pyproject.is_file():
+        return
+    lines = pyproject.read_text().splitlines(keepends=True)
+    kept = [ln for ln in lines if not (ln.lstrip().startswith("terminal-bench") and MH_DEAD_TB_PIN in ln)]
+    if len(kept) != len(lines):
+        pyproject.write_text("".join(kept))
+        print(f"[meta-harness] Dropped dead terminal-bench git pin ({MH_DEAD_TB_PIN[:7]}); using terminal-bench==0.2.18 from PyPI")
+
+
 def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
     wr = work_root(cfg)
     repos_dir = wr / "repos"
@@ -676,6 +692,7 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
 
         if fw == "meta-harness":
             tb2 = dest / "reference_examples" / "terminal_bench_2"
+            _mh_drop_dead_tb_pin(tb2 / "pyproject.toml")
             if shutil.which("uv") and not (bundle and (bundle / "wheels").is_dir()):
                 run_cmd(["uv", "sync"], cwd=tb2)
             else:
