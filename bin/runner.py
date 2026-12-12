@@ -834,6 +834,64 @@ def _patch_meta_harness_tb2(tb2: Path) -> None:
             pass
 
 
+MH_BASELINE_IMPORTS = {"agents.baseline_kira:AgentHarness", "agents.baseline_terminus2:AgentHarness"}
+MH_BASELINE_NAMES = {"kira-baseline", "terminus2-baseline"}
+
+
+def mh_best_evolved(log_dir: Path) -> tuple[str, str] | None:
+    """Return (agent, import_path) of the best evolved Meta-Harness candidate, or None.
+
+    Upstream frontier_val.json `_best` holds only {agent, avg_pass_rate}; the import path is looked up in
+    evolution_summary.jsonl by agent name (meta_harness.py Phase Final). If `_best` is a baseline or
+    missing, take the evolved row with the highest avg_pass_rate (first one wins ties, like update_frontier).
+    Rows with an empty per_task dict were never benchmarked (invalid or crashed) and are skipped.
+    """
+    es_fp = log_dir / "evolution_summary.jsonl"
+    if not es_fp.is_file():
+        return None
+    rows: list[dict[str, Any]] = []
+    for ln in es_fp.read_text(errors="ignore").splitlines():
+        try:
+            r = json.loads(ln) if ln.strip() else None
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        imp = str(r.get("import_path") or "")
+        if not imp or imp in MH_BASELINE_IMPORTS or r.get("agent") in MH_BASELINE_NAMES:
+            continue
+        if "per_task" in r and not r.get("per_task"):
+            continue
+        rows.append(r)
+    if not rows:
+        return None
+    best_name = ""
+    fv_fp = log_dir / "frontier_val.json"
+    if fv_fp.is_file():
+        try:
+            best_name = str((json.loads(fv_fp.read_text()).get("_best") or {}).get("agent") or "")
+        except (json.JSONDecodeError, OSError, AttributeError):
+            best_name = ""
+    pick = next((r for r in rows if r.get("agent") == best_name), None)
+    if pick is None:
+        pick = rows[0]
+        for r in rows[1:]:
+            if float(r.get("avg_pass_rate") or 0) > float(pick.get("avg_pass_rate") or 0):
+                pick = r
+    return str(pick.get("agent") or ""), str(pick["import_path"])
+
+
+def mh_heldout_targets(log_dir: Path) -> list[tuple[str, str]]:
+    """Held-out targets: baseline_kira plus the best evolved candidate (label = agent module stem)."""
+    targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
+    best = mh_best_evolved(log_dir)
+    if best:
+        b_ag, b_imp = best
+        stem = b_imp.split(":", 1)[0].split(".")[-1]
+        targets.append((stem or b_ag, b_imp))
+    return targets
+
+
 def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     tb2 = wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
@@ -896,18 +954,9 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
             ho_env = env.copy()
             ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
             log_dir = tb2 / "logs" / run_name
-            eval_targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
-            fv_fp = log_dir / "frontier_val.json"
-            if fv_fp.is_file():
-                try:
-                    best_meta = json.loads(fv_fp.read_text()).get("_best") or {}
-                    b_imp = best_meta.get("import_path") or ""
-                    b_ag = best_meta.get("agent") or ""
-                    if b_imp and b_imp != "agents.baseline_kira:AgentHarness":
-                        stem = b_imp.split(":", 1)[0].split(".")[-1]
-                        eval_targets.append((stem or b_ag, b_imp))
-                except Exception:
-                    pass
+            eval_targets = mh_heldout_targets(log_dir)
+            if len(eval_targets) == 1:
+                print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
             ho_summary: dict[str, Any] = {}
             ho_jobs_dir = tb2 / "jobs" / run_name / "heldout"
             ho_jobs_dir.mkdir(parents=True, exist_ok=True)

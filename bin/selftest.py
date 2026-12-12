@@ -246,6 +246,31 @@ def main() -> int:
         assert mh_tb_r[1]["label"] == "iter1_ctx" and mh_tb_r[1]["score_val"] == 0.65 and mh_tb_r[1]["score_test"] == 0.55
         assert mh_tb_r[1]["tokens"] == 14000 and mh_tb_r[1]["cost_usd"] == 0.42
 
+        # 1d. MH held-out targets from upstream logs: frontier_val.json `_best` has no import_path (MH-1 / KF-10)
+        mh_ho_log = tmp / "mh_ho" / "logs" / "run_x"
+        mh_ho_log.mkdir(parents=True)
+        (mh_ho_log / "frontier_val.json").write_text(json.dumps({
+            "build-cython-ext": {"best_agent": "iter2_retry", "pass_rate": 1.0},
+            "_best": {"agent": "iter2_retry", "avg_pass_rate": 0.6},
+        }))
+        (mh_ho_log / "evolution_summary.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"iteration": 1, "agent": "iter1_ctx", "import_path": "agents.iter1_ctx:AgentHarness", "avg_pass_rate": 0.5,
+             "per_task": {"build-cython-ext": 0.5}, "hypothesis": "", "changes": "", "delta": 0.1, "outcome": "50.0% (+10.0%)"},
+            {"iteration": 1, "agent": "iter1_bad", "import_path": "agents.iter1_bad:AgentHarness", "avg_pass_rate": 0.0,
+             "per_task": {}, "hypothesis": "", "changes": "", "delta": -0.4, "outcome": "failed"},
+            {"iteration": 2, "agent": "iter2_retry", "import_path": "agents.iter2_retry:AgentHarness", "avg_pass_rate": 0.6,
+             "per_task": {"build-cython-ext": 1.0}, "hypothesis": "", "changes": "", "delta": 0.1, "outcome": "60.0% (+10.0%)"},
+        ]))
+        ho_targets = runner.mh_heldout_targets(mh_ho_log)
+        assert ho_targets == [("baseline_kira", "agents.baseline_kira:AgentHarness"), ("iter2_retry", "agents.iter2_retry:AgentHarness")], ho_targets
+        # `_best` is still a baseline -> best evolved row by avg_pass_rate
+        (mh_ho_log / "frontier_val.json").write_text(json.dumps({"_best": {"agent": "kira-baseline", "avg_pass_rate": 0.7}}))
+        assert runner.mh_heldout_targets(mh_ho_log)[1] == ("iter2_retry", "agents.iter2_retry:AgentHarness")
+        # No benchmarked evolved candidate -> baseline only
+        (mh_ho_log / "evolution_summary.jsonl").write_text(json.dumps(
+            {"iteration": 1, "agent": "iter1_bad", "import_path": "agents.iter1_bad:AgentHarness", "avg_pass_rate": 0.0, "per_task": {}}) + "\n")
+        assert runner.mh_heldout_targets(mh_ho_log) == [("baseline_kira", "agents.baseline_kira:AgentHarness")]
+
         # 2. pluginrsi REAL upstream layout: run/ + harness.yaml ref + beam/slots + state.json + heldout_report.json + iteration_usage.json (KC-4)
         pr_exp = tmp / "pr_exp"
         pr_run = pr_exp / "run"
