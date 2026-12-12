@@ -174,8 +174,25 @@ def main() -> int:
         runner.ahe_stage_heldout_dir(ahe_run, tb_mock, v_h["heldout_ids"])
         assert sorted(p.name for p in (ahe_run / "tasks-heldout").iterdir()) == sorted(v_h["heldout_ids"])
         assert (ahe_run / "tasks-heldout" / v_h["heldout_ids"][0]).resolve() == (tb_mock / v_h["heldout_ids"][0]).resolve()
-        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])  # setting changed: old dir moved aside
-        assert len(list((ahe_run / "tasks-heldout").iterdir())) == 30 and (ahe_run / "tasks-heldout.prev1").is_dir()
+        # R6: setting changed -> tasks-heldout and heldout/ moved aside with the same N; the full 30-id list is not
+        # pre-created (upstream posteval links split.json's held-out ids itself)
+        (ahe_run / "heldout" / "final").mkdir(parents=True)
+        (ahe_run / "heldout" / "final" / "done.json").write_text("{}")
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])
+        assert not (ahe_run / "tasks-heldout").exists() and not (ahe_run / "heldout").exists()
+        assert (ahe_run / "tasks-heldout.prev1").is_dir() and (ahe_run / "heldout.prev1" / "final" / "done.json").is_file()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])  # full run again: nothing to do
+        assert not (ahe_run / "tasks-heldout").exists() and not (ahe_run / "tasks-heldout.prev2").exists()
+        # full-run dir that upstream posteval created (30 ids) is kept as is; a smoke setting afterwards moves it to prev2
+        (ahe_run / "tasks-heldout").mkdir()
+        for tid in split_data["heldout"]:
+            (ahe_run / "tasks-heldout" / tid).symlink_to(tb_mock / tid)
+        (ahe_run / "heldout" / "final").mkdir(parents=True)
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])
+        assert len(list((ahe_run / "tasks-heldout").iterdir())) == 30 and (ahe_run / "heldout" / "final").is_dir()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, v_h["heldout_ids"])
+        assert sorted(p.name for p in (ahe_run / "tasks-heldout").iterdir()) == sorted(v_h["heldout_ids"])
+        assert (ahe_run / "tasks-heldout.prev2").is_dir() and (ahe_run / "heldout.prev2" / "final").is_dir()
 
         # R2: after a kit timeout, loop_exit.json is written only when loop.pid's process is gone (posteval needs it)
         dead = subprocess.Popen(["true"])

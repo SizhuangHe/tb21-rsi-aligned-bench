@@ -1543,18 +1543,27 @@ def ahe_mark_killed_loop(run_out: Path) -> bool:
     return True
 
 
-def ahe_stage_heldout_dir(run_out: Path, tb_dir: Path, heldout_ids: list[str]) -> None:
-    """ahe_evo.py posteval uses run/tasks-heldout if it exists, else links all 30 split.json held-out tasks.
-    Pre-create it with the kit's held-out ids so ALIGNED_HELDOUT_TASKS applies to AHE too; a dir with
-    other ids (an earlier setting) is moved aside, not deleted."""
+def ahe_stage_heldout_dir(run_out: Path, tb_dir: Path, heldout_ids: list[str], full_ids: list[str] | None = None) -> None:
+    """ahe_evo.py posteval uses run/tasks-heldout if it exists, else links all 30 split.json held-out ids
+    (ahe_evo.py:468-472). Pre-create it with the kit's held-out ids only when they differ from the full split
+    held-out list (ALIGNED_HELDOUT_TASKS smoke tests, R6b); a full run keeps upstream behaviour. A tasks-heldout dir
+    with other ids (an earlier setting) is moved to tasks-heldout.prev<N> and heldout/ to heldout.prev<N> (same N),
+    so posteval does not reuse done.json results of the old setting (R6a). Nothing is deleted."""
+    if full_ids is None:
+        full_ids = list(json.loads(DEFAULT_SPLIT_PATH.read_text())["heldout"])
     hdir = run_out / "tasks-heldout"
     if hdir.is_dir():
         if sorted(p.name for p in hdir.iterdir()) == sorted(heldout_ids):
             return
         n = 1
-        while (run_out / f"tasks-heldout.prev{n}").exists():
+        while (run_out / f"tasks-heldout.prev{n}").exists() or (run_out / f"heldout.prev{n}").exists():
             n += 1
         hdir.rename(run_out / f"tasks-heldout.prev{n}")
+        if (run_out / "heldout").exists():
+            (run_out / "heldout").rename(run_out / f"heldout.prev{n}")
+        print(f"[ahe] held-out ids changed: moved tasks-heldout (and heldout/) aside as .prev{n}")
+    if sorted(heldout_ids) == sorted(full_ids):
+        return
     hdir.mkdir(parents=True)
     for tid in heldout_ids:
         (hdir / tid).symlink_to(tb_dir / tid)
