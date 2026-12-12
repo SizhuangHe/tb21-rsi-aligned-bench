@@ -145,6 +145,12 @@ def main() -> int:
         mh_patched_src = (mh_tb_patch_dir / "meta_harness.py").read_text()
         assert "HARBOR_MODEL" in mh_patched_src and "mh_litellm_proposer.run" in mh_patched_src
 
+        # 0d1. ModularRSI per-slot snapshot dirs used by --skip-done (F5)
+        mr_snap = tmp / "snapshots" / "modularrsi__claude-haiku-5-5"
+        mr_slot_dirs = runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "all"}, mr_snap)
+        assert [d.name for _, d in mr_slot_dirs] == [f"modularrsi__claude-haiku-5-5__{s}" for s in runner.MODULARRSI_ALL_SLOTS]
+        assert runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "tools"}, mr_snap) == [("tools", mr_snap)]
+
         # 0d2. End-to-end 3-turn mock test of pure-Python mh_litellm_proposer (tool calls + path confinement + JSON log)
         prop_ws = tmp / "mh_proposer_ws"
         (prop_ws / "agents").mkdir(parents=True)

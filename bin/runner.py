@@ -1234,6 +1234,15 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
 MODULARRSI_ALL_SLOTS = ("agent_loop", "context_mgmt", "observation", "tools", "verification")
 
 
+def modularrsi_slot_snap_dirs(cfg: dict[str, str], snap_dir: Path) -> list[tuple[str, Path]]:
+    """(slot, snapshot dir) for each selected ModularRSI slot; one slot writes to snap_dir itself."""
+    raw_mod = cfg.get("MODULARRSI_MODULE", "all").strip() or "all"
+    slots = list(MODULARRSI_ALL_SLOTS) if raw_mod.lower() == "all" else [s.strip() for s in raw_mod.split(",") if s.strip()]
+    if len(slots) == 1:
+        return [(slots[0], snap_dir)]
+    return [(slot, snap_dir.parent / f"{snap_dir.name}__{slot}") for slot in slots]
+
+
 def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     mr = wr / "repos" / "modularrsi"
@@ -1247,8 +1256,8 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     p_key, p_base = spec.api_for(spec.proposer_provider, cfg)
     py = str(mr / ".venv" / "bin" / "python")
 
-    raw_mod = cfg.get("MODULARRSI_MODULE", "all").strip() or "all"
-    slots = list(MODULARRSI_ALL_SLOTS) if raw_mod.lower() == "all" else [s.strip() for s in raw_mod.split(",") if s.strip()]
+    slot_dirs = modularrsi_slot_snap_dirs(cfg, snap_dir)
+    skip_done = cfg.get("SKIP_DONE", "") == "1"
     conc = min(int(cfg.get("CONCURRENCY", "6")), 4)
     attempts = views["k_search"]
     # Paper setup: REFLECT_EVERY=10 across all 5 slots (on 57 tasks, 20 reflections => ceil(20*10/57)=4 epochs/slot)
@@ -1257,7 +1266,11 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     epochs = max(1, math.ceil(iters * reflect_every / max(max_tasks, 1)))
 
     last_snap: Path | None = None
-    for locked_mod in slots:
+    for locked_mod, slot_snap_dir in slot_dirs:
+        if skip_done and (slot_snap_dir / "rounds.json").exists():
+            print(f"[skip] modularrsi slot {locked_mod} already has snapshot at {slot_snap_dir / 'rounds.json'}")
+            last_snap = slot_snap_dir / "rounds.json"
+            continue
         total_trials = max_tasks * epochs * attempts
         print(
             f"[modularrsi] TB2.1 paper setup ({locked_mod}): {max_tasks} tasks x {epochs} epochs x {attempts} attempts = "
@@ -1266,7 +1279,6 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
         run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
         arch_root = wr / "modularrsi_out" / run_name
         arch_root.mkdir(parents=True, exist_ok=True)
-        slot_snap_dir = snap_dir if len(slots) == 1 else (snap_dir.parent / f"{snap_dir.name}__{locked_mod}")
 
         env = base_api_env(cfg)
         env["PYTHON_BIN"] = py
@@ -1349,6 +1361,8 @@ def main() -> int:
     cfg["MAX_COST_USD"] = str(max_cost)
     if args.max_run_seconds is not None:
         cfg["MAX_RUN_SECONDS"] = str(args.max_run_seconds)
+    if args.skip_done:
+        cfg["SKIP_DONE"] = "1"
     run_timeout = max_run_seconds(cfg)
 
     if args.action == "check":
@@ -1388,9 +1402,10 @@ def main() -> int:
                 eff_prop, eff_solv, eff_slug = effective_pair_for(fw, spec, cfg)
                 pair_id = f"{fw}__{eff_slug}"
                 snap_dir = wr / "snapshots" / pair_id
-                snap_fp = snap_dir / "rounds.json"
-                if args.skip_done and snap_fp.exists():
-                    print(f"[skip] {pair_id} already has snapshot at {snap_fp}")
+                # ModularRSI with several slots writes one snapshot dir per slot (snapshots/<pair_id>__<slot>/)
+                snap_fps = [d / "rounds.json" for _, d in modularrsi_slot_snap_dirs(cfg, snap_dir)] if fw == "modularrsi" else [snap_dir / "rounds.json"]
+                if args.skip_done and all(fp.exists() for fp in snap_fps):
+                    print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in snap_fps)}")
                     continue
                 if max_cost > 0 and cumulative_cost_usd >= max_cost:
                     print(
