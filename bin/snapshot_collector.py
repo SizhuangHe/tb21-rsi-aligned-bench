@@ -1196,42 +1196,87 @@ def _ahe_trials_metrics(root_dir: Path) -> tuple[float | None, int | None, float
     return mean_pass, (tok_sum if has_tok else None), (round(cost_sum, 5) if has_cost else None)
 
 
+def _ahe_heldout_dir(run_dir: Path, label: str) -> Path:
+    """heldout/<label>, or its newest '<label>.retry-<ts>' when only the retry finished.
+
+    ahe_evo.py harbor_eval (posteval) skips a label with done.json and re-runs an unfinished label into
+    '<label>.retry-<YYYYmmdd-HHMMSS>' (ahe-evo-run/ahe_evo.py:422-427)."""
+    base = run_dir / "heldout" / label
+    if (base / "done.json").is_file():
+        return base
+    retries = sorted((p for p in (run_dir / "heldout").glob(f"{label}.retry-*") if (p / "done.json").is_file()),
+                     key=lambda p: p.name) if (run_dir / "heldout").is_dir() else []
+    return retries[-1] if retries else base
+
+
+def ahe_round_labels(run_dir: Path) -> list[tuple[int, str]]:
+    """(round, posteval label) pairs for an AHE run (decision D2: every iteration checkpoint + final).
+
+    evolve.py:4270-4280 copies the workspace to runs/iteration_N/input/workspace at the START of iteration N,
+    before that iteration's train eval and evolve step, so iteration_N holds the harness after N-1 iterations:
+    round r = label iteration_{r+1:03d}. 'final' (experiment/workspace) is the state after the last iteration;
+    its round = last iteration number when that iteration ran its evolve step (runs/iteration_N/evolve/
+    evolve_summary.md, evolve.py:1956-1963), else last-1 (loop left before evolving, evolve.py:4402-4429),
+    which repeats the round of the last snapshot.
+    """
+    exp = run_dir / "experiment" if (run_dir / "experiment").is_dir() else run_dir
+    its = sorted(int(d.name.split("_")[1]) for d in (exp / "runs").glob("iteration_*")
+                 if d.is_dir() and re.fullmatch(r"iteration_\d+", d.name)) if (exp / "runs").is_dir() else []
+    out = [(n - 1, f"iteration_{n:03d}") for n in its if (exp / "runs" / f"iteration_{n:03d}" / "input" / "workspace").is_dir()]
+    if (exp / "workspace").is_dir() and its:
+        last = its[-1]
+        evolved = (exp / "runs" / f"iteration_{last:03d}" / "evolve" / "evolve_summary.md").is_file()
+        out.append((last if evolved else last - 1, "final"))
+    return out
+
+
 def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
     """Collect per-iteration NexAU workspace snapshots from AHE (`evolve.py` or `ahe-evo-run`).
 
-    In AHE, `experiment/runs/iteration_001/input/workspace` is the seed (round 0),
-    `iteration_NNN/input/workspace` is the harness evaluated at iteration NNN (= output of evolve step NNN-1),
-    and `experiment/workspace` is the final harness after the last evolve step.
+    Round mapping: see ahe_round_labels (round r = iteration_{r+1:03d}/input/workspace, final = experiment/workspace).
+    score_test of each round = posteval held-out of that label (heldout/<label>, k = HELDOUT_TRIALS).
     """
     exp = run_dir / "experiment" if (run_dir / "experiment").is_dir() else run_dir
     runs_dir = exp / "runs"
     scores_by_iter = _parse_ahe_iteration_scores(exp / "iteration_scores.yaml")
 
-    iter_dirs = sorted(
-        (d for d in runs_dir.glob("iteration_*") if d.is_dir() and re.match(r"^iteration_\d+$", d.name)),
-        key=lambda d: int(d.name.split("_")[1]),
-    ) if runs_dir.is_dir() else []
-
-    if not iter_dirs:
+    labels = ahe_round_labels(run_dir)
+    if not any(lb != "final" for _, lb in labels):
         raise FileNotFoundError(f"No experiment/runs/iteration_* directories found under {run_dir}")
 
     rounds: list[dict[str, Any]] = []
     prev_files: dict[str, list[str]] = {}
-    last_iter_num = 0
-
-    for idir in iter_dirs:
-        it_num = int(idir.name.split("_")[1])
-        last_iter_num = it_num
-        r_idx = it_num - 1  # iteration_001 evaluates the seed -> round 0
-        ws_snap = idir / "input" / "workspace"
-        if not ws_snap.is_dir():
+    for r_idx, label in labels:
+        if label == "final":
+            if rounds and r_idx <= rounds[-1]["round"]:
+                # Loop left before evolving: final == the last snapshot; keep its held-out score on that row
+                rounds[-1]["score_test_final_label"] = _ahe_trials_metrics(_ahe_heldout_dir(run_dir, "final"))[0]
+                continue
+            ws = exp / "workspace"
+            tot, fls = snapshot_directory(ws)
+            add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+            prev_files = fls
+            ho_final, _, _ = _ahe_trials_metrics(_ahe_heldout_dir(run_dir, "final"))
+            fs_pass, fs_tok, fs_cost = _ahe_trials_metrics(run_dir / "final_eval" / "final")
+            rounds.append({
+                "round": r_idx,
+                "label": "final (post-evolve)",
+                **tot,
+                "active_bundle_loc": tot["loc_total"] - tot["non_code_loc"] - tot["test_loc"],
+                "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                "tokens": fs_tok, "cost_usd": fs_cost,
+                "score_train": fs_pass, "score_val": fs_pass, "score_test": ho_final,
+                "heldout_label": "final",
+            })
             continue
-        tot, fls = snapshot_directory(ws_snap)
+        it_num = r_idx + 1
+        idir = runs_dir / label
+        tot, fls = snapshot_directory(idir / "input" / "workspace")
         add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
         prev_files = fls
         bench_pass, bench_tok, bench_cost = _ahe_trials_metrics(idir / "input" / "benchmark")
         sc_val = scores_by_iter.get(it_num, bench_pass)
-        ho_pass, _, _ = _ahe_trials_metrics(run_dir / "heldout" / f"iteration_{it_num:03d}")
+        ho_pass, _, _ = _ahe_trials_metrics(_ahe_heldout_dir(run_dir, label))
         rounds.append({
             "round": r_idx,
             "label": "seed (iter_001)" if r_idx == 0 else f"iter_{it_num:03d}",
@@ -1240,25 +1285,8 @@ def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
             "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
             "tokens": bench_tok, "cost_usd": bench_cost,
             "score_train": sc_val, "score_val": sc_val, "score_test": ho_pass,
+            "heldout_label": label,
         })
-
-    # Final workspace after the last evolve step (only append if changed from last evaluated snapshot)
-    final_ws = exp / "workspace"
-    if final_ws.is_dir():
-        tot, fls = snapshot_directory(final_ws)
-        add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
-        if not rounds or add or rem or ed:
-            ho_final, _, _ = _ahe_trials_metrics(run_dir / "heldout" / "final")
-            fs_pass, fs_tok, fs_cost = _ahe_trials_metrics(run_dir / "final_eval" / "final")
-            rounds.append({
-                "round": last_iter_num,
-                "label": "final (post-evolve)",
-                **tot,
-                "active_bundle_loc": tot["loc_total"] - tot["non_code_loc"] - tot["test_loc"],
-                "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
-                "tokens": fs_tok, "cost_usd": fs_cost,
-                "score_train": fs_pass, "score_val": fs_pass, "score_test": ho_final,
-            })
     return rounds
 
 

@@ -574,10 +574,33 @@ def main() -> int:
         (fin_ws / "tools" / "bash.py").write_text("def run_bash(cmd):\n    return cmd\ndef check_env():\n    if True:\n        return 1\n")
         (fin_ws / "middleware" / "guard.py").write_text("class GuardMiddleware:\n    def on_turn(self):\n        pass\n")
         (fin_ws / "skills" / "debug" / "SKILL.md").write_text("# Debug Skill\nInspect stderr.\n")
+        for it in (1, 2):  # evolve.py:1956-1963 writes runs/iteration_N/evolve/evolve_summary.md after evolve step N
+            (ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "evolve").mkdir(parents=True)
+            (ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "evolve" / "evolve_summary.md").write_text("# Iteration\n")
+        (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin").mkdir(parents=True)
+        (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin" / "result.json").write_text(json.dumps({
+            "task_name": "h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+        # D2 label -> round mapping: iteration_N/input/workspace is the state BEFORE iteration N (evolve.py:4270-4280)
+        assert snapshot_collector.ahe_round_labels(ahe_dir) == [(0, "iteration_001"), (1, "iteration_002"), (2, "final")]
         ahe_r = snapshot_collector.collect_ahe(ahe_dir)
         assert len(ahe_r) == 3 and ahe_r[0]["round"] == 0 and ahe_r[0]["score_val"] == 0.4 and ahe_r[0]["score_test"] == 0.0
         assert ahe_r[1]["round"] == 1 and ahe_r[1]["score_val"] == 0.65 and ahe_r[1]["score_test"] == 1.0 and ahe_r[1]["tokens"] == 12000
-        assert ahe_r[2]["label"] == "final (post-evolve)" and ahe_r[2]["skills"] == 1 and ahe_r[2]["unimported_py_loc"] == 0
+        assert ahe_r[2]["label"] == "final (post-evolve)" and ahe_r[2]["round"] == 2 and ahe_r[2]["skills"] == 1 and ahe_r[2]["unimported_py_loc"] == 0
+        assert ahe_r[2]["score_test"] == 0.0 and [r["heldout_label"] for r in ahe_r] == ["iteration_001", "iteration_002", "final"]
+        # Unfinished posteval label re-run into '<label>.retry-<ts>' (ahe_evo.py:426-427): the finished retry is read
+        rt = ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "jobs" / "j1" / "h1__rt"
+        rt.mkdir(parents=True)
+        (rt / "result.json").write_text(json.dumps({"task_name": "h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+        (ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "done.json").write_text("{}")
+        assert snapshot_collector.collect_ahe(ahe_dir)[1]["score_test"] == 0.0
+        # Loop left before evolving in the last iteration (target reached, evolve.py:4402-4429): final repeats round 1
+        (ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md").rename(
+            ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md.off")
+        assert snapshot_collector.ahe_round_labels(ahe_dir)[-1] == (1, "final")
+        ahe_r_brk = snapshot_collector.collect_ahe(ahe_dir)
+        assert [r["round"] for r in ahe_r_brk] == [0, 1] and ahe_r_brk[1]["score_test_final_label"] == 0.0
+        (ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md.off").rename(
+            ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md")
         payloads.append(snapshot_collector.summarize_rounds("ahe", "claude-sonnet-5-5_2r", ahe_r))
 
         # 5. generic-git
