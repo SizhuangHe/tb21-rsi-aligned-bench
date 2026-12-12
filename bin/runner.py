@@ -510,6 +510,7 @@ def build_aligned_tb21_views(
     k_search: int = 2,
     k_heldout: int = 3,
     split_path: Path = DEFAULT_SPLIT_PATH,
+    h_tasks: int = 0,
 ) -> dict[str, Any]:
     """Materialize strictly aligned TB2.1 train/held-out views for all 4 frameworks (zero held-out leakage).
 
@@ -520,6 +521,7 @@ def build_aligned_tb21_views(
     tasks once each (k=1, `k_search` is not applied to PluginRSI). Only the held-out rows are expanded to
     `k_heldout` copies (`<id>__r1..rK`, same `task_path`; the PluginRSI runner evaluates 1 rollout per row id).
     `k_search` still applies to Meta-Harness, AHE and ModularRSI.
+    `h_tasks` (ALIGNED_HELDOUT_TASKS, smoke tests only): keep the first `h_tasks` held-out ids (0 = all 30).
     """
     tb_root = tb21_tasks_dir.expanduser().resolve()
     if not tb_root.is_dir():
@@ -535,6 +537,8 @@ def build_aligned_tb21_views(
         raise ValueError("tb21_split.json has overlap between train and heldout!")
 
     train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
+    if 0 < h_tasks < len(heldout_ids):
+        heldout_ids = heldout_ids[:h_tasks]
     for tid in train_ids + heldout_ids:
         tdir = tb_root / tid
         if not (tdir / "task.toml").is_file():
@@ -542,7 +546,8 @@ def build_aligned_tb21_views(
 
     k_s = max(1, int(k_search))
     k_h = max(1, int(k_heldout))
-    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}"
+    h_sfx = f"_h{len(heldout_ids)}" if len(heldout_ids) < len(split["heldout"]) else ""
+    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}{h_sfx}"
     train_sym = view_root / "train_tasks"
     held_sym = view_root / "heldout_tasks"
     mrsi_dir = view_root / "modularrsi_support"
@@ -626,7 +631,8 @@ def _resolve_tb21_views(cfg: dict[str, str], wr: Path) -> dict[str, Any]:
     m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
     k_s = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
     k_h = int(cfg.get("HELDOUT_TRIALS", "3") or "3")
-    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h)
+    h_tasks = int(cfg.get("ALIGNED_HELDOUT_TASKS", "0") or "0")
+    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h, h_tasks=h_tasks)
 
 
 def _pip_cmd(py: Path, args: list[str], bundle: Path | None) -> list[str]:
@@ -1456,6 +1462,7 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
 
         def ahe_heldout() -> None:
             if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1" and (run_out / "run.json").exists():
+                ahe_stage_heldout_dir(run_out, tb_dir, views["heldout_ids"])
                 run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
                         cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
 
@@ -1463,6 +1470,23 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
     except Exception as err:
         _try_collect_partial("ahe", run_out, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
     return _collect_snapshot("ahe", run_out, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
+
+
+def ahe_stage_heldout_dir(run_out: Path, tb_dir: Path, heldout_ids: list[str]) -> None:
+    """ahe_evo.py posteval uses run/tasks-heldout if it exists, else links all 30 split.json held-out tasks.
+    Pre-create it with the kit's held-out ids so ALIGNED_HELDOUT_TASKS applies to AHE too; a dir with
+    other ids (an earlier setting) is moved aside, not deleted."""
+    hdir = run_out / "tasks-heldout"
+    if hdir.is_dir():
+        if sorted(p.name for p in hdir.iterdir()) == sorted(heldout_ids):
+            return
+        n = 1
+        while (run_out / f"tasks-heldout.prev{n}").exists():
+            n += 1
+        hdir.rename(run_out / f"tasks-heldout.prev{n}")
+    hdir.mkdir(parents=True)
+    for tid in heldout_ids:
+        (hdir / tid).symlink_to(tb_dir / tid)
 
 
 MODULARRSI_ALL_SLOTS = ("agent_loop", "context_mgmt", "observation", "tools", "verification")

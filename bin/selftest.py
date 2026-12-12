@@ -129,6 +129,22 @@ def main() -> int:
         assert pr_tr_ids == views["train_ids"], "PluginRSI train rows must be the plain train ids, in split order"
         assert len(set(pr_ho_ids)) == 90 and pr_ho_ids[:3] == [f"{views['heldout_ids'][0]}__r{k}" for k in (1, 2, 3)]
         assert views["k_search"] == 2 and json.loads(views["manifest"].read_text())["pluginrsi_train_k"] == 1
+        # ALIGNED_HELDOUT_TASKS (smoke only): first H held-out ids for every method; own view dir; 0 = all 30
+        v_h = runner._resolve_tb21_views({"TB21_TASKS_DIR": str(tb_mock), "ALIGNED_TRAIN_TASKS": "2",
+                                          "TRIALS_PER_TASK": "1", "HELDOUT_TRIALS": "2",
+                                          "ALIGNED_HELDOUT_TASKS": "3"}, tmp / "work_align_h")
+        assert v_h["heldout_ids"] == split_data["heldout"][:3] and v_h["n_heldout"] == 3
+        assert v_h["pluginrsi_heldout_rows"] == 6 and v_h["view_root"].name.endswith("_h3")
+        assert sorted(p.name for p in v_h["heldout_tasks_dir"].iterdir()) == sorted(split_data["heldout"][:3])
+        assert runner._resolve_tb21_views({"TB21_TASKS_DIR": str(tb_mock), "ALIGNED_HELDOUT_TASKS": "0"},
+                                          tmp / "work_align_h0")["n_heldout"] == 30
+        ahe_run = tmp / "ahe_stage_run"
+        ahe_run.mkdir()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, v_h["heldout_ids"])
+        assert sorted(p.name for p in (ahe_run / "tasks-heldout").iterdir()) == sorted(v_h["heldout_ids"])
+        assert (ahe_run / "tasks-heldout" / v_h["heldout_ids"][0]).resolve() == (tb_mock / v_h["heldout_ids"][0]).resolve()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])  # setting changed: old dir moved aside
+        assert len(list((ahe_run / "tasks-heldout").iterdir())) == 30 and (ahe_run / "tasks-heldout.prev1").is_dir()
 
         # D1: generated PluginRSI config = upstream configs/terminal_bench.yaml search settings + iterations 20
         up_yaml = (runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "configs" / "terminal_bench.yaml").read_text()

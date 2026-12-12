@@ -16,6 +16,7 @@
 ## 一点五、逐轮 held-out 与累计计算量（2026-12-12 定）
 
 - 4 个方法每一轮都在 30 道 held-out 题上各跑 3 次，记录这一轮 harness 本身的分数，不是「到目前为止最好的」。第 0 轮：Meta-Harness 是 `baseline_kira`，PluginRSI 是 seed `c000000`，AHE 是 `iteration_001`，ModularRSI 是 `gen_0`。
+- 只用于冒烟测试：`ALIGNED_HELDOUT_TASKS=N` 让 4 个方法都只评 30 道 held-out 里的前 N 道（默认 0 = 全部 30 道；START.sh 预设 3 用 3）。
 - `rounds.json` 每行另有 `cum_search_trials`、`cum_search_tokens`、`cum_search_cost_usd`：到第 r 轮搜索迭代结束为止的全部搜索工作量（不含 held-out），可以按计算量画曲线。`cum_search_missing` 列出该方法没有记录的部分（如 PluginRSI 不记美元费用、ModularRSI 的 composer 调用不记 token），这时 token 和费用是下限。ModularRSI 第 r 轮 = 5 个槽位各自到第 r 次反思为止的工作量之和。
 - ModularRSI 有两点暂用默认值，等你定：`MODULARRSI_COUNT_UNTRIGGERED=0`（一个窗口里所有试验都通过时，上游跳过反思，这种窗口不算一次反思）；`MODULARRSI_HELDOUT_ARCHIVE=promotion`（composer 可选的变体状态取当前 gen 被晋升那次反思之后的 `archive.json`；改成 `reflection` 则取第 r 次反思之后的，没有晋升的回滚也算变化）。运行中一个旁路进程在每次反思后复制 `archive.json` 到 `work/modularrsi_watch/<run>/`，两种取法都能事后重算。
 

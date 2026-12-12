@@ -28,7 +28,7 @@ fi
 echo "Choose your TB2.1-aligned Agent-Harness preset (ALL 4 run strictly on TB2.1 57 train / 30 heldout, 20 rounds, k=2/3):"
 echo "  1) Aligned Core 4 × 3 symmetric models (claude-haiku-5-5, claude-sonnet-5-5, gemini-4-hydrogen) [Recommended]"
 echo "  2) Aligned Core 4 × Haiku only (claude-haiku-5-5) [Lowest-cost first run]"
-echo "  3) Aligned Core 4 Smoke Subset [5 train tasks × 2r, k=2]"
+echo "  3) Aligned Core 4 Smoke Subset [5 train tasks × 2r, k=2, first 3 held-out tasks]"
 read -r -p "Choice [1/2/3] (default 1): " PCHOICE
 
 PROVIDER="both"
@@ -36,6 +36,7 @@ DEFAULT_FWS="meta-harness,pluginrsi,modularrsi,ahe"
 DEFAULT_MODELS="claude-haiku-5-5,claude-sonnet-5-5,gemini-4-hydrogen"
 DEFAULT_M="57"
 DEFAULT_ITERS="20"
+DEFAULT_H="0"
 case "${PCHOICE:-1}" in
   2)
     PROVIDER="anthropic"
@@ -46,6 +47,7 @@ case "${PCHOICE:-1}" in
     DEFAULT_MODELS="claude-haiku-5-5"
     DEFAULT_M="5"
     DEFAULT_ITERS="2"
+    DEFAULT_H="3"
     ;;
 esac
 
@@ -94,6 +96,7 @@ OFFLINE_BUNDLE_DIR=
 FRAMEWORKS=$FWS
 TB21_TASKS_DIR=$TB_DIR
 ALIGNED_TRAIN_TASKS=$M_TASKS
+ALIGNED_HELDOUT_TASKS=$DEFAULT_H
 TRIALS_PER_TASK=2
 HELDOUT_TRIALS=3
 MODULARRSI_REFLECT_EVERY=10

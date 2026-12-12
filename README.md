@@ -17,6 +17,8 @@ Runs four harness self-improvement methods on Terminal-Bench 2.1 (TB2.1) under o
 
 Every round is evaluated on the 30 held-out tasks x 3 attempts. The score is the quality of that round's harness, not the best so far.
 
+For smoke tests only, `ALIGNED_HELDOUT_TASKS=N` evaluates the first N of the 30 held-out tasks for all 4 methods (default 0 = all 30; START.sh preset 3 uses 3).
+
 | Method | Round 0 | Round r | When |
 |---|---|---|---|
 | Meta-Harness | `baseline_kira` | every candidate of iteration r that was benchmarked on train (non-empty `per_task`), also when worse than the incumbent | after the search, outputs in `work/mh_heldout/<run>/` |
