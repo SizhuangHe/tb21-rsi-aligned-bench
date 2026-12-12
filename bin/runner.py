@@ -693,6 +693,28 @@ def _mh_drop_dead_tb_pin(pyproject: Path) -> None:
         print(f"[meta-harness] Dropped dead terminal-bench git pin ({MH_DEAD_TB_PIN[:7]}); using terminal-bench==0.2.18 from PyPI")
 
 
+ADB_NEXAU_GIT_RE = re.compile(r'"nexau\s*@\s*git\+[^"]*"')
+
+
+def ahe_adb_use_local_nexau(adb_src: Path, bundle: Path | None = None) -> bool:
+    """S4: the staged ADB copy (<work>/repos/ahe-evo-run/.build/adb_src) requires "nexau @ git+...@28511d9" in
+    pyproject.toml; installed together with the bundled nexau dir (that same commit) pip fails with
+    ResolutionImpossible. Rewrite the requirement to plain "nexau" in the staged copy only (never offline_bundle/).
+    Idempotent. Returns True when the file was changed."""
+    pp = adb_src / "pyproject.toml"
+    if not pp.is_file():
+        return False
+    if bundle is not None and pp.resolve().is_relative_to(bundle.resolve()):
+        raise RuntimeError(f"refusing to edit {pp}: it is inside the offline bundle")
+    txt = pp.read_text()
+    new_txt = ADB_NEXAU_GIT_RE.sub('"nexau"', txt)
+    if new_txt == txt:
+        return False
+    pp.write_text(new_txt)
+    print(f"[ahe] {pp}: nexau requirement -> \"nexau\" (the bundled nexau dir is that pinned commit)")
+    return True
+
+
 def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
     wr = work_root(cfg)
     repos_dir = wr / "repos"
@@ -760,6 +782,8 @@ yaml.safe_dump(y, open(p, 'w'), sort_keys=False, allow_unicode=True)
                 nexau_spec = str(nexau_dir) if nexau_dir.is_dir() else "nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32"
                 install_pkgs = ["-e", str(repos_dir / "harbor-ljh"), nexau_spec]
                 if adb_src.is_dir():
+                    if nexau_dir.is_dir():  # also fixes an adb_src left by an earlier failed attempt
+                        ahe_adb_use_local_nexau(adb_src, bundle)
                     install_pkgs.append(str(adb_src))
                 c_txt = evo_dir / "constraints.txt"
                 if c_txt.is_file():

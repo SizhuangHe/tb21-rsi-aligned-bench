@@ -256,6 +256,45 @@ def main() -> int:
         mh_patched_src = (mh_tb_patch_dir / "meta_harness.py").read_text()
         assert "HARBOR_MODEL" in mh_patched_src and "mh_litellm_proposer.run" in mh_patched_src
 
+        # S4: staged ADB copy requires nexau from git; with the bundled nexau dir it becomes plain "nexau" (idempotent)
+        adb_up = runner.KIT_DIR / "offline_bundle" / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source"
+        adb_stage = tmp / "ahe_stage" / ".build" / "adb_src"
+        adb_stage.mkdir(parents=True)
+        shutil.copy2(adb_up / "pyproject.toml", adb_stage / "pyproject.toml")
+        up_pp = (adb_up / "pyproject.toml").read_text()
+        assert '"nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32"' in up_pp
+        assert runner.ahe_adb_use_local_nexau(adb_stage) is True
+        st_pp = (adb_stage / "pyproject.toml").read_text()
+        assert '    "nexau",\n' in st_pp and "git+" not in st_pp and st_pp.replace('"nexau",', "", 1) == up_pp.replace(
+            '"nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32",', "", 1)
+        assert runner.ahe_adb_use_local_nexau(adb_stage) is False and (adb_stage / "pyproject.toml").read_text() == st_pp
+        try:
+            runner.ahe_adb_use_local_nexau(adb_up, runner.KIT_DIR / "offline_bundle")
+            raise AssertionError("must refuse to edit offline_bundle")
+        except RuntimeError:
+            pass
+        assert (adb_up / "pyproject.toml").read_text() == up_pp
+        # download_frameworks('ahe') with a mini bundle: an adb_src left by an earlier failed attempt is rewritten too
+        mb = tmp / "mini_bundle"
+        (mb / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source").mkdir(parents=True)
+        (mb / "repos" / "nexau").mkdir(parents=True)
+        (mb / "repos" / "nexau" / "pyproject.toml").write_text('[project]\nname = "nexau"\n')
+        (mb / "ahe_local_docker" / "ahe-evo-run").mkdir(parents=True)
+        mb_wr = (tmp / "mini_bundle_work").resolve()
+        old_adb = mb_wr / "repos" / "ahe-evo-run" / ".build" / "adb_src"
+        old_adb.mkdir(parents=True)
+        shutil.copy2(adb_up / "pyproject.toml", old_adb / "pyproject.toml")
+        dl_cmds: list[list[str]] = []
+        saved_dl = (runner.run_cmd, runner.ensure_venv)
+        runner.run_cmd = lambda cmd, *a, **k: dl_cmds.append(list(cmd)) or 0
+        runner.ensure_venv = lambda d: d / "bin" / "python"
+        try:
+            runner.download_frameworks({"WORK_ROOT": str(mb_wr), "OFFLINE_BUNDLE_DIR": str(mb)}, ["ahe"])
+        finally:
+            runner.run_cmd, runner.ensure_venv = saved_dl
+        assert any(str(old_adb) in c and str(mb_wr / "repos" / "nexau") in c for c in dl_cmds), dl_cmds
+        assert "git+" not in (old_adb / "pyproject.toml").read_text() and (adb_up / "pyproject.toml").read_text() == up_pp
+
         # 0d1. ModularRSI per-slot snapshot dirs used by --skip-done (F5)
         mr_snap = tmp / "snapshots" / "modularrsi__claude-haiku-5-5"
         mr_slot_dirs = runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "all"}, mr_snap)
