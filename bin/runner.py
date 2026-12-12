@@ -522,6 +522,38 @@ def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
     return 0 if ok else 1
 
 
+def strip_task_package_section(toml_text: str) -> str:
+    """Drop the [task] table (and [[task.*]] / [task.*] sub-tables) from a task.toml text.
+
+    TB2.1 task.toml sets [task] name = "terminal-bench/<id>"; harbor then reports that name, and ModularRSI writes
+    files named after it (online_evo.py:1426 `<step>_contrast_<task>.md`), which fails on the '/'. Without [task]
+    harbor names the task after its directory (models/task/task.py:61-64), i.e. the bare id that the ModularRSI
+    support manifest already uses. The [task] table is package metadata only (name, description, authors, keywords).
+    """
+    out, skip = [], False
+    for ln in toml_text.splitlines(keepends=True):
+        st = ln.strip()
+        if st.startswith("["):
+            hdr = st.strip("[]").strip()
+            skip = hdr == "task" or hdr.startswith("task.")
+        if not skip:
+            out.append(ln)
+    return "".join(out)
+
+
+def copy_task_without_package_name(src: Path, dst: Path) -> None:
+    """Copy a TB2.1 task dir (real files, ~1 MB each; harbor's `docker cp` would copy a symlink as a link) and
+    rewrite its task.toml with strip_task_package_section. The parsed TOML must equal the original minus "task"."""
+    import tomllib
+    shutil.copytree(src, dst, symlinks=False)
+    orig = (src / "task.toml").read_text()
+    new = strip_task_package_section(orig)
+    want = {k: v for k, v in tomllib.loads(orig).items() if k != "task"}
+    if tomllib.loads(new) != want:
+        raise ValueError(f"Could not drop the [task] table from {src / 'task.toml'} cleanly")
+    (dst / "task.toml").write_text(new)
+
+
 def build_aligned_tb21_views(
     wr: Path,
     tb21_tasks_dir: Path,
@@ -581,7 +613,7 @@ def build_aligned_tb21_views(
     for idx, tid in enumerate(train_ids, 1):
         src = (tb_root / tid).resolve()
         os.symlink(src, train_sym / tid)
-        os.symlink(src, mrsi_tasks / tid)
+        copy_task_without_package_name(src, mrsi_tasks / tid)
         mrsi_rows.append({"index": idx, "name": tid, "split": "train", "digest": digests.get(tid, "")})
         pr_train_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
 
@@ -748,7 +780,8 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
 
         elif fw == "pluginrsi":
             py = ensure_venv(dest / ".venv")
-            run_cmd(_pip_cmd(py, ["-e", "."], bundle), cwd=dest)
+            # The [harbor] extra (pyproject.toml: harbor==0.18.0) is what the terminal_bench worker imports.
+            run_cmd(_pip_cmd(py, ["-e", ".[harbor]"], bundle), cwd=dest)
 
         elif fw == "modularrsi":
             py = ensure_venv(dest / ".venv")
@@ -1314,7 +1347,13 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     ev["selection_tasks"] = p["train_jsonl"]
     ev["heldout_tasks"] = p["heldout_jsonl"]
     ev["concurrency"] = int(p["concurrency"])
-    ev.setdefault("benchmark_options", {})["environment"] = {"type": "docker"}
+    bo = ev.setdefault("benchmark_options", {})
+    bo["environment"] = {"type": "docker"}
+    # Upstream ships worker_python: '' and its runner uses options.get("worker_python", sys.executable), so ''
+    # reaches subprocess (PermissionError). Empty means "the launcher's interpreter" (upstream reference.md), which
+    # is the PluginRSI venv python. Keep the venv path as is (experiment.py must not resolve the symlink).
+    if not bo.get("worker_python") and p.get("worker_python"):
+        bo["worker_python"] = p["worker_python"]
     d["solver"]["model"] = p["solver_model"]
     d["proposer"]["agent"]["model"] = p["proposer_model"]
     planned = pluginrsi_planned_rollouts(d, p["n_train_rows"], p["n_heldout_rows"])
@@ -1363,7 +1402,7 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         "n_train_rows": views["pluginrsi_train_rows"], "n_heldout_rows": views["pluginrsi_heldout_rows"],
         "iters": iters, "train_jsonl": str(views["pluginrsi_train_jsonl"]),
         "heldout_jsonl": str(views["pluginrsi_heldout_jsonl"]), "concurrency": conc,
-        "solver_model": spec.solver_model, "proposer_model": spec.proposer_model,
+        "solver_model": spec.solver_model, "proposer_model": spec.proposer_model, "worker_python": py,
     }
     patch_code = f"""
 import json, sys

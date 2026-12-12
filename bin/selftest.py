@@ -120,7 +120,10 @@ def main() -> int:
         split_data = json.loads(runner.DEFAULT_SPLIT_PATH.read_text())
         for tid in split_data["train"] + split_data["heldout"]:
             (tb_mock / tid).mkdir(parents=True)
-            (tb_mock / tid / "task.toml").write_text("[task]\nname = 'mock'\n")
+            (tb_mock / tid / "task.toml").write_text(
+                f'schema_version = "1.1"\n[task]\nname = "terminal-bench/{tid}"\n[[task.authors]]\nname = "a"\n'
+                f'[metadata]\ndifficulty = "easy"\n[verifier]\ntimeout_sec = 900.0\n')
+            (tb_mock / tid / "instruction.md").write_text("do it\n")
         views = runner.build_aligned_tb21_views(tmp / "work_align", tb_mock, m_tasks=57, k_search=2, k_heldout=3)
         assert views["m_train"] == 57 and views["n_heldout"] == 30
         # D1: PluginRSI train rows = 57 tasks once each (k_search=2 applies to the other methods only); held-out 30 x 3
@@ -321,12 +324,37 @@ def main() -> int:
             ref["solver"]["model"], ref["proposer"]["agent"]["model"] = "m", "m"
             ref["search"]["max_task_rollouts"] = 2 * (n_rows + 2 * (8 * 20 + n_rows) + 3 * 6)
             assert json.dumps(got) == json.dumps(ref), (n_rows, got["search"])
+        # upstream ships worker_python '' -> the kit fills in the PluginRSI venv python (path kept unresolved);
+        # a non-empty upstream value is kept
+        assert _yv("worker_python") == "''"
+        wp = copy.deepcopy(pr_d_up); wp["evaluation"]["benchmark_options"]["worker_python"] = ""
+        runner.apply_pluginrsi_d1(wp, {**_pr_params(57), "worker_python": "/w/repos/pluginrsi/.venv/bin/python"})
+        assert wp["evaluation"]["benchmark_options"]["worker_python"] == "/w/repos/pluginrsi/.venv/bin/python"
+        wp2 = copy.deepcopy(pr_d_up); wp2["evaluation"]["benchmark_options"]["worker_python"] = "/opt/py"
+        runner.apply_pluginrsi_d1(wp2, {**_pr_params(57), "worker_python": "/w/x"})
+        assert wp2["evaluation"]["benchmark_options"]["worker_python"] == "/opt/py"
+        assert '"-e", ".[harbor]"' in Path(runner.__file__).read_text()
         assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
         assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
         assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])
         pr_tr_base = [json.loads(l)["id"].split("__r", 1)[0] for l in views["pluginrsi_train_jsonl"].read_text().splitlines() if l.strip()]
         mrsi_tr_ids = [r["name"] for r in json.loads((views["modularrsi_support_dir"] / "manifest.json").read_text())["tasks"]]
         assert sorted(set(pr_tr_base)) == sorted(views["train_ids"]) and views["train_ids"] == mrsi_tr_ids, "aligned TB2.1 train task IDs diverged across frameworks!"
+        # ModularRSI support tasks: real copies whose task.toml has no [task] table, so harbor names each task after
+        # its directory (bare id, matching the manifest); the source task.toml keeps "terminal-bench/<id>"
+        import tomllib
+        for tid in mrsi_tr_ids:
+            mt = views["modularrsi_support_dir"] / "tasks" / tid
+            src_toml = tomllib.loads((views["train_tasks_dir"] / tid / "task.toml").read_text())
+            assert mt.is_dir() and not mt.is_symlink() and not (mt / "task.toml").is_symlink()
+            assert src_toml["task"]["name"] == f"terminal-bench/{tid}"
+            got_toml = tomllib.loads((mt / "task.toml").read_text())
+            assert "task" not in got_toml and got_toml == {k: v for k, v in src_toml.items() if k != "task"}, tid
+            assert sorted(q.name for q in mt.iterdir()) == sorted(q.name for q in (views["train_tasks_dir"] / tid).iterdir())
+        for tdir in sorted((runner.KIT_DIR / "offline_bundle" / "tb21-tasks").iterdir()):  # every TB2.1 task strips cleanly
+            if (tdir / "task.toml").is_file():
+                orig = (tdir / "task.toml").read_text()
+                assert tomllib.loads(runner.strip_task_package_section(orig)) == {k: v for k, v in tomllib.loads(orig).items() if k != "task"}, tdir.name
 
         # T1: dead terminal-bench git pin dropped from a copy of the real upstream pyproject.toml; the empty
         # [tool.uv.sources] table left behind is still valid TOML
