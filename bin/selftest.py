@@ -619,9 +619,15 @@ def main() -> int:
         (mh_ws / "logs" / "runB" / "evolution_summary.jsonl").write_text("{}\n")
         (mh_ws / "jobs" / "runB" / "kira-baseline-t2").mkdir(parents=True)
         (mh_ws / "agents" / "iter1_b.py").write_text("class AgentHarness:\n    pass\n")
+        (mh_ws / "agents" / "__pycache__").mkdir(exist_ok=True)
+        (mh_ws / "agents" / "__pycache__" / "iter1_b.cpython-312.pyc").write_bytes(b"x")
+        (mh_ws / "agents" / "__pycache__" / "baseline_kira.cpython-312.pyc").write_bytes(b"x")
         own = runner.mh_archive_own_previous(mh_ws, mh_arch, "runB")
-        assert len(own) == 3 and not (mh_ws / "logs" / "runB").exists() and not (mh_ws / "jobs" / "runB").exists(), own
-        assert sorted(p.name for p in (mh_ws / "agents").iterdir()) == ["__init__.py", "baseline_kira.py", "baseline_terminus2.py"]
+        # the candidate's bytecode goes with it; the baseline's stays
+        assert sorted(p.name for p in (mh_ws / "agents" / "__pycache__").iterdir()) == ["baseline_kira.cpython-312.pyc"]
+        assert (mh_arch / "runB.prev1" / "agents" / "__pycache__" / "iter1_b.cpython-312.pyc").is_file()
+        assert len(own) == 4 and not (mh_ws / "logs" / "runB").exists() and not (mh_ws / "jobs" / "runB").exists(), own
+        assert sorted(p.name for p in (mh_ws / "agents").iterdir()) == ["__init__.py", "__pycache__", "baseline_kira.py", "baseline_terminus2.py"]
         assert (mh_arch / "runB.prev1" / "logs" / "runB" / "evolution_summary.jsonl").is_file()
         assert (mh_arch / "runB.prev1" / "jobs" / "runB" / "kira-baseline-t2").is_dir()
         assert (mh_arch / "runB.prev1" / "agents" / "iter1_b.py").is_file()

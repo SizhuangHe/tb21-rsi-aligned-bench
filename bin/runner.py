@@ -1096,7 +1096,8 @@ def mh_archive_other_runs(tb2: Path, archive_root: Path, run_name: str) -> list[
 
 def mh_archive_own_previous(tb2: Path, archive_root: Path, run_name: str) -> list[Path]:
     """Move (never delete) this run name's own previous data before a new search: tb2/logs/<run_name>,
-    tb2/jobs/<run_name> and the non-baseline agents/*.py, to <archive_root>/<run_name>.prev<N>/{logs,jobs,agents}.
+    tb2/jobs/<run_name> and the non-baseline agents/*.py (with their agents/__pycache__ bytecode), to
+    <archive_root>/<run_name>.prev<N>/{logs,jobs,agents}.
 
     Upstream --fresh clears agents/ and the log files but not jobs/<run_name>/: harbor refuses an existing job dir
     and meta_harness.py then reads the old job's results. A search that fails before fresh_start would also leave
@@ -1111,6 +1112,12 @@ def mh_archive_own_previous(tb2: Path, archive_root: Path, run_name: str) -> lis
     if agents_dir.is_dir():
         items += [("agents", f) for f in sorted(agents_dir.iterdir())
                   if f.is_file() and f.suffix == ".py" and f.name not in MH_KEEP_AGENT_FILES]
+        # their bytecode (agents/__pycache__/<name>.cpython-*.pyc) is readable by the proposer too
+        keep_stems = {Path(k).stem for k in MH_KEEP_AGENT_FILES if k.endswith(".py")}
+        pyc_dir = agents_dir / "__pycache__"
+        if pyc_dir.is_dir():
+            items += [("agents/__pycache__", f) for f in sorted(pyc_dir.iterdir())
+                      if f.is_file() and f.name.split(".", 1)[0] not in keep_stems]
     if not items:
         return []
     n = 1
@@ -1118,7 +1125,7 @@ def mh_archive_own_previous(tb2: Path, archive_root: Path, run_name: str) -> lis
         n += 1
     dest_root = archive_root / f"{run_name}.prev{n}"
     moved: list[Path] = []
-    if any(sub == "agents" for sub, _ in items):  # baseline copies, so `scan meta-harness <dest_root> <run_name>` works
+    if any(sub.startswith("agents") for sub, _ in items):  # baseline copies, so `scan meta-harness <dest_root> <run_name>` works
         (dest_root / "agents").mkdir(parents=True, exist_ok=True)
         for keep in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
             if (agents_dir / keep).is_file():
