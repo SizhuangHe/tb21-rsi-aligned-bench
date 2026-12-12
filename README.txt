@@ -29,7 +29,7 @@
      ```bash
      ./rsi_kit.sh run --iters 3 meta-harness
      ```
-   - `MAX_RUN_SECONDS`（默认 `7200` 秒）作用于每个单步命令，超时时会用 `start_new_session` + `os.killpg` 终止整个进程组，并**自动对已完成轮次补采快照**（标记为 `partial_timeout`，不会丢失已跑轮次）。
+   - `MAX_RUN_SECONDS`（默认 `0` = 不限时）限制的是单个命令的墙钟时间。一个命令就包住整个搜索：Meta-Harness、PluginRSI（含其 held-out）、AHE 的 20 轮搜索各是一个命令，ModularRSI 每个槽位是一个命令；AHE 的 held-out 和 Meta-Harness 每个 held-out 目标各另算一个命令。所以设成非 0 值时，限制的是整个搜索，不是单轮。超时时用 `start_new_session` + `os.killpg` 终止整个进程组，并**对已完成轮次补采快照**（标记为 `partial_timeout`）。
    - 未实际测量的列（如单文件框架的 `unimported_py_loc`、无日志字段时的 `tokens`/`cost_usd`、纯 patch 框架未读取源码时的 `branch_count`/`chars_total`）统一记录为 `null`（报表显示 `N/A`），不以 `0` 或估算值填充。
 
 ## 三、三步上手（建议在 `tmux` 中跑）

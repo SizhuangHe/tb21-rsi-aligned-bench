@@ -109,6 +109,9 @@ def main() -> int:
             except OSError:
                 alive = False
             assert not alive, f"grandchild pid {gc_pid} survived timeout killpg!"
+        # MAX_RUN_SECONDS default 0 = no limit; run_cmd treats 0 as no timeout (F1)
+        assert runner.max_run_seconds({}) is None and runner.max_run_seconds({"MAX_RUN_SECONDS": "0"}) is None
+        assert runner.run_cmd(["bash", "-c", "sleep 0.2"], timeout=0) == 0
 
         # 0d. Test TB2.1-only aligned view builder (zero overlap, identical M tasks across all 4 frameworks) + MH TB2 patch
         tb_mock = tmp / "tb21_mock"

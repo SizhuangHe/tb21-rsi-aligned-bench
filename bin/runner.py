@@ -266,7 +266,12 @@ def run_cmd(
     timeout: int | None = None,
     capture_output: bool = False,
 ) -> int | tuple[int, str]:
-    """Run command in its own process group so timeout kills the entire tree (not just direct child)."""
+    """Run command in its own process group so timeout kills the entire tree (not just direct child).
+
+    timeout None or <= 0 means no limit.
+    """
+    if not timeout or timeout <= 0:
+        timeout = None
     t_note = f"  (timeout={timeout}s)" if timeout else ""
     print(f"[cmd] {' '.join(cmd)}" + (f"  (cwd={cwd})" if cwd else "") + t_note)
     proc = subprocess.Popen(
@@ -298,7 +303,12 @@ def run_cmd(
 
 
 def max_run_seconds(cfg: dict[str, str]) -> int | None:
-    raw = cfg.get("MAX_RUN_SECONDS", "7200").strip()
+    """Wall-clock limit for one run_cmd call. Default 0 = no limit.
+
+    For Meta-Harness, PluginRSI and AHE one call wraps the whole multi-round search
+    (and the AHE / Meta-Harness held-out step is one more call), so a non-zero value bounds the whole search.
+    """
+    raw = cfg.get("MAX_RUN_SECONDS", "0").strip()
     if not raw:
         return None
     val = int(raw)
@@ -1254,7 +1264,7 @@ def main() -> int:
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
     ap.add_argument("--iters", type=int, default=None, help="Override ITERATIONS")
     ap.add_argument("--max-cost-usd", type=float, default=None, help="Override MAX_COST_USD outer budget stop")
-    ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS per-run wall timeout")
+    ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS (0 = no limit; one command wraps a whole search)")
     ap.add_argument("--skip-done", action="store_true", help="Skip (framework, model) pairs that already have rounds.json")
     args = ap.parse_args()
 
@@ -1286,7 +1296,7 @@ def main() -> int:
 
         print(
             f"=== Planned Sweep: {len(targets)} framework(s) x {len(specs)} model(s) = {len(targets) * len(specs)} runs "
-            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-run timeout={run_timeout}s) ==="
+            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
         )
         if "modularrsi" in targets:
             m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
