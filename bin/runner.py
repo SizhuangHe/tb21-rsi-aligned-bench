@@ -757,11 +757,12 @@ def _try_collect_partial(
     proposer_model: str,
     solver_model: str,
     err: Exception,
+    extra_args: list[str] | None = None,
 ) -> None:
     snap_path: Path | None = None
     try:
         if run_dir.exists():
-            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model)
+            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model, extra_args=extra_args)
             print(f"[partial] Saved partial snapshot before abort -> {snap_path}")
     except Exception as snap_err:
         print(f"[partial] No collectable rounds yet for {framework}/{run_name}: {snap_err}")
@@ -775,6 +776,7 @@ def _collect_snapshot(
     out_dir: Path,
     proposer_model: str = "",
     solver_model: str = "",
+    extra_args: list[str] | None = None,
 ) -> Path:
     cmd = [
         sys.executable, str(BIN_DIR / "snapshot_collector.py"),
@@ -785,6 +787,7 @@ def _collect_snapshot(
         cmd.extend(["--proposer", proposer_model])
     if solver_model:
         cmd.extend(["--solver", solver_model])
+    cmd.extend(extra_args or [])
     run_cmd(cmd)
     return out_dir / "rounds.json"
 
@@ -912,6 +915,56 @@ def mh_heldout_targets(log_dir: Path) -> list[tuple[str, str]]:
     return targets
 
 
+MH_KEEP_AGENT_FILES = {"__pycache__", "__init__.py", "baseline_kira.py", "baseline_terminus2.py"}
+
+
+def _mh_unique_dest(dest: Path) -> Path:
+    return dest if not dest.exists() else dest.with_name(f"{dest.name}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}")
+
+
+def mh_archive_other_runs(tb2: Path, archive_root: Path, run_name: str) -> list[Path]:
+    """Move (never delete) other model runs' data out of the shared tb2 workspace before `run_name` starts.
+
+    All model runs share one tb2 dir, and the proposer may read anything under it. Moves
+    logs/<other>/ and jobs/<other>/ to <archive_root>/<other>/{logs,jobs}/<other>/, and the previous run's
+    non-baseline agents/* to <archive_root>/<owner>/agents/ (baseline files are copied there too, so
+    `./rsi_kit.sh scan meta-harness <archive_root>/<other> <other>` still works). The current run's own
+    files stay in place (upstream layout). Returns the moved paths' new locations.
+    """
+    moved: list[Path] = []
+    for sub in ("logs", "jobs"):
+        base = tb2 / sub
+        if not base.is_dir():
+            continue
+        for d in sorted(base.iterdir()):
+            if not d.is_dir() or d.name == run_name:
+                continue
+            dest = _mh_unique_dest(archive_root / d.name / sub / d.name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(d), str(dest))
+            moved.append(dest)
+    owner_fp = archive_root / ".tb2_agents_owner"
+    owner = owner_fp.read_text().strip() if owner_fp.is_file() else ""
+    agents_dir = tb2 / "agents"
+    if agents_dir.is_dir() and owner != run_name:
+        extra = [f for f in sorted(agents_dir.iterdir()) if f.name not in MH_KEEP_AGENT_FILES and (f.is_dir() or f.suffix == ".py")]
+        if extra:
+            ag_dest = archive_root / (owner or f"_unknown_{time.strftime('%Y%m%d_%H%M%S')}") / "agents"
+            ag_dest.mkdir(parents=True, exist_ok=True)
+            for keep in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
+                if (agents_dir / keep).is_file() and not (ag_dest / keep).exists():
+                    shutil.copy2(agents_dir / keep, ag_dest / keep)
+            for f in extra:
+                dest = _mh_unique_dest(ag_dest / f.name)
+                shutil.move(str(f), str(dest))
+                moved.append(dest)
+    archive_root.mkdir(parents=True, exist_ok=True)
+    owner_fp.write_text(run_name + "\n")
+    if moved:
+        print(f"[meta-harness] Moved {len(moved)} item(s) of other runs out of the tb2 workspace -> {archive_root}")
+    return moved
+
+
 def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     tb2 = wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
@@ -960,6 +1013,12 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
         env["LITELLM_API_BASE"] = cfg.get("CUSTOM_BASE_URL", "")
 
     run_name = f"{eff_slug}_tb21_m{views['m_train']}_{iters}r"
+    # Keep other model runs' logs/jobs/agents out of reach of this run's proposer (MH-4)
+    mh_archive_other_runs(tb2, wr / "mh_archive", run_name)
+    # Held-out jobs and summary live outside tb2 so no later proposer can read them
+    ho_root = wr / "mh_heldout" / run_name
+    ho_sum_fp = ho_root / "heldout_summary.json"
+    collect_args = ["--mh-heldout-summary", str(ho_sum_fp)]
     print(f"[meta-harness] TB2.1 aligned ({backend} proposer): {views['m_train']} train tasks x {iters}r (k={trials}) | proposer={env['META_HARNESS_PROPOSER_MODEL']} | solver={exec_litellm}")
     py = ["uv", "run", "python"] if (shutil.which("uv") and not (tb2 / ".venv" / "bin" / "python").exists()) else [str(tb2 / ".venv" / "bin" / "python")]
     timeout_s = max_run_seconds(cfg)
@@ -978,7 +1037,7 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
             if len(eval_targets) == 1:
                 print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
             ho_summary: dict[str, Any] = {}
-            ho_jobs_dir = tb2 / "jobs" / run_name / "heldout"
+            ho_jobs_dir = ho_root / "jobs"
             ho_jobs_dir.mkdir(parents=True, exist_ok=True)
             for label, imp_path in eval_targets:
                 jname = f"heldout_{label}"
@@ -1007,12 +1066,10 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
                             "k_heldout": views["k_heldout"],
                         }
             if ho_summary:
-                res_dir = log_dir / "results"
-                res_dir.mkdir(parents=True, exist_ok=True)
-                (res_dir / "heldout_summary.json").write_text(json.dumps(ho_summary, indent=2) + "\n")
+                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
     except Exception as err:
-        _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err)
-    return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model)
+        _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err, extra_args=collect_args)
+    return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model, extra_args=collect_args)
 
 
 def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:

@@ -276,6 +276,35 @@ def main() -> int:
         assert [r["label"] for r in mh_sh_r] == ["baseline_kira"], mh_sh_r
         assert all(r["score_test"] is None and r["score_val"] is None for r in mh_sh_r), f"foreign run score attached: {mh_sh_r}"
 
+        # 1c3. Before a new MH model run, other runs' logs/jobs/agents leave the shared tb2 workspace (F7 / MH-4)
+        mh_ws = tmp / "mh_ws_tb2"
+        (mh_ws / "agents").mkdir(parents=True)
+        for fn in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
+            (mh_ws / "agents" / fn).write_text("class AgentHarness:\n    pass\n")
+        (mh_ws / "agents" / "iter1_a.py").write_text("class AgentHarness:\n    def run(self):\n        return 1\n")
+        (mh_ws / "logs" / "runA").mkdir(parents=True)
+        (mh_ws / "logs" / "runA" / "evolution_summary.jsonl").write_text(json.dumps({
+            "iteration": 1, "agent": "iter1_a", "import_path": "agents.iter1_a:AgentHarness", "avg_pass_rate": 0.5, "per_task": {"t1": 0.5}}) + "\n")
+        (mh_ws / "jobs" / "runA" / "heldout" / "heldout_baseline_kira").mkdir(parents=True)
+        (mh_ws / "logs" / "runB").mkdir(parents=True)
+        mh_arch = tmp / "work_mh" / "mh_archive"
+        mh_arch.mkdir(parents=True)
+        (mh_arch / ".tb2_agents_owner").write_text("runA\n")
+        runner.mh_archive_other_runs(mh_ws, mh_arch, "runB")
+        assert sorted(p.name for p in (mh_ws / "logs").iterdir()) == ["runB"] and not (mh_ws / "jobs" / "runA").exists()
+        assert sorted(p.name for p in (mh_ws / "agents").iterdir()) == ["__init__.py", "baseline_kira.py", "baseline_terminus2.py"]
+        assert (mh_arch / "runA" / "logs" / "runA" / "evolution_summary.jsonl").is_file()
+        assert (mh_arch / "runA" / "jobs" / "runA" / "heldout" / "heldout_baseline_kira").is_dir()
+        assert (mh_arch / "runA" / "agents" / "iter1_a.py").is_file()
+        assert (mh_arch / ".tb2_agents_owner").read_text().strip() == "runB"
+        arch_r = snapshot_collector.collect_meta_harness(mh_arch / "runA", run_name="runA")
+        assert [r["label"] for r in arch_r] == ["baseline_kira", "iter1_a"], arch_r
+        ho_out = tmp / "work_mh" / "mh_heldout" / "runB" / "heldout_summary.json"
+        ho_out.parent.mkdir(parents=True)
+        ho_out.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.2}}))
+        ws_r = snapshot_collector.collect_meta_harness(mh_ws, run_name="runB", heldout_summary=ho_out)
+        assert ws_r[0]["label"] == "baseline_kira" and ws_r[0]["score_test"] == 0.2, ws_r
+
         # 1d. MH held-out targets from upstream logs: frontier_val.json `_best` has no import_path (MH-1 / KF-10)
         mh_ho_log = tmp / "mh_ho" / "logs" / "run_x"
         mh_ho_log.mkdir(parents=True)

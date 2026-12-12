@@ -6,7 +6,7 @@
 
 | ID | 开源仓库与来源 | 需 Docker? | 前置依赖与模型归属 | 逐轮采集项 |
 |---|---|---|---|---|
-| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + `uv`（必需）+ 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期对 `baseline_kira` 与最佳演化候选（按 `frontier_val.json` 的 `_best` 在 `evolution_summary.jsonl` 查 `import_path`）各离线评 30×3 held-out；没有演化候选时只评 baseline | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`results/heldout_summary.json`、`agents/*.py` LOC |
+| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + `uv`（必需）+ 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期对 `baseline_kira` 与最佳演化候选（按 `frontier_val.json` 的 `_best` 在 `evolution_summary.jsonl` 查 `import_path`）各离线评 30×3 held-out；没有演化候选时只评 baseline | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`work/mh_heldout/<run>/heldout_summary.json`、`agents/*.py` LOC |
 | `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；固定使用 `configs/terminal_bench.yaml`，按 `k=2`/`k=3` 展开为 `114` train / `90` held-out 行，保留论文原版 `offspring_per_phase=8`、`recomposition_offspring=1`、`feedback_batch_size=40`（20 题×k=2） | `iterations/iter_*` (`beam`/`slots`) 选中候选及其 `harness.yaml` 显式引用插件 LOC、`iteration_usage.json` token、selection/heldout 得分 |
 | `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`（20 反思/槽位 → `4` epochs） | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
 | `ahe` | `china-qijizhifeng/agentic-harness-engineering` (`arXiv:2604.25850`) | **是** | Docker（通过本地 `ahe-evo-run` Harbor+`bwrap` 适配器）+ OpenAI-compat；指向同一批 `M` 题 `tasks-search/`、`ITERATIONS=R`、`K=K`，循环结束后对 30 道 held-out 执行 `POSTEVAL=heldout` | 逐轮 `experiment/runs/iteration_NNN/input/workspace`（含 7 类 NexAU 组件）与最终 `experiment/workspace` LOC、`iteration_scores.yaml` 搜索分、`heldout/` 留出分与 trial token/费用 |
@@ -22,6 +22,7 @@
 2. **模型生成代码的隔离风险**：
    - `meta-harness` 上游以 `claude --dangerously-skip-permissions` 运行提案并直接在宿主机执行生成的 `agents/*.py`；
    - `ahe` 上游默认在宿主机 shell 运行 evolve agent（使用 `ahe-evo-run` 时默认以 `AGENT_SANDBOX=bwrap` 隔离，但请仍保持最小权限）。
+   - `meta-harness` 的 3 个模型共用一个 `terminal_bench_2` 工作区。每个模型开跑前，其他 run 的 `logs/<run>/`、`jobs/<run>/` 和非 baseline 的 `agents/*` 会被移到（不删除）`work/mh_archive/<run>/`；held-out 的 jobs 与 `heldout_summary.json` 写在工作区之外的 `work/mh_heldout/<run>/`。proposer 的文件工具读不到这两处（`run_bash` 不受此限）。
    - **强烈建议在独立 VM 或无敏感权限的专用账号下运行，不要在存放敏感凭据的主工作环境下直接运行。**
 3. **费用护栏与耗时提醒**：
    - **4 个核心框架上游均无运行中美元硬上限**（`MAX_COST_USD` 仅在跨组外层累计已知 `total_cost_usd`，日志缺失费用字段时为 `null`）。

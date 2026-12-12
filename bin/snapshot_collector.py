@@ -400,7 +400,9 @@ def _load_mh_split_metrics(logs_dir: Path, filename: str) -> tuple[dict[str, flo
     return {k: round(statistics.mean(v), 2) for k, v in accs.items()}, toks
 
 
-def collect_meta_harness(run_dir: Path, run_name: str = "") -> list[dict[str, Any]]:
+def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Path | None = None) -> list[dict[str, Any]]:
+    """heldout_summary: the kit writes held-out results outside the tb2 workspace (<work_root>/mh_heldout/<run>/);
+    if not given, <log_root>/results/heldout_summary.json is read."""
     agents_dir = run_dir / "agents"
     if not agents_dir.is_dir():
         raise FileNotFoundError(f"Missing agents/ under {run_dir}")
@@ -439,7 +441,7 @@ def collect_meta_harness(run_dir: Path, run_name: str = "") -> list[dict[str, An
     test_accs_disk, test_toks_disk = _load_mh_split_metrics(log_root / "results", "test.json")
     if not test_accs_disk:
         test_accs_disk, test_toks_disk = _load_mh_split_metrics(log_root, "test.json")
-    ho_sum_fp = log_root / "results" / "heldout_summary.json"
+    ho_sum_fp = heldout_summary if heldout_summary is not None else log_root / "results" / "heldout_summary.json"
     if ho_sum_fp.is_file():
         try:
             ho_d = json.loads(ho_sum_fp.read_text(errors="ignore"))
@@ -1332,6 +1334,7 @@ def main() -> int:
     ap.add_argument("--subdir", default="")
     ap.add_argument("--proposer", default="", help="Actual proposer model used (recorded in summary)")
     ap.add_argument("--solver", default="", help="Actual solver/executor model used (recorded in summary)")
+    ap.add_argument("--mh-heldout-summary", default="", help="meta-harness: held-out summary JSON written outside the tb2 workspace")
     ap.add_argument("--out-dir", required=True)
     args = ap.parse_args()
 
@@ -1341,7 +1344,8 @@ def main() -> int:
         rounds = collect_generic_git(rdir, subdir=args.subdir)
     elif args.framework == "meta-harness":
         # Only an explicit --name selects logs/<name>/; without it the newest logs/*/ is used.
-        rounds = collect_meta_harness(rdir, run_name=args.name)
+        ho_fp = Path(args.mh_heldout_summary).expanduser().resolve() if args.mh_heldout_summary else None
+        rounds = collect_meta_harness(rdir, run_name=args.name, heldout_summary=ho_fp)
     else:
         dispatch = {
             "pluginrsi": collect_pluginrsi,
