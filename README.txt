@@ -68,7 +68,8 @@
    - AHE 的 solver temperature：上游从 solver 的 `code_agent.yaml` 发 temperature 0.7 和 top_p 0.95。`AHE_DROP_SAMPLING=auto`（默认）在 solver 是 `claude-*` 时给上游 `prepare` 加 `--drop-sampling`，两项都去掉。设 `1` 或 `0` 可以覆盖。
    - 没改的：AHE 的 evolve agent（`evolve_agent.yaml`，0.7）、agent debugger（0.4）、explore agent（0.2）和上下文压缩时的总结调用（0）也给 proposer 模型发 temperature，上游没有开关。Meta-Harness 的 proposer、ModularRSI 的 editor 和 composer、PluginRSI 都不发 temperature。
 5. **held-out 的标记**：
-   - 4 个方法都一样：没有 `result.json` 的 held-out 试验记 0 分。
+   - Meta-Harness、ModularRSI、AHE 用同一个打分函数：没有 `result.json` 的 held-out 试验记 0 分。
+   - PluginRSI 保持上游规则（`selection.py` 的 `apply_quality_policy`）：只对可用的行（状态 `completed` 或 `solver_limit`）取均值，其他行不计入，不是记 0；可用的行太少时均值是 None。
    - `rounds.json` 每行有 `heldout_n_missing`（因没有结果记 0 的试验数；PluginRSI 是它自己从均值里排除的 held-out 行数）和 `heldout_error`（已知时填）。这两项不进 CSV 和二维码。
    - 一个 held-out job 一个试验结果都没有时，分数是 None（不是 0），`heldout_error` 写 `no trial results`。
 

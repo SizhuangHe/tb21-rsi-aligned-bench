@@ -56,7 +56,8 @@ The upstream sources and the TB2.1 tasks are in this repo, so `download` does no
 
 ## Held-out flags
 
-- A held-out trial with no `result.json` counts as 0 for every method.
+- Meta-Harness, ModularRSI and AHE use one scoring function: a held-out trial with no `result.json` counts as 0.
+- PluginRSI keeps its upstream rule (`selection.py` `apply_quality_policy`): the mean is over usable rows only (status `completed` or `solver_limit`). Other rows are left out, not counted as 0. The mean is None when too few rows are usable.
 - Each row of `rounds.json` has `heldout_n_missing` (trials counted as 0 because they have no result; PluginRSI: held-out rows it left out of its own mean) and `heldout_error`, where known. They are not in the CSV or the QR cards.
 - A held-out job with no trial results at all keeps score None (not 0), and `heldout_error` is `no trial results`.
 
