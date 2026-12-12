@@ -121,7 +121,41 @@ def main() -> int:
             (tb_mock / tid / "task.toml").write_text("[task]\nname = 'mock'\n")
         views = runner.build_aligned_tb21_views(tmp / "work_align", tb_mock, m_tasks=57, k_search=2, k_heldout=3)
         assert views["m_train"] == 57 and views["n_heldout"] == 30
-        assert views["pluginrsi_train_rows"] == 114 and views["pluginrsi_heldout_rows"] == 90
+        # D1: PluginRSI train rows = 57 tasks once each (k_search=2 applies to the other methods only); held-out 30 x 3
+        assert views["pluginrsi_train_rows"] == 57 and views["pluginrsi_heldout_rows"] == 90
+        pr_tr_ids = [json.loads(l)["id"] for l in views["pluginrsi_train_jsonl"].read_text().splitlines() if l.strip()]
+        pr_ho_ids = [json.loads(l)["id"] for l in views["pluginrsi_heldout_jsonl"].read_text().splitlines() if l.strip()]
+        assert pr_tr_ids == views["train_ids"], "PluginRSI train rows must be the plain train ids, in split order"
+        assert len(set(pr_ho_ids)) == 90 and pr_ho_ids[:3] == [f"{views['heldout_ids'][0]}__r{k}" for k in (1, 2, 3)]
+        assert views["k_search"] == 2 and json.loads(views["manifest"].read_text())["pluginrsi_train_k"] == 1
+
+        # D1: generated PluginRSI config = upstream configs/terminal_bench.yaml search settings + iterations 20
+        up_yaml = (runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "configs" / "terminal_bench.yaml").read_text()
+        def _yv(key: str) -> str:
+            import re as _re
+            return _re.search(rf"^\s*{key}:\s*(\S+)\s*$", up_yaml, _re.M).group(1)
+        pr_d = {
+            "experiment": {"name": "terminal_bench", "env_files": [".env"], "expected_feedback_tasks": 59,
+                           "expected_selection_tasks": 59, "expected_heldout_tasks": 30},
+            "search": {k: int(_yv(k)) for k in ("local_failure_tasks", "recomposition_offspring", "iterations",
+                                               "offspring_per_phase", "feedback_batch_size", "max_task_rollouts")},
+            "evaluation": {"concurrency": 128, "parallel_heldout": _yv("parallel_heldout") == "true",
+                           "infra_retry_attempts": int(_yv("infra_retry_attempts")), "benchmark_options": {"environment": {"type": ""}}},
+            "solver": {"model": "", "reasoning_effort": "none"},
+            "proposer": {"concurrency": 20, "agent": {"model": "", "reasoning_effort": "xhigh"}},
+        }
+        assert runner.pluginrsi_planned_rollouts(pr_d, 59, 30) == 3824  # upstream yaml as shipped (15 iterations)
+        planned = runner.apply_pluginrsi_d1(pr_d, {
+            "name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": views["pluginrsi_train_rows"],
+            "n_heldout_rows": views["pluginrsi_heldout_rows"], "iters": 20, "train_jsonl": "tr.jsonl",
+            "heldout_jsonl": "ho.jsonl", "concurrency": 6, "solver_model": "m", "proposer_model": "m"})
+        assert planned == 57 + 20 * (8 * 20 + 1 * 57) + (1 + 20 * 1) * 90 == 6287, planned
+        assert pr_d["search"] == {"local_failure_tasks": 10, "recomposition_offspring": 1, "iterations": 20,
+                                  "offspring_per_phase": 8, "feedback_batch_size": 20, "max_task_rollouts": 2 * 6287}, pr_d["search"]
+        assert pr_d["evaluation"]["parallel_heldout"] is True and pr_d["evaluation"]["concurrency"] == 6
+        assert pr_d["proposer"] == {"concurrency": 20, "agent": {"model": "m", "reasoning_effort": "xhigh"}}
+        assert pr_d["experiment"]["expected_feedback_tasks"] == pr_d["experiment"]["expected_selection_tasks"] == 57
+        assert pr_d["experiment"]["expected_heldout_tasks"] == 90
         assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
         assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
         assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])

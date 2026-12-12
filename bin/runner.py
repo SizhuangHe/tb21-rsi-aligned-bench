@@ -516,8 +516,10 @@ def build_aligned_tb21_views(
     Reads canonical `tb21_split.json` (57 train / 30 held-out, 0 overlap) and selects the deterministic
     first `m_tasks` train IDs (or all 57 when m_tasks <= 0 / >= 57) so Meta-Harness, PluginRSI, ModularRSI,
     and AHE see the EXACT same train task IDs and order, while held-out 30 stays strictly isolated.
-    For PluginRSI (whose runner evaluates 1 rollout per distinct task ID), expands `k_search` / `k_heldout`
-    via `<id>__r1..rK` rows pointing to the exact same `task_path` (zero upstream patch needed).
+    PluginRSI (D1, 2026-12-12): its search uses the upstream settings, so the train rows are the M train
+    tasks once each (k=1, `k_search` is not applied to PluginRSI). Only the held-out rows are expanded to
+    `k_heldout` copies (`<id>__r1..rK`, same `task_path`; the PluginRSI runner evaluates 1 rollout per row id).
+    `k_search` still applies to Meta-Harness, AHE and ModularRSI.
     """
     tb_root = tb21_tasks_dir.expanduser().resolve()
     if not tb_root.is_dir():
@@ -557,11 +559,7 @@ def build_aligned_tb21_views(
         os.symlink(src, train_sym / tid)
         os.symlink(src, mrsi_tasks / tid)
         mrsi_rows.append({"index": idx, "name": tid, "split": "train", "digest": digests.get(tid, "")})
-        if k_s == 1:
-            pr_train_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
-        else:
-            for rep in range(1, k_s + 1):
-                pr_train_lines.append(json.dumps({"id": f"{tid}__r{rep}", "task_path": str(src)}))
+        pr_train_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
 
     pr_held_lines = []
     for tid in heldout_ids:
@@ -588,6 +586,7 @@ def build_aligned_tb21_views(
         "n_heldout": len(heldout_ids),
         "k_search": k_s,
         "k_heldout": k_h,
+        "pluginrsi_train_k": 1,
         "pluginrsi_train_rows": len(pr_train_lines),
         "pluginrsi_heldout_rows": len(pr_held_lines),
         "train_ids": train_ids,
@@ -1084,6 +1083,48 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model, extra_args=collect_args)
 
 
+def pluginrsi_planned_rollouts(d: dict[str, Any], n_selection: int, n_heldout: int) -> int:
+    """Upstream planned-rollout bound for a PluginRSI config dict.
+
+    Mirrors pluginrsi scripts/experiment.py:124-126 (selection + iterations x (offspring x batch + recomposition x
+    selection) + held-out candidates x held-out rows) and evaluation/runner.py:35-36 (held-out candidates =
+    1 + iterations x recomposition_offspring when parallel_heldout, else 2).
+    """
+    se, ev = d["search"], d["evaluation"]
+    ho_cands = 1 + int(se["iterations"]) * int(se["recomposition_offspring"]) if ev.get("parallel_heldout") else 2
+    local = int(se["offspring_per_phase"]) * int(se["feedback_batch_size"])
+    return n_selection + int(se["iterations"]) * (local + int(se["recomposition_offspring"]) * n_selection) + ho_cands * n_heldout
+
+
+def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
+    """Apply the kit's overrides to the upstream configs/terminal_bench.yaml dict, in place (decision D1, 2026-12-12).
+
+    Search settings stay upstream (feedback_batch_size 20, local_failure_tasks 10, offspring_per_phase 8,
+    recomposition_offspring 1, parallel_heldout true, proposer concurrency 20 and reasoning_effort xhigh) except:
+    iterations = p["iters"] (user: 20, upstream 15); task files = the aligned 57 train rows (k=1) and the 30 held-out
+    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; docker environment; models.
+    max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
+    errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
+    """
+    ex, se, ev = d["experiment"], d["search"], d["evaluation"]
+    ex["name"] = p["name"]
+    ex["env_files"] = [p["env_file"]]
+    ex["expected_feedback_tasks"] = p["n_train_rows"]
+    ex["expected_selection_tasks"] = p["n_train_rows"]
+    ex["expected_heldout_tasks"] = p["n_heldout_rows"]
+    se["iterations"] = int(p["iters"])
+    ev["feedback_tasks"] = p["train_jsonl"]
+    ev["selection_tasks"] = p["train_jsonl"]
+    ev["heldout_tasks"] = p["heldout_jsonl"]
+    ev["concurrency"] = int(p["concurrency"])
+    ev.setdefault("benchmark_options", {})["environment"] = {"type": "docker"}
+    d["solver"]["model"] = p["solver_model"]
+    d["proposer"]["agent"]["model"] = p["proposer_model"]
+    planned = pluginrsi_planned_rollouts(d, p["n_train_rows"], p["n_heldout_rows"])
+    se["max_task_rollouts"] = planned * (1 + int(ev.get("infra_retry_attempts") or 0))
+    return planned
+
+
 def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     pr = wr / "repos" / "pluginrsi"
@@ -1094,10 +1135,9 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
 
     views = _resolve_tb21_views(cfg, wr)
     m_train = views["m_train"]
-    pr_train_rows = views["pluginrsi_train_rows"]
-    pr_held_rows = views["pluginrsi_heldout_rows"]
-    offspring = int(cfg.get("PLUGINRSI_OFFSPRING", "8"))
-    fb_batch = min(pr_train_rows, int(cfg.get("PLUGINRSI_FEEDBACK_BATCH", str(20 * views["k_search"]))))
+    for old_key in ("PLUGINRSI_OFFSPRING", "PLUGINRSI_FEEDBACK_BATCH"):
+        if cfg.get(old_key, "").strip():
+            print(f"[pluginrsi][note] {old_key} is ignored: PluginRSI search uses the upstream configs/terminal_bench.yaml values (D1).")
 
     e_key, e_base = spec.api_for(spec.proposer_provider, cfg)
     s_key, s_base = spec.api_for(spec.solver_provider, cfg)
@@ -1121,33 +1161,22 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         pass
 
     custom_cfg = pr / "configs" / f"mai_{safe_run_id}.yaml"
-    planned_rollouts = pr_train_rows + iters * (offspring * fb_batch + 1 * pr_train_rows) + 2 * pr_held_rows + 500
+    d1_params = {
+        "name": "mai_" + safe_run_id, "env_file": str(env_file),
+        "n_train_rows": views["pluginrsi_train_rows"], "n_heldout_rows": views["pluginrsi_heldout_rows"],
+        "iters": iters, "train_jsonl": str(views["pluginrsi_train_jsonl"]),
+        "heldout_jsonl": str(views["pluginrsi_heldout_jsonl"]), "concurrency": conc,
+        "solver_model": spec.solver_model, "proposer_model": spec.proposer_model,
+    }
     patch_code = f"""
+import json, sys
 import yaml
+sys.path.insert(0, {str(BIN_DIR)!r})
+import runner
 d = yaml.safe_load(open({str(pr / 'configs' / 'terminal_bench.yaml')!r}))
-d['experiment']['name'] = {('mai_' + safe_run_id)!r}
-d['experiment']['env_files'] = [{str(env_file)!r}]
-d['experiment']['expected_feedback_tasks'] = {pr_train_rows}
-d['experiment']['expected_selection_tasks'] = {pr_train_rows}
-d['experiment']['expected_heldout_tasks'] = {pr_held_rows}
-d['search']['iterations'] = {iters}
-d['search']['offspring_per_phase'] = {offspring}
-d['search']['recomposition_offspring'] = 1
-d['search']['feedback_batch_size'] = {fb_batch}
-d['search']['local_failure_tasks'] = {max(1, fb_batch // 2)}
-d['search']['max_task_rollouts'] = {planned_rollouts}
-d['evaluation']['feedback_tasks'] = {str(views['pluginrsi_train_jsonl'])!r}
-d['evaluation']['selection_tasks'] = {str(views['pluginrsi_train_jsonl'])!r}
-d['evaluation']['heldout_tasks'] = {str(views['pluginrsi_heldout_jsonl'])!r}
-d['evaluation']['concurrency'] = {conc}
-d['evaluation']['parallel_heldout'] = False
-d['evaluation']['benchmark_options']['environment'] = {{'type': 'docker'}}
-d['solver']['model'] = {spec.solver_model!r}
-d['solver']['reasoning_effort'] = 'none'
-d['proposer']['concurrency'] = min({conc}, 4)
-d['proposer']['agent']['model'] = {spec.proposer_model!r}
-d['proposer']['agent']['reasoning_effort'] = 'medium'
+planned = runner.apply_pluginrsi_d1(d, json.loads({json.dumps(d1_params)!r}))
 yaml.safe_dump(d, open({str(custom_cfg)!r}, 'w'), sort_keys=False)
+print(f"[pluginrsi] planned rollouts {{planned}}, max_task_rollouts {{d['search']['max_task_rollouts']}}")
 """
     run_cmd([py, "-c", patch_code], cwd=pr)
 
