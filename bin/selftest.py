@@ -407,6 +407,66 @@ def main() -> int:
         assert hsc2["n_missing"] == 2 + 3 and hsc2["n_tasks"] == 3 and hsc2["n_trials"] == 4 and hsc2["n_no_reward"] == 1, hsc2
         assert hsc2["avg_pass_rate"] == round((2 / 3 + 0 + 0) / 3, 4), hsc2
         assert runner.score_harbor_trials(hj, ["task-a"], 3)["n_missing"] == 0
+        # A failed/timed-out Meta-Harness search must not skip the held-out of what exists on disk (baseline + benchmarked candidates)
+        e2e_wr = tmp / "mh_e2e_wr"
+        e2e_tb2 = e2e_wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
+        e2e_tb2.mkdir(parents=True)
+        e2e_views = {"m_train": 5, "k_search": 1, "k_heldout": 2, "n_heldout": 3, "heldout_ids": ["ha", "hb", "hc"],
+                     "train_tasks_dir": tmp / "e2e_train", "heldout_tasks_dir": tmp / "e2e_held"}
+        e2e_cfg = {"WORK_ROOT": str(e2e_wr), "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
+        e2e_spec = runner.parse_model_specs(e2e_cfg, "gemini-4-neon")[0]
+        e2e_evals: list[str] = []
+
+        def e2e_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if "meta_harness.py" in cmd:
+                ld = e2e_tb2 / "logs" / cmd[cmd.index("--run-name") + 1]
+                ld.mkdir(parents=True)
+                (ld / "evolution_summary.jsonl").write_text(json.dumps({
+                    "iteration": 1, "agent": "iter1_ctx", "import_path": "agents.iter1_ctx:AgentHarness", "avg_pass_rate": 0.5,
+                    "per_task": {"t": 0.5}}) + "\n")
+                raise RuntimeError("Command timed out after 1s: meta_harness.py")
+            if "scripts/run_eval.sh" in cmd:
+                e2e_evals.append(cmd[2])
+                jd = Path(cmd[cmd.index("--jobs-dir") + 1]) / cmd[cmd.index("--job-name") + 1]
+                for tn in ("ha", "hb", "hc"):
+                    for a_ in range(2):
+                        (jd / f"{tn}__{a_}").mkdir(parents=True)
+                        (jd / f"{tn}__{a_}" / "result.json").write_text(json.dumps({"task_name": tn, "verifier_result": {"rewards": {"reward": 1.0}}}))
+            return (0, "") if capture_output else 0
+
+        def e2e_partial(framework, run_dir, run_name, out_dir, proposer_model, solver_model, err, extra_args=None):
+            raise runner.PartialRunError(str(err), snapshot_path=None, timed_out="timed out" in str(err).lower())
+
+        saved = (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+                 runner.mh_archive_other_runs, runner.shutil.which)
+        runner.run_cmd, runner._try_collect_partial = e2e_run_cmd, e2e_partial
+        runner._patch_meta_harness_tb2, runner._resolve_tb21_views = (lambda tb2: None), (lambda cfg, wr: e2e_views)
+        runner.mh_archive_other_runs, runner.shutil.which = (lambda *a, **k: []), (lambda *a, **k: "/usr/bin/x")
+        try:
+            try:
+                runner.run_meta_harness(e2e_cfg, 1, e2e_spec, tmp / "e2e_snap")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError as pe:
+                assert pe.timed_out, pe
+        finally:
+            (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+             runner.mh_archive_other_runs, runner.shutil.which) = saved
+        assert e2e_evals == ["agents.baseline_kira:AgentHarness", "agents.iter1_ctx:AgentHarness"], e2e_evals
+        e2e_sum = json.loads(next((e2e_wr / "mh_heldout").glob("*/heldout_summary.json")).read_text())
+        assert sorted(e2e_sum) == ["baseline_kira", "iter1_ctx"] and e2e_sum["iter1_ctx"]["avg_pass_rate"] == 1.0, e2e_sum
+        assert e2e_sum["iter1_ctx"]["n_missing"] == 0 and e2e_sum["iter1_ctx"]["round"] == 1
+        # helper contract (also used by AHE): held-out runs after a failed search, the search error is the one re-raised
+        order: list[str] = []
+        def _s() -> None:
+            order.append("search")
+            raise RuntimeError("search boom")
+        def _h() -> None:
+            order.append("heldout")
+        try:
+            runner.run_search_then_heldout(_s, _h, "t")
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as exc:
+            assert str(exc) == "search boom" and order == ["search", "heldout"], (exc, order)
         # Collector: one row per iteration (highest-val candidate) with every candidate's held-out score attached
         mh_c = tmp / "mh_cands"
         (mh_c / "agents").mkdir(parents=True)

@@ -16,7 +16,7 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
@@ -765,6 +765,29 @@ class PartialRunError(RuntimeError):
         self.timed_out = timed_out
 
 
+def run_search_then_heldout(search_fn: Callable[[], Any], heldout_fn: Callable[[], Any], label: str) -> None:
+    """Run the search, then the post-hoc held-out whether or not the search raised (failure or timeout).
+
+    The held-out step evaluates what exists on disk. The first error (search before held-out) is re-raised after
+    both ran, so the caller still records the run as partial_error / partial_timeout."""
+    search_err: Exception | None = None
+    try:
+        search_fn()
+    except Exception as err:
+        search_err = err
+        print(f"[{label}] search failed ({err}); still running the held-out step on what exists on disk")
+    held_err: Exception | None = None
+    try:
+        heldout_fn()
+    except Exception as err:
+        held_err = err
+        print(f"[{label}][error] held-out step failed: {err}")
+    if search_err is not None:
+        raise search_err
+    if held_err is not None:
+        raise held_err
+
+
 def _try_collect_partial(
     framework: str,
     run_dir: Path,
@@ -1138,40 +1161,54 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     print(f"[meta-harness] TB2.1 aligned ({backend} proposer): {views['m_train']} train tasks x {iters}r (k={trials}) | proposer={env['META_HARNESS_PROPOSER_MODEL']} | solver={exec_litellm}")
     py = ["uv", "run", "python"] if (shutil.which("uv") and not (tb2 / ".venv" / "bin" / "python").exists()) else [str(tb2 / ".venv" / "bin" / "python")]
     timeout_s = max_run_seconds(cfg)
-    try:
+
+    def search() -> None:
         run_cmd(
             [*py, "meta_harness.py", "--iterations", str(iters), "--trials", str(trials),
              "--concurrent", str(conc), "--run-name", run_name, "--fresh", "--skip-smoke"],
             cwd=tb2, env=env, timeout=timeout_s,
         )
+
+    def heldout() -> None:
         # D2: post-hoc held-out (30 tasks x k_heldout) of baseline_kira (round 0) and every candidate benchmarked
-        # on train in each iteration; runs after the search loop, outputs outside the tb2 workspace.
-        if cfg.get("MH_POSTEVAL_HELDOUT", "1").strip() == "1":
-            ho_env = env.copy()
-            ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
-            log_dir = tb2 / "logs" / run_name
-            eval_targets = mh_heldout_targets(log_dir)
-            if len(eval_targets) == 1:
-                print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
-            print(f"[meta-harness] held-out: {len(eval_targets)} target(s) x {views['n_heldout']} tasks x k={views['k_heldout']}")
-            ho_summary: dict[str, Any] = {}
-            ho_jobs_dir = ho_root / "jobs"
-            ho_jobs_dir.mkdir(parents=True, exist_ok=True)
-            for tgt in eval_targets:
-                label, imp_path = tgt["label"], tgt["import_path"]
-                jname = f"heldout_{label}"
+        # on train in each iteration; runs after the search loop (also after a failed one), outputs outside the tb2 workspace.
+        if cfg.get("MH_POSTEVAL_HELDOUT", "1").strip() != "1":
+            return
+        ho_env = env.copy()
+        ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
+        log_dir = tb2 / "logs" / run_name
+        eval_targets = mh_heldout_targets(log_dir)
+        if len(eval_targets) == 1:
+            print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
+        print(f"[meta-harness] held-out: {len(eval_targets)} target(s) x {views['n_heldout']} tasks x k={views['k_heldout']}")
+        ho_summary: dict[str, Any] = {}
+        ho_jobs_dir = ho_root / "jobs"
+        ho_jobs_dir.mkdir(parents=True, exist_ok=True)
+        first_err: Exception | None = None
+        for tgt in eval_targets:
+            label, imp_path = tgt["label"], tgt["import_path"]
+            jname = f"heldout_{label}"
+            try:
                 run_cmd(
                     ["bash", "scripts/run_eval.sh", imp_path, "full", str(views["k_heldout"]), str(conc),
                      "--job-name", jname, "--jobs-dir", str(ho_jobs_dir)],
                     cwd=tb2, env=ho_env, timeout=timeout_s, check=False,
                 )
-                sc = score_harbor_trials(ho_jobs_dir / jname, views["heldout_ids"], views["k_heldout"])
-                if sc:
-                    ho_summary[label] = {
-                        **sc, "k_heldout": views["k_heldout"], "round": tgt["round"], "import_path": imp_path,
-                        "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
-                    }
-                    ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+            except Exception as err:  # e.g. timeout: score what finished, go on with the other targets
+                first_err = first_err or err
+                print(f"[meta-harness][error] held-out {label}: {err}")
+            sc = score_harbor_trials(ho_jobs_dir / jname, views["heldout_ids"], views["k_heldout"])
+            if sc:
+                ho_summary[label] = {
+                    **sc, "k_heldout": views["k_heldout"], "round": tgt["round"], "import_path": imp_path,
+                    "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
+                }
+                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+        if first_err is not None:
+            raise first_err
+
+    try:
+        run_search_then_heldout(search, heldout, "meta-harness")
     except Exception as err:
         _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err, extra_args=collect_args)
     return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model, extra_args=collect_args)
@@ -1413,11 +1450,16 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
                     meta = json.loads(rj.read_text())
                     meta["n_search_tasks"] = m_train
                     rj.write_text(json.dumps(meta, indent=1) + "\n")
-        run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
-                cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
-        if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1":
-            run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
+        def ahe_search() -> None:
+            run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
                     cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+
+        def ahe_heldout() -> None:
+            if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1" and (run_out / "run.json").exists():
+                run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
+                        cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+
+        run_search_then_heldout(ahe_search, ahe_heldout, "ahe")
     except Exception as err:
         _try_collect_partial("ahe", run_out, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
     return _collect_snapshot("ahe", run_out, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
