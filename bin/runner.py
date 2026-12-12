@@ -958,6 +958,18 @@ def mh_archive_other_runs(tb2: Path, archive_root: Path, run_name: str) -> list[
                 dest = _mh_unique_dest(ag_dest / f.name)
                 shutil.move(str(f), str(dest))
                 moved.append(dest)
+        # Bytecode of the moved agents (agents/__pycache__/<name>.cpython-*.pyc) is readable too; move it as well.
+        pyc_dir = agents_dir / "__pycache__"
+        keep_stems = {Path(k).stem for k in MH_KEEP_AGENT_FILES if k.endswith(".py")}
+        if pyc_dir.is_dir():
+            stale = [p for p in sorted(pyc_dir.iterdir()) if p.is_file() and p.name.split(".", 1)[0] not in keep_stems]
+            if stale:
+                pyc_dest = archive_root / (owner or f"_unknown_{time.strftime('%Y%m%d_%H%M%S')}") / "agents_pycache"
+                pyc_dest.mkdir(parents=True, exist_ok=True)
+                for p in stale:
+                    dest = _mh_unique_dest(pyc_dest / p.name)
+                    shutil.move(str(p), str(dest))
+                    moved.append(dest)
     archive_root.mkdir(parents=True, exist_ok=True)
     owner_fp.write_text(run_name + "\n")
     if moved:
