@@ -647,6 +647,7 @@ def main() -> int:
         e2e_sum = json.loads(next((e2e_wr / "mh_heldout").glob("*/heldout_summary.json")).read_text())
         assert sorted(e2e_sum) == ["baseline_kira", "iter1_ctx"] and e2e_sum["iter1_ctx"]["avg_pass_rate"] == 1.0, e2e_sum
         assert e2e_sum["iter1_ctx"]["n_missing"] == 0 and e2e_sum["iter1_ctx"]["round"] == 1
+        assert e2e_sum["iter1_ctx"]["heldout_error"] is None
         # S1: same run name again, search fails before writing anything: the previous run's candidate is not evaluated
         e2e_evals.clear()
         e2e_fail_early = {"on": True}
@@ -655,6 +656,9 @@ def main() -> int:
         def e2e_run_cmd_early(cmd, **kw):
             if "meta_harness.py" in cmd and e2e_fail_early["on"]:
                 raise RuntimeError("Command failed (rc=1): meta_harness.py")
+            if "scripts/run_eval.sh" in cmd:  # R3c: this held-out job writes no trial result at all
+                e2e_evals.append(cmd[2])
+                return 0
             return real_e2e_run_cmd(cmd, **kw)
         saved = (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
                  runner.mh_archive_other_runs, runner.shutil.which)
@@ -672,6 +676,13 @@ def main() -> int:
              runner.mh_archive_other_runs, runner.shutil.which) = saved
         assert e2e_evals == ["agents.baseline_kira:AgentHarness"], e2e_evals
         assert list((e2e_wr / "mh_archive").glob("*.prev1/logs/*/evolution_summary.jsonl")), "previous logs not archived"
+        e2e_sum2_fp = next((e2e_wr / "mh_heldout").glob("*/heldout_summary.json"))
+        e2e_sum2 = json.loads(e2e_sum2_fp.read_text())
+        assert e2e_sum2["baseline_kira"]["avg_pass_rate"] is None and e2e_sum2["baseline_kira"]["heldout_error"] == "no trial results", e2e_sum2
+        (e2e_tb2 / "agents").mkdir(exist_ok=True)
+        (e2e_tb2 / "agents" / "baseline_kira.py").write_text("class AgentHarness:\n    pass\n")
+        e2e_rows = snapshot_collector.collect_meta_harness(e2e_tb2, run_name=e2e_sum2_fp.parent.name, heldout_summary=e2e_sum2_fp)
+        assert e2e_rows[0]["score_test"] is None and e2e_rows[0]["heldout_error"] == "no trial results", e2e_rows[0]
         # helper contract (also used by AHE): held-out runs after a failed search, the search error is the one re-raised
         order: list[str] = []
         def _s() -> None:
@@ -698,6 +709,12 @@ def main() -> int:
         mh_c_ho.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.3, "round": 0},
                                        "iter1_ctx": {"avg_pass_rate": 0.2, "round": 1}, "iter1_worse": {"avg_pass_rate": 0.4, "round": 1}}))
         mh_c_r = snapshot_collector.collect_meta_harness(mh_c, run_name="rc", heldout_summary=mh_c_ho)
+        # R3b: n_missing / heldout_error of the row's label are copied from the held-out summary
+        mh_c_ho2 = tmp / "mh_cands_ho2.json"
+        mh_c_ho2.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.3, "n_missing": 4, "heldout_error": "RuntimeError: Command timed out"},
+                                        "iter1_ctx": {"avg_pass_rate": 0.2, "n_missing": 0, "heldout_error": None}}))
+        mh_c_r2 = snapshot_collector.collect_meta_harness(mh_c, run_name="rc", heldout_summary=mh_c_ho2)
+        assert [(r["heldout_n_missing"], r["heldout_error"]) for r in mh_c_r2] == [(4, "RuntimeError: Command timed out"), (0, None)], mh_c_r2
         assert mh_c_r[1]["label"] == "iter1_ctx" and mh_c_r[1]["score_test"] == 0.2
         assert mh_c_r[1]["heldout_candidates"] == [
             {"label": "iter1_ctx", "score_val": 0.5, "score_test": 0.2}, {"label": "iter1_worse", "score_val": 0.1, "score_test": 0.4}]
@@ -769,6 +786,9 @@ def main() -> int:
         assert pr_r[1]["incumbent"] == "c000000" and pr_r[2]["incumbent"] == "c000003"
         assert pr_r[2]["heldout_status"] == "infra_error" and pr_r[2]["heldout_valid_rows"] == 80 and pr_r[1]["heldout_rows"] == 90
         assert pr_r[2]["tools"] == 1 and pr_r[2]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[2]}"
+        # R3b: rows excluded from PluginRSI's held-out mean, and a held-out status other than completed
+        assert [(r["heldout_n_missing"], r["heldout_error"]) for r in pr_r] == [
+            (0, None), (2, None), (10, "heldout status infra_error"), (None, None)], [(r["heldout_n_missing"], r["heldout_error"]) for r in pr_r]
         assert pr_r[1]["tokens"] == 9500 and pr_r[0]["tokens"] == 2000
         # D3: initialization + iterations <= r of iteration_usage.json (held-out bucket excluded); no USD logged
         assert [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in pr_r] == [
@@ -1031,8 +1051,9 @@ def main() -> int:
             # S3: a claude-* model's held-out harbor command carries no temperature
             temp_cmds: list[list[str]] = []
             def fake_capture_run_cmd(cmd, **kw):
-                if "harbor.cli.main" in cmd:
+                if "harbor.cli.main" in cmd:  # R3c: these held-out jobs write no trial result at all
                     temp_cmds.append(list(cmd))
+                    return 0
                 return fake_run_cmd(cmd, **kw)
             runner.run_cmd = fake_capture_run_cmd
             ho_spec_c = runner.ModelSpec(raw="claude-haiku-5-5", slug="claude-haiku-5-5", proposer_model="claude-haiku-5-5",
@@ -1040,6 +1061,8 @@ def main() -> int:
             runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec_c, 4, slot_roots, {"tools": TW, "observation": OW},
                                           str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
             assert temp_cmds and not any(a.startswith("temperature=") for c in temp_cmds for a in c), temp_cmds[:1]
+            ho_man_c = json.loads((mr_work / "modularrsi_heldout" / "claude-haiku-5-5_tb21_m57_4r" / "rounds_manifest.json").read_text())
+            assert [(m["score_test"], m["heldout_error"]) for m in ho_man_c["rounds"]] == [(None, "no trial results")] * 5, ho_man_c["rounds"]
             runner.run_cmd = fake_run_cmd
             harbor_calls.clear()
             time.sleep(1.1)  # new libs_<timestamp> dir
@@ -1079,6 +1102,7 @@ def main() -> int:
         assert [(r["cum_search_trials"], r["cum_search_tokens"]) for r in mr_m_rows] == [
             (0, None), (23, 29755), (41, 52855), (62, 77055), (62, 77055)], [(r["cum_search_trials"], r["cum_search_tokens"]) for r in mr_m_rows]
         assert all(r["cum_search_cost_usd"] is None for r in mr_m_rows) and "composer_tokens_not_logged" in mr_m_rows[1]["cum_search_missing"]
+        assert [r["heldout_n_missing"] for r in mr_m_rows] == [0] * 5 and all(r["heldout_error"] is None for r in mr_m_rows)
         assert "editor_step_unmatched" not in mr_m_rows[3]["cum_search_missing"]
         mr_t_rows = snapshot_collector.collect_modularrsi(T)
         assert [(r["round"], r["cum_search_trials"]) for r in mr_t_rows] == [(0, 0), (1, 13), (2, 13), (3, 42)], [(r["round"], r["cum_search_trials"]) for r in mr_t_rows]
@@ -1158,6 +1182,9 @@ def main() -> int:
             "task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
         (ahe_dir / "experiment" / "runs" / "iteration_001" / "evolve" / "nexau_in_memory_tracer.cleaned.json").write_text(
             json.dumps({"total_tokens": 800, "calculated_total_cost": "N/A", "messages": []}))
+        # posteval held-out set of this run (run/tasks-heldout, ahe_evo.py:468-472) and k (run.json heldout_k)
+        (ahe_dir / "tasks-heldout" / "h1").mkdir(parents=True)
+        (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 1}))
         # D2 label -> round mapping: iteration_N/input/workspace is the state BEFORE iteration N (evolve.py:4270-4280)
         assert snapshot_collector.ahe_round_labels(ahe_dir) == [(0, "iteration_001"), (1, "iteration_002"), (2, "final")]
         ahe_r = snapshot_collector.collect_ahe(ahe_dir)
@@ -1169,6 +1196,27 @@ def main() -> int:
         assert [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in ahe_r] == [
             (0, None, None), (1, 6800, 0.15), (2, 18800, 0.45)], [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in ahe_r]
         assert {"adb_tokens_not_logged", "evolve_cost", "evolve_trace"} <= set(ahe_r[2]["cum_search_missing"])
+        # R3a: AHE held-out = same rule as the other methods: every tasks-heldout id x heldout_k, a missing trial is 0
+        assert [(r["heldout_n_missing"], r["heldout_error"]) for r in ahe_r] == [(0, None)] * 3, ahe_r
+        (ahe_dir / "tasks-heldout" / "h2").mkdir()
+        (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 2}))
+        ahe_r3 = snapshot_collector.collect_ahe(ahe_dir)
+        assert ahe_r3[1]["score_test"] == round((1 / 2 + 0) / 2, 4) and ahe_r3[1]["heldout_n_missing"] == 1 + 2, ahe_r3[1]
+        (ahe_dir / "tasks-heldout" / "h2").rename(tmp / "ahe_h2_set_aside")
+        (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 1}))
+        # no tasks-heldout dir -> the split's 30 held-out ids (h1 is not one of them: all 30 x k count 0)
+        ahe_nt = tmp / "ahe_no_tasks_dir"
+        (ahe_nt / "heldout" / "final" / "jobs" / "j" / "x__1").mkdir(parents=True)
+        (ahe_nt / "heldout" / "final" / "jobs" / "j" / "x__1" / "result.json").write_text(json.dumps({
+            "task_name": f"terminal-bench/{split_data['heldout'][0]}", "verifier_result": {"rewards": {"reward": 1.0}}}))
+        (ahe_nt / "run.json").write_text(json.dumps({"heldout_k": 1}))
+        assert snapshot_collector.ahe_heldout_score(ahe_nt, "final") == {
+            "score_test": round(1 / 30, 4), "heldout_n_missing": 29, "heldout_error": None}
+        # R3c: a posteval dir with no trial result at all: score None, heldout_error "no trial results"
+        (ahe_nt / "heldout" / "iteration_001" / "jobs").mkdir(parents=True)
+        assert snapshot_collector.ahe_heldout_score(ahe_nt, "iteration_001") == {
+            "score_test": None, "heldout_n_missing": None, "heldout_error": "no trial results"}
+        assert snapshot_collector.ahe_heldout_score(ahe_nt, "iteration_009")["heldout_error"] is None  # never evaluated
         # Unfinished posteval label re-run into '<label>.retry-<ts>' (ahe_evo.py:426-427): the finished retry is read
         rt = ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "jobs" / "j1" / "h1__rt"
         rt.mkdir(parents=True)

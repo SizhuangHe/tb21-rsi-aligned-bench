@@ -22,7 +22,7 @@ from typing import Any, Callable
 KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
 sys.path.insert(0, str(BIN_DIR))
-from harbor_scoring import harbor_task_id  # noqa: E402
+from harbor_scoring import harbor_task_id, score_harbor_trials  # noqa: E402,F401
 
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 ANTHROPIC_OPENAI_BASE = "https://api.anthropic.com/v1/"
@@ -1016,71 +1016,6 @@ def mh_rewritten_later(log_dir: Path, label: str, round_no: int) -> list[int]:
     return sorted(out)
 
 
-def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, k: int = 1) -> dict[str, Any] | None:
-    """Score a harbor job dir: per task, reward >= 1.0 -> 1 else 0 (missing reward = 0); mean over tasks of the
-    per-task mean over attempts.
-
-    With `expected_tasks` (the held-out ids) and `k` trials per task, the mean is over exactly those tasks and each
-    task is padded with 0 up to k trials: a killed trial without result.json counts as 0, not as absent
-    (`n_missing` = padded trials; ids outside the list are ignored). Still None when the dir has no trial at all.
-    Trial result.json files are the ones with verifier_result / agent_result; tasks are
-    grouped by the task_name field (trial dir names are cut at 32 chars) with any '<dataset>/' prefix dropped
-    (harbor writes 'terminal-bench/<id>'; expected ids are bare). Also sums agent_result tokens / cost."""
-    if not job_dir.is_dir():
-        return None
-    rews: dict[str, list[float]] = {}
-    n_no_reward = 0
-    tok = 0
-    has_tok = False
-    cost = 0.0
-    has_cost = False
-    for rf in sorted(job_dir.rglob("result.json")):
-        try:
-            rd = json.loads(rf.read_text(errors="ignore"))
-        except Exception:
-            continue
-        if not isinstance(rd, dict) or ("verifier_result" not in rd and "agent_result" not in rd):
-            continue
-        tn = harbor_task_id(str(rd.get("task_name") or rf.parent.name.split("__", 1)[0]))
-        rv = ((rd.get("verifier_result") or {}).get("rewards") or {}).get("reward")
-        if not isinstance(rv, (int, float)) or isinstance(rv, bool):
-            n_no_reward += 1
-        rews.setdefault(tn, []).append(1.0 if isinstance(rv, (int, float)) and float(rv) >= 1.0 else 0.0)
-        ar = rd.get("agent_result") or {}
-        if isinstance(ar, dict):
-            ti, to = ar.get("n_input_tokens"), ar.get("n_output_tokens")
-            if isinstance(ti, (int, float)) and isinstance(to, (int, float)):
-                tok += int(ti) + int(to)
-                has_tok = True
-            c = ar.get("cost_usd")
-            if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
-                cost += float(c)
-                has_cost = True
-    if not rews:
-        return None
-    n_found = sum(len(v) for v in rews.values())
-    n_missing = 0
-    if expected_tasks:
-        scored: dict[str, list[float]] = {}
-        for t in expected_tasks:
-            got = list(rews.get(t, []))
-            pad = max(0, k - len(got))
-            n_missing += pad
-            scored[t] = got + [0.0] * pad
-        rews = scored
-    out = {
-        "avg_pass_rate": round(sum(sum(v) / len(v) for v in rews.values()) / len(rews), 4),
-        "n_tasks": len(rews),
-        "n_trials": n_found,
-        "n_no_reward": n_no_reward,
-        "tokens": tok if has_tok else None,
-        "cost_usd": round(cost, 5) if has_cost else None,
-    }
-    if expected_tasks:
-        out["n_missing"] = n_missing
-    return out
-
-
 MH_KEEP_AGENT_FILES = {"__pycache__", "__init__.py", "baseline_kira.py", "baseline_terminus2.py"}
 
 
@@ -1272,6 +1207,7 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
         for tgt in eval_targets:
             label, imp_path = tgt["label"], tgt["import_path"]
             jname = f"heldout_{label}"
+            t_err: str | None = None
             try:
                 run_cmd(
                     ["bash", "scripts/run_eval.sh", imp_path, "full", str(views["k_heldout"]), str(conc),
@@ -1280,14 +1216,17 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
                 )
             except Exception as err:  # e.g. timeout: score what finished, go on with the other targets
                 first_err = first_err or err
+                t_err = f"{type(err).__name__}: {err}"
                 print(f"[meta-harness][error] held-out {label}: {err}")
             sc = score_harbor_trials(ho_jobs_dir / jname, views["heldout_ids"], views["k_heldout"])
-            if sc:
-                ho_summary[label] = {
-                    **sc, "k_heldout": views["k_heldout"], "round": tgt["round"], "import_path": imp_path,
-                    "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
-                }
-                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+            # R3c: a job with no trial result at all keeps score None and says so
+            ho_summary[label] = {
+                **(sc or {"avg_pass_rate": None, "n_missing": None}), "k_heldout": views["k_heldout"],
+                "round": tgt["round"], "import_path": imp_path,
+                "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
+                "heldout_error": t_err or (None if sc else "no trial results"),
+            }
+            ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
         if first_err is not None:
             raise first_err
 
@@ -1771,6 +1710,8 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
         except Exception as err:
             round_err = f"{type(err).__name__}: {err}"
             print(f"[modularrsi][error] held-out {man['label']}: {round_err}")
+        if sc is None and round_err is None:
+            round_err = "no trial results"  # R3c: score stays None, the reason is visible
         man.update({"score_test": sc["avg_pass_rate"] if sc else None, "heldout_job": str(jobs_dir / jname),
                     "heldout_n_trials": sc["n_trials"] if sc else 0, "heldout_n_no_reward": sc["n_no_reward"] if sc else None,
                     "heldout_n_missing": sc.get("n_missing") if sc else None, "heldout_tokens": sc["tokens"] if sc else None, "heldout_error": round_err})

@@ -42,7 +42,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import modularrsi_rounds  # noqa: E402
-from harbor_scoring import harbor_task_id  # noqa: E402
+from harbor_scoring import score_harbor_trials  # noqa: E402
 
 CODE_EXTS = {".py", ".ts", ".js", ".mjs", ".mts", ".tsx", ".jsx", ".sh"}
 PROMPT_EXTS = {".md", ".txt", ".yaml", ".yml", ".tmpl", ".prompt"}
@@ -585,6 +585,7 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
     if not test_accs_disk:
         test_accs_disk, test_toks_disk = _load_mh_split_metrics(log_root, "test.json")
     ho_sum_fp = heldout_summary if heldout_summary is not None else log_root / "results" / "heldout_summary.json"
+    ho_flags: dict[str, dict[str, Any]] = {}  # R3b: heldout_n_missing / heldout_error per evaluated label
     if ho_sum_fp.is_file():
         try:
             ho_d = json.loads(ho_sum_fp.read_text(errors="ignore"))
@@ -594,6 +595,8 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
                         test_accs_disk[sys_nm] = round(float(rec["avg_pass_rate"]), 4)
                     elif isinstance(rec, (int, float)):
                         test_accs_disk[sys_nm] = round(float(rec), 4)
+                    if isinstance(rec, dict):
+                        ho_flags[sys_nm] = {"heldout_n_missing": rec.get("n_missing"), "heldout_error": rec.get("heldout_error")}
         except Exception:
             pass
 
@@ -611,6 +614,7 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
             "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
             "tokens": val_toks_disk.get(b_nm), "cost_usd": None,
             "score_train": None, "score_val": val_accs_disk.get(b_nm), "score_test": test_accs_disk.get(b_nm),
+            **ho_flags.get(b_nm, {}),
         })
 
     rows = []
@@ -676,7 +680,7 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
                 "iter_mean_loc": round(statistics.mean(all_locs), 1),
                 "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
                 "tokens": tok, "cost_usd": usd,
-                "score_train": tr, "score_val": va, "score_test": te,
+                "score_train": tr, "score_val": va, "score_test": te, **ho_flags.get(best_fp.stem, {}),
                 # D2: every candidate of this iteration with its own train (val) and held-out score;
                 # the row itself (LOC, score_val, score_test) is the iteration's highest-val candidate
                 "heldout_candidates": [
@@ -803,7 +807,7 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
         evaluation.json mean_score is the mean over valid rows, None when below full_min_valid_ratio
         (selection.py:19-28). Falls back to heldout_report.json (written only after a finished search)."""
         out: dict[str, Any] = {"score_test": heldout_scores.get(cid), "heldout_valid_rows": None, "heldout_rows": None,
-                               "heldout_status": None}
+                               "heldout_status": None, "heldout_n_missing": None, "heldout_error": None}
         eid = eval_keys.get(f"final:heldout:{cid}")
         efp = sdir / "evaluations" / str(eid) / "evaluation.json" if eid else None
         if efp is not None and efp.is_file():
@@ -814,6 +818,11 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                 out["heldout_status"] = ev.get("status")
                 out["heldout_valid_rows"] = ev.get("valid_task_count")
                 out["heldout_rows"] = len(ev.get("task_ids") or ev.get("scores") or []) or None
+                # R3b: rows PluginRSI excluded from its mean (selection.py:19-28: status not completed/solver_limit)
+                if isinstance(out["heldout_rows"], int) and isinstance(out["heldout_valid_rows"], int):
+                    out["heldout_n_missing"] = out["heldout_rows"] - out["heldout_valid_rows"]
+                if out["heldout_status"] not in (None, "completed"):
+                    out["heldout_error"] = f"heldout status {out['heldout_status']}"
             except Exception:
                 pass
         return out
@@ -1248,7 +1257,7 @@ def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
             "tokens": None, "cost_usd": None,
             "score_train": None, "score_val": None, "score_test": rm.get("score_test"),
             "heldout_n_trials": rm.get("heldout_n_trials"), "reused_from": rm.get("reused_from"),
-            "heldout_error": rm.get("error") or rm.get("heldout_error"),
+            "heldout_n_missing": rm.get("heldout_n_missing"), "heldout_error": rm.get("error") or rm.get("heldout_error"),
             "library_sha256": rm.get("sha256"),
             "slot_gens": {s: v.get("gen") for s, v in slots.items()},
             "slot_reflections": {s: v.get("reflections_done") for s, v in slots.items()},
@@ -1481,48 +1490,48 @@ def _parse_ahe_iteration_scores(yaml_fp: Path) -> dict[int, float]:
 
 
 def _ahe_trials_metrics(root_dir: Path) -> tuple[float | None, int | None, float | None]:
-    """Read Harbor trial result.json files -> (mean_pass_rate, total_tokens, total_cost_usd)."""
-    if not root_dir.is_dir():
+    """Harbor trial result.json files under root_dir (train benchmark, final_eval) -> (mean_pass_rate, total_tokens,
+    total_cost_usd), via the shared harbor_scoring.score_harbor_trials (no expected task list)."""
+    sc = score_harbor_trials(root_dir)
+    if sc is None:
         return None, None, None
-    rewards_by_task: dict[str, list[float]] = {}
-    tok_sum = 0
-    has_tok = False
-    cost_sum = 0.0
-    has_cost = False
-    for rf in sorted(root_dir.rglob("result.json")):
+    return sc["avg_pass_rate"], sc["tokens"], sc["cost_usd"]
+
+
+KIT_SPLIT_PATH = Path(__file__).resolve().parents[1] / "tb21_split.json"
+
+
+def ahe_heldout_expected(run_dir: Path) -> tuple[list[str], int]:
+    """Held-out ids and k of an AHE run: the run's tasks-heldout entries (what posteval evaluated), else the
+    held-out ids of tb21_split.json (ahe_evo.py posteval links all of split.json's held-out ids, the same list);
+    k = run.json heldout_k (ahe_evo.py default 1)."""
+    hdir = run_dir / "tasks-heldout"
+    if hdir.is_dir():
+        ids = sorted(p.name for p in hdir.iterdir())
+    else:
         try:
-            d = json.loads(rf.read_text(errors="ignore"))
-        except Exception:
-            continue
-        if not isinstance(d, dict):
-            continue
-        # Only trial-level result.json has agent_result or verifier_result (skip job-level summary result.json)
-        if "verifier_result" not in d and "agent_result" not in d and "exception_info" not in d:
-            continue
-        tname = harbor_task_id(str(d.get("task_name") or rf.parent.name.split("__", 1)[0]))
-        vr = d.get("verifier_result") or {}
-        rews = vr.get("rewards") if isinstance(vr, dict) else None
-        val = None
-        if isinstance(rews, dict) and "reward" in rews and isinstance(rews["reward"], (int, float)):
-            val = 1.0 if float(rews["reward"]) >= 1.0 else 0.0
-        elif isinstance(d.get("reward"), (int, float)):
-            val = 1.0 if float(d["reward"]) >= 1.0 else 0.0
-        else:
-            val = 0.0
-        rewards_by_task.setdefault(tname, []).append(val)
-        ar = d.get("agent_result")
-        if isinstance(ar, dict):
-            t, u = _extract_tokens_cost(ar)
-            if t is not None:
-                tok_sum += t
-                has_tok = True
-            if u is not None:
-                cost_sum += u
-                has_cost = True
-    if not rewards_by_task:
-        return None, (tok_sum if has_tok else None), (round(cost_sum, 5) if has_cost else None)
-    mean_pass = round(statistics.mean(statistics.mean(vs) for vs in rewards_by_task.values()), 4)
-    return mean_pass, (tok_sum if has_tok else None), (round(cost_sum, 5) if has_cost else None)
+            ids = list(json.loads(KIT_SPLIT_PATH.read_text())["heldout"])
+        except (OSError, ValueError, KeyError):
+            ids = []
+    try:
+        k = int(json.loads((run_dir / "run.json").read_text()).get("heldout_k") or 1)
+    except (OSError, ValueError, AttributeError):
+        k = 1
+    return ids, k
+
+
+def ahe_heldout_score(run_dir: Path, label: str) -> dict[str, Any]:
+    """score_test / heldout_n_missing / heldout_error of one posteval label, same rule as the other methods
+    (shared score_harbor_trials: expected ids x k, a missing trial counts 0). No dir = not evaluated (all None);
+    a dir with no trial result at all = score None, heldout_error 'no trial results'."""
+    d = _ahe_heldout_dir(run_dir, label)
+    if not d.is_dir():
+        return {"score_test": None, "heldout_n_missing": None, "heldout_error": None}
+    ids, k = ahe_heldout_expected(run_dir)
+    sc = score_harbor_trials(d, ids or None, k)
+    if sc is None:
+        return {"score_test": None, "heldout_n_missing": None, "heldout_error": "no trial results"}
+    return {"score_test": sc["avg_pass_rate"], "heldout_n_missing": sc.get("n_missing"), "heldout_error": None}
 
 
 def _ahe_heldout_dir(run_dir: Path, label: str) -> Path:
@@ -1611,13 +1620,13 @@ def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
         if label == "final":
             if rounds and r_idx <= rounds[-1]["round"]:
                 # Loop left before evolving: final == the last snapshot; keep its held-out score on that row
-                rounds[-1]["score_test_final_label"] = _ahe_trials_metrics(_ahe_heldout_dir(run_dir, "final"))[0]
+                rounds[-1]["score_test_final_label"] = ahe_heldout_score(run_dir, "final")["score_test"]
                 continue
             ws = exp / "workspace"
             tot, fls = snapshot_directory(ws)
             add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
             prev_files = fls
-            ho_final, _, _ = _ahe_trials_metrics(_ahe_heldout_dir(run_dir, "final"))
+            ho_final = ahe_heldout_score(run_dir, "final")
             fs_pass, fs_tok, fs_cost = _ahe_trials_metrics(run_dir / "final_eval" / "final")
             rounds.append({
                 "round": r_idx,
@@ -1626,7 +1635,7 @@ def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
                 "active_bundle_loc": tot["loc_total"] - tot["non_code_loc"] - tot["test_loc"],
                 "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
                 "tokens": fs_tok, "cost_usd": fs_cost,
-                "score_train": fs_pass, "score_val": fs_pass, "score_test": ho_final,
+                "score_train": fs_pass, "score_val": fs_pass, **ho_final,
                 "heldout_label": "final",
             })
             continue
@@ -1637,7 +1646,7 @@ def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
         prev_files = fls
         bench_pass, bench_tok, bench_cost = _ahe_trials_metrics(idir / "input" / "benchmark")
         sc_val = scores_by_iter.get(it_num, bench_pass)
-        ho_pass, _, _ = _ahe_trials_metrics(_ahe_heldout_dir(run_dir, label))
+        ho = ahe_heldout_score(run_dir, label)
         rounds.append({
             "round": r_idx,
             "label": "seed (iter_001)" if r_idx == 0 else f"iter_{it_num:03d}",
@@ -1645,7 +1654,7 @@ def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
             "active_bundle_loc": tot["loc_total"] - tot["non_code_loc"] - tot["test_loc"],
             "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
             "tokens": bench_tok, "cost_usd": bench_cost,
-            "score_train": sc_val, "score_val": sc_val, "score_test": ho_pass,
+            "score_train": sc_val, "score_val": sc_val, **ho,
             "heldout_label": label,
         })
     attach_cumulative(rounds, _ahe_search_increments(exp))
