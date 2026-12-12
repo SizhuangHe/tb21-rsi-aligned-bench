@@ -3,7 +3,8 @@
 
 Aligned Core Agent-Harness Frameworks (Terminal-Bench 2.1 / Harbor):
   - meta-harness : logs/<run>/evolution_summary.jsonl (text_classification & TB2) + agents/*.py + results/**/test.json
-  - pluginrsi    : run/iterations/iter_* (beam/slots) + candidates/c* + plugin_library/ + iteration_usage.json + heldout_report.json
+  - pluginrsi    : run/iterations/iter_*/harness_recomposition.json slots[0] (round N candidate) + candidates/c* + plugin_library/
+                   + state.json evaluation_keys final:heldout:<cid> -> evaluations/<eid>/evaluation.json + iteration_usage.json
   - modularrsi   : gen_0..N/modules/ (library, status=active, active_bundle.json/per-slot) + progress.json (gen_used + summary tokens)
   - ahe          : experiment/runs/iteration_NNN/input/workspace + experiment/workspace + iteration_scores.yaml + heldout/
   - generic-git  : commit-by-commit scanner for any custom git-tracked harness repo
@@ -593,6 +594,7 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
 
     # Load state.json archive scores, heldout_report.json, and iteration_usage.json tokens
     archive_scores: dict[str, float] = {}
+    eval_keys: dict[str, str] = {}
     state_fp = sdir / "state.json"
     if state_fp.is_file():
         try:
@@ -600,6 +602,7 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
             for cid, entry in (st.get("archive") or {}).items():
                 if isinstance(entry, dict) and isinstance(entry.get("mean_score"), (int, float)):
                     archive_scores[cid] = float(entry["mean_score"])
+            eval_keys = {str(k): str(v) for k, v in (st.get("evaluation_keys") or {}).items()}
         except Exception:
             pass
 
@@ -632,6 +635,26 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                     usage_by_iter[int(row["iteration"])] = t_sum
         except Exception:
             pass
+
+    def heldout_of(cid: str) -> dict[str, Any]:
+        """Held-out eval of candidate `cid` (parallel_heldout: key 'final:heldout:<cid>', loop.py:225-240).
+        evaluation.json mean_score is the mean over valid rows, None when below full_min_valid_ratio
+        (selection.py:19-28). Falls back to heldout_report.json (written only after a finished search)."""
+        out: dict[str, Any] = {"score_test": heldout_scores.get(cid), "heldout_valid_rows": None, "heldout_rows": None,
+                               "heldout_status": None}
+        eid = eval_keys.get(f"final:heldout:{cid}")
+        efp = sdir / "evaluations" / str(eid) / "evaluation.json" if eid else None
+        if efp is not None and efp.is_file():
+            try:
+                ev = json.loads(efp.read_text(errors="ignore"))
+                ms = ev.get("mean_score")
+                out["score_test"] = float(ms) if isinstance(ms, (int, float)) and not isinstance(ms, bool) else None
+                out["heldout_status"] = ev.get("status")
+                out["heldout_valid_rows"] = ev.get("valid_task_count")
+                out["heldout_rows"] = len(ev.get("task_ids") or ev.get("scores") or []) or None
+            except Exception:
+                pass
+        return out
 
     def eval_score(eid: str | None) -> float | None:
         if not eid:
@@ -715,7 +738,7 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
             "active_bundle_loc": tot["loc_total"],
             "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
             "tokens": init_tokens, "cost_usd": None,
-            "score_train": None, "score_val": archive_scores.get("c000000"), "score_test": heldout_scores.get("c000000"),
+            "score_train": None, "score_val": archive_scores.get("c000000"), **heldout_of("c000000"),
         })
 
     if iters_dir.is_dir():
@@ -727,6 +750,40 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
             sc_train: float | None = None
             tok: int | None = usage_by_iter.get(iter_num)
             usd: float | None = None
+            # D2 (2026-12-12): round N = the candidate proposed by iteration N's harness_recomposition phase
+            # (slots[0]; recomposition_offspring=1), with its own selection and held-out score, not the incumbent.
+            hr_fp = idir / "harness_recomposition.json"
+            hr: dict[str, Any] = {}
+            if hr_fp.is_file():
+                try:
+                    hr = json.loads(hr_fp.read_text(errors="ignore"))
+                except Exception:
+                    hr = {}
+            hr_slots = [sl for sl in (hr.get("slots") or []) if isinstance(sl, dict) and isinstance(sl.get("id"), str)]
+            if hr_slots and (cands_dir / hr_slots[0]["id"]).is_dir():
+                def _sel(sl: dict[str, Any]) -> float | None:
+                    v = sl.get("mean_score")
+                    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else eval_score(sl.get("evaluation_id"))
+                sl0 = hr_slots[0]
+                cid = sl0["id"]
+                tot, fls = resolve_candidate_tree(cands_dir / cid)
+                add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+                prev_files = fls
+                beam = hr.get("beam")
+                rounds.append({
+                    "round": iter_num, "label": cid + ("" if sl0.get("status") == "evaluated" else f" ({sl0.get('status')})"), **tot,
+                    "active_bundle_loc": tot["loc_total"],
+                    "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                    "tokens": tok, "cost_usd": usd,
+                    "score_train": None, "score_val": _sel(sl0), **heldout_of(cid),
+                    "candidate_status": sl0.get("status"),
+                    "incumbent": beam[0] if isinstance(beam, list) and beam and isinstance(beam[0], str) else None,
+                    "heldout_candidates": [
+                        {"label": sl["id"], "score_val": _sel(sl), "score_test": heldout_of(sl["id"])["score_test"]}
+                        for sl in hr_slots
+                    ],
+                })
+                continue
             for fn in ("harness_recomposition.json", "plugin_mutation.json", "summary.json"):
                 fp = idir / fn
                 if not fp.exists():

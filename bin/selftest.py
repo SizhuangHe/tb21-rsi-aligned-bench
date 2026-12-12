@@ -422,30 +422,57 @@ def main() -> int:
         (pr_run / "plugin_library" / "tool" / "a" / "v0001" / "tool.py").write_text("def decoy():\n    return 0\n")
         (pr_run / "plugin_library" / "skill" / "qa_skill" / "v0001").mkdir(parents=True)
         (pr_run / "plugin_library" / "skill" / "qa_skill" / "v0001" / "SKILL.md").write_text("# QA Skill\nCheck facts.\n")
+        # Upstream run state mid-search (no heldout_report.json yet): parallel_heldout evals under 'final:heldout:<cid>'
         (pr_run / "state.json").write_text(json.dumps({
-            "archive": {"c000000": {"mean_score": 0.45}, "c000003": {"mean_score": 0.72}},
+            "archive": {"c000000": {"mean_score": 0.45}, "c000002": {"mean_score": 0.40}, "c000003": {"mean_score": 0.72}},
             "beam": ["c000003"],
+            "evaluation_keys": {"seed:selection": "e000001", "final:heldout:c000000": "e000002",
+                                "full:c000002": "e000003", "final:heldout:c000002": "e000004",
+                                "full:c000003": "e000005", "final:heldout:c000003": "e000006"},
         }))
-        (pr_run / "heldout_report.json").write_text(json.dumps({
-            "results": {"c000000": {"mean_score": 0.40, "valid": True}, "c000003": {"mean_score": 0.68, "valid": True}}
-        }))
+        for eid, cid, purpose, ms, n_valid in [("e000002", "c000000", "heldout", 0.40, 90), ("e000004", "c000002", "heldout", 0.30, 88),
+                                               ("e000006", "c000003", "heldout", None, 80), ("e000005", "c000003", "selection", 0.72, 57)]:
+            (pr_run / "evaluations" / eid).mkdir(parents=True)
+            (pr_run / "evaluations" / eid / "evaluation.json").write_text(json.dumps({
+                "id": eid, "candidate_id": cid, "purpose": purpose, "status": "completed" if ms is not None else "infra_error",
+                "task_ids": [f"t{i}" for i in range(90 if purpose == "heldout" else 57)], "scores": [],
+                "mean_score": ms, "valid_task_count": n_valid}))
         (pr_run / "iteration_usage.json").write_text(json.dumps({
-            "initialization": {"solver": {"total_tokens": 2000}, "evolver": {"total_tokens": 0}},
-            "iterations": [{"iteration": 1, "solver": {"total_tokens": 7000}, "evolver": {"total_tokens": 2500}}],
-        }))
-        (pr_run / "iterations" / "iter_0001").mkdir(parents=True)
-        (pr_run / "iterations" / "iter_0001" / "harness_recomposition.json").write_text(json.dumps({
-            "iteration": 1, "phase": "harness_recomposition", "completed": True, "parent": "c000000",
-            "beam": ["c000003"],
-            "slots": [
-                {"id": "c000001", "status": "evaluated", "mean_score": 0.50},
-                {"id": "c000003", "status": "evaluated", "mean_score": 0.72},
+            "initialization": {"solver": {"total_tokens": 2000, "rollouts": 57}, "evolver": {"total_tokens": 0, "rollouts": 0}},
+            "heldout": {"solver": {"total_tokens": 99999, "rollouts": 270}, "evolver": {"total_tokens": 0, "rollouts": 0}},
+            "iterations": [
+                {"iteration": 1, "solver": {"total_tokens": 7000, "rollouts": 217}, "evolver": {"total_tokens": 2500, "rollouts": 9}},
+                {"iteration": 2, "solver": {"total_tokens": 6000, "rollouts": 217}, "evolver": {"total_tokens": 1500, "rollouts": 9}},
+                {"iteration": 3, "solver": {"total_tokens": 5000, "rollouts": 160}, "evolver": {"total_tokens": 500, "rollouts": 9}},
             ],
         }))
+        (pr_run / "candidates" / "c000004" / "harness").mkdir(parents=True)
+        (pr_run / "candidates" / "c000004" / "harness" / "harness.yaml").write_text("schema_version: 1\nplugins: {}\n")
+        for it_n, slot, beam in [
+            (1, {"id": "c000002", "parent": "c000000", "status": "evaluated", "evaluation_id": "e000003x", "mean_score": 0.40}, ["c000000"]),
+            (2, {"id": "c000003", "parent": "c000000", "status": "evaluated", "evaluation_id": "e000005", "mean_score": 0.72}, ["c000003"]),
+            (3, {"id": "c000004", "parent": "c000003", "status": "rejected", "reason": "validation"}, ["c000003"]),
+        ]:
+            (pr_run / "iterations" / f"iter_{it_n:04d}").mkdir(parents=True)
+            (pr_run / "iterations" / f"iter_{it_n:04d}" / "plugin_mutation.json").write_text(json.dumps({
+                "iteration": it_n, "phase": "plugin_mutation", "completed": True, "parent": beam[0], "slots": [
+                    {"id": "c000001", "status": "evaluated", "mean_score": 0.9}], "beam": beam}))
+            (pr_run / "iterations" / f"iter_{it_n:04d}" / "harness_recomposition.json").write_text(json.dumps({
+                "iteration": it_n, "phase": "harness_recomposition", "completed": True, "parent": "c000000",
+                "slots": [slot], "beam": beam,
+            }))
         pr_r = snapshot_collector.collect_pluginrsi(pr_exp)
-        assert len(pr_r) == 2 and pr_r[1]["label"] == "c000003"
-        assert pr_r[1]["tools"] == 1 and pr_r[1]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[1]}"
-        assert pr_r[1]["score_val"] == 0.72 and pr_r[1]["score_test"] == 0.68 and pr_r[1]["tokens"] == 9500
+        # D2: each round = that iteration's recomposition candidate (even when worse than the incumbent), its own held-out
+        assert [r["round"] for r in pr_r] == [0, 1, 2, 3] and [r["label"] for r in pr_r] == ["c000000 (seed)", "c000002", "c000003", "c000004 (rejected)"], pr_r
+        assert [r["score_test"] for r in pr_r] == [0.40, 0.30, None, None], [r["score_test"] for r in pr_r]
+        assert [r["score_val"] for r in pr_r] == [0.45, 0.40, 0.72, None]
+        assert pr_r[1]["incumbent"] == "c000000" and pr_r[2]["incumbent"] == "c000003"
+        assert pr_r[2]["heldout_status"] == "infra_error" and pr_r[2]["heldout_valid_rows"] == 80 and pr_r[1]["heldout_rows"] == 90
+        assert pr_r[2]["tools"] == 1 and pr_r[2]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[2]}"
+        assert pr_r[1]["tokens"] == 9500 and pr_r[0]["tokens"] == 2000
+        # heldout_report.json (finished search) is only a fallback for candidates without a state.json key
+        (pr_run / "heldout_report.json").write_text(json.dumps({"results": {"c000004": {"mean_score": 0.11, "valid": True}}}))
+        assert snapshot_collector.collect_pluginrsi(pr_exp)[3]["score_test"] == 0.11
         payloads.append(snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_1r", pr_r))
 
         # 3. modularrsi REAL upstream layout: gen_used path + nested summary tokens + <modules_root>/active_bundle.json + archive status (KC-2, KC-5, MR-6)
