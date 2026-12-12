@@ -228,6 +228,7 @@ def main() -> int:
         def ahe_e2e_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
             rd = Path(cmd[cmd.index("--run-dir") + 1])
             if cmd[2] == "prepare":
+                ahe_seen["prepare_argv"] = list(cmd)
                 rd.mkdir(parents=True, exist_ok=True)
                 (rd / "run.json").write_text(json.dumps({"heldout_k": 2}))
             elif cmd[2] == "run":
@@ -258,6 +259,7 @@ def main() -> int:
                 runner.run_cmd, runner._try_collect_partial, runner._resolve_tb21_views, runner.shutil.which = saved_a
         run_ahe_e2e("Command failed (rc=1): ahe_evo.py run")
         assert ahe_seen.get("loop_exit_at_posteval") is False, ahe_seen
+        assert "--drop-sampling" in ahe_seen["prepare_argv"], ahe_seen  # S3: claude-haiku-5-5 solver
         run_ahe_e2e("Command timed out after 5s: ahe_evo.py run")
         assert ahe_seen.get("loop_exit_at_posteval") is True, ahe_seen
 
@@ -356,6 +358,47 @@ def main() -> int:
         assert "HARBOR_TASKS_DIR" in (mh_tb_patch_dir / "scripts" / "run_eval.sh").read_text()
         mh_patched_src = (mh_tb_patch_dir / "meta_harness.py").read_text()
         assert "HARBOR_MODEL" in mh_patched_src and "mh_litellm_proposer.run" in mh_patched_src
+        # S3: Meta-Harness solver temperature. The real upstream run_eval.sh, patched, run with a stub `uv` that records
+        # its argv: claude-* -> `--ak temperature=null` (no temperature sent), other models -> upstream 0.7.
+        mh_rt = tmp / "mh_runeval_real"
+        (mh_rt / "scripts").mkdir(parents=True)
+        shutil.copy2(runner.KIT_DIR / "offline_bundle" / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
+                     / "scripts" / "run_eval.sh", mh_rt / "scripts" / "run_eval.sh")
+        (mh_rt / "meta_harness.py").write_text("")
+        runner._patch_meta_harness_tb2(mh_rt)
+        mh_stub = tmp / "mh_uv_stub"
+        mh_stub.mkdir()
+        (mh_stub / "uv").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$UV_ARGS_OUT.$$"\n')
+        os.chmod(mh_stub / "uv", 0o755)
+        for model, want in (("openai/claude-haiku-5-5", "temperature=null"), ("anthropic/claude-sonnet-5-5", "temperature=null"),
+                            ("openai/gemini-4-neon", "temperature=0.7")):
+            out_dir = tmp / f"mh_uv_out_{len(list(tmp.glob('mh_uv_out_*')))}"
+            out_dir.mkdir()
+            t_env = dict(os.environ, PATH=f"{mh_stub}{os.pathsep}{os.environ.get('PATH', '')}", HARBOR_ENVIRONMENT="docker",
+                         HARBOR_EXTERNAL_TIMEOUT="1", HARBOR_TASKS_DIR=str(tmp), UV_ARGS_OUT=str(out_dir / "args"))
+            t_env.pop("RSI_KIT_MH_TEMPERATURE", None)
+            runner.mh_solver_temperature_env({}, model, t_env)
+            subprocess.run(["bash", str(mh_rt / "scripts" / "run_eval.sh"), "agents.x:AgentHarness", "full", "1", "1"],
+                           env=t_env, check=True, capture_output=True)
+            runs = [f.read_text().split("\n") for f in out_dir.iterdir()]
+            harbor_argv = next(a for a in runs if a[:3] == ["run", "harbor", "run"])
+            temps = [harbor_argv[i + 1] for i, a in enumerate(harbor_argv) if a == "--ak"]
+            assert temps == [want], (model, temps)
+        mh_t_env: dict[str, str] = {}
+        assert runner.mh_solver_temperature_env({"MH_SOLVER_TEMPERATURE": "0.2"}, "claude-opus-5-5", mh_t_env) == "0.2"
+        assert mh_t_env["RSI_KIT_MH_TEMPERATURE"] == "0.2"
+        assert runner.mh_solver_temperature_env({"MH_SOLVER_TEMPERATURE": "auto"}, "gemini-4-neon", mh_t_env) is None
+        assert "RSI_KIT_MH_TEMPERATURE" not in mh_t_env
+        for bad in ("warm", "nan"):
+            try:
+                runner.mh_solver_temperature_env({"MH_SOLVER_TEMPERATURE": bad}, "m", {})
+                raise AssertionError(f"bad MH_SOLVER_TEMPERATURE {bad!r} must be refused")
+            except ValueError:
+                pass
+        # S3: AHE solver: upstream `prepare --drop-sampling` for a claude-* solver (auto), forced by 1 / 0
+        assert runner.ahe_drop_sampling({}, "claude-haiku-5-5") and runner.ahe_drop_sampling({}, "openai/claude-opus-5-5")
+        assert not runner.ahe_drop_sampling({}, "gemini-4-neon") and not runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "0"}, "claude-x")
+        assert runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "1"}, "gemini-4-neon")
 
         # S4: staged ADB copy requires nexau from git; with the bundled nexau dir it becomes plain "nexau" (idempotent)
         adb_up = runner.KIT_DIR / "offline_bundle" / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source"

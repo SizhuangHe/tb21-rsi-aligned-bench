@@ -938,6 +938,11 @@ def _patch_meta_harness_tb2(tb2: Path) -> None:
             '    -d "terminal-bench@2.0"',
             '    ${HARBOR_TASKS_DIR:+-p} "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
         )
+        # S3: temperature from RSI_KIT_MH_TEMPERATURE (set by mh_solver_temperature_env); unset env = upstream 0.7
+        sh_src = sh_src.replace(
+            "    --ak temperature=0.7\n",
+            '    --ak "temperature=${RSI_KIT_MH_TEMPERATURE:-0.7}"\n',
+        )
         # Ensure -d is used only when HARBOR_TASKS_DIR is unset
         sh_src = sh_src.replace(
             '    ${HARBOR_TASKS_DIR:+-p} "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
@@ -1167,6 +1172,9 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     env["META_HARNESS_PROPOSER_MODEL"] = prop_litellm if backend == "litellm" else proposer_mod
     env["META_HARNESS_N_EVAL_TASKS"] = str(views["m_train"])
     env["HARBOR_MODEL"] = exec_litellm
+    mh_temp = mh_solver_temperature_env(cfg, exec_model, env)
+    if mh_temp is not None:
+        print(f"[meta-harness] solver temperature: {mh_temp} (MH_SOLVER_TEMPERATURE)")
     env["HARBOR_ENVIRONMENT"] = "docker"
     env["HARBOR_TASKS_DIR"] = str(views["train_tasks_dir"])
     if (use_gw_prop or use_gw_exec) and cfg.get("CUSTOM_API_KEY"):
@@ -1483,6 +1491,9 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
         "--adb-key-var", "AHE_EVOLVE_API_KEY",
         "--adb-concurrency", str(conc),
     ]
+    if ahe_drop_sampling(cfg, spec.solver_model):
+        prep_cmd.append("--drop-sampling")
+        print("[ahe] solver: --drop-sampling (no temperature / top_p; AHE_DROP_SAMPLING)")
     try:
         if not (run_out / "run.json").exists():
             run_cmd(prep_cmd, cwd=ahe_evo_dir, env=env, timeout=300)
@@ -1622,11 +1633,11 @@ Path(sys.argv[2]).write_text(json.dumps(out, indent=1))
 """
 
 
-def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str | None:
-    """MODULARRSI_SOLVER_TEMPERATURE (S3). Claude 5 rejects any temperature (HTTP 400), and upstream ModularRSI sends
-    temperature 0.0 to the solver. 'auto' (default) = 'unset' for a claude-* solver, else None (env not set: upstream
-    value); 'unset' = send none; a number = that value. The bundled task_runner.py reads HARBOR_SOLVER_TEMPERATURE."""
-    raw = (cfg.get("MODULARRSI_SOLVER_TEMPERATURE", "auto") or "auto").strip()
+def solver_temperature(cfg: dict[str, str], key: str, solver_model: str) -> str | None:
+    """Solver temperature setting `key` (S3; MODULARRSI_SOLVER_TEMPERATURE, MH_SOLVER_TEMPERATURE). Claude 5 rejects
+    any temperature (HTTP 400). 'auto' (default) = 'unset' for a claude-* solver (provider prefix stripped), else None
+    (upstream value is kept); 'unset' = send none; a finite number = that value."""
+    raw = (cfg.get(key, "auto") or "auto").strip()
     if raw.lower() == "auto":
         return "unset" if strip_provider_prefix(solver_model).lower().startswith("claude-") else None
     if raw.lower() == "unset":
@@ -1636,8 +1647,39 @@ def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str
     except ValueError:
         ok = False
     if not ok:  # nan / inf parse as floats but are no temperature
-        raise ValueError(f"MODULARRSI_SOLVER_TEMPERATURE must be auto, unset or a finite number, got {raw!r}")
+        raise ValueError(f"{key} must be auto, unset or a finite number, got {raw!r}")
     return raw
+
+
+def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str | None:
+    """MODULARRSI_SOLVER_TEMPERATURE. Upstream ModularRSI sends temperature 0.0 to the solver; the bundled
+    task_runner.py reads HARBOR_SOLVER_TEMPERATURE ('unset' = none). See solver_temperature."""
+    return solver_temperature(cfg, "MODULARRSI_SOLVER_TEMPERATURE", solver_model)
+
+
+def mh_solver_temperature_env(cfg: dict[str, str], solver_model: str, env: dict[str, str]) -> str | None:
+    """MH_SOLVER_TEMPERATURE. Upstream scripts/run_eval.sh always passes `--ak temperature=0.7` to harbor (baseline
+    and candidate agents; baseline_kira.py puts it into litellm.acompletion). The patched run_eval.sh passes
+    `--ak temperature=${RSI_KIT_MH_TEMPERATURE:-0.7}`: 'unset' -> 'null' (harbor parses --ak values as JSON, so the
+    agent gets temperature None and LiteLLM sends none), a number -> that value, None -> env not set (0.7)."""
+    t = solver_temperature(cfg, "MH_SOLVER_TEMPERATURE", solver_model)
+    if t is None:
+        env.pop("RSI_KIT_MH_TEMPERATURE", None)
+    else:
+        env["RSI_KIT_MH_TEMPERATURE"] = "null" if t == "unset" else t
+    return t
+
+
+def ahe_drop_sampling(cfg: dict[str, str], solver_model: str) -> bool:
+    """AHE_DROP_SAMPLING: pass upstream `ahe_evo.py prepare --drop-sampling` (removes temperature and top_p from the
+    solver's code_agent.yaml; upstream sends temperature 0.7, top_p 0.95). 'auto' (default) = on for a claude-*
+    solver (Claude 5 rejects any temperature), else off; '1' / '0' force it."""
+    raw = (cfg.get("AHE_DROP_SAMPLING", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return strip_provider_prefix(solver_model).lower().startswith("claude-")
+    if raw in ("1", "0"):
+        return raw == "1"
+    raise ValueError(f"AHE_DROP_SAMPLING must be auto, 1 or 0, got {raw!r}")
 
 
 def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any], spec: ModelSpec, iters: int,

@@ -64,6 +64,9 @@
    - AHE 安装：用自带的 nexau 时，`download` 把暂存副本 `work/repos/ahe-evo-run/.build/adb_src/pyproject.toml` 里的 nexau 依赖从 git 地址改成 `nexau`，否则 pip 报 ResolutionImpossible。自带的 nexau 就是那个 commit（28511d9）。`offline_bundle/` 不改。
    - PluginRSI 的 train 题少于 20 道时（只用于冒烟测试）：上游不接受比 train 集大的 feedback batch，这时 `feedback_batch_size` = train 题数，`local_failure_tasks` = min(10, 题数 − 1)；少于 2 道直接报错。20 道及以上（全量 57 道）完全用上游配置。
    - ModularRSI 的 solver temperature：Claude 5 不接受任何 temperature（HTTP 400），上游 ModularRSI 发 0。`MODULARRSI_SOLVER_TEMPERATURE=auto`（默认）在 solver 是 `claude-*` 时不发 temperature，其他模型保持上游值；设 `unset` 或一个数字可以覆盖。搜索（`evolve.sh`）和 held-out 都按这个设置。
+   - Meta-Harness 的 solver temperature：上游 `scripts/run_eval.sh` 给每个 solver agent（baseline 和候选）传 `--ak temperature=0.7`。`MH_SOLVER_TEMPERATURE=auto`（默认）在 solver 是 `claude-*` 时传 `temperature=null`，即不发 temperature；其他模型保持 0.7。设 `unset` 或一个数字可以覆盖。
+   - AHE 的 solver temperature：上游从 solver 的 `code_agent.yaml` 发 temperature 0.7 和 top_p 0.95。`AHE_DROP_SAMPLING=auto`（默认）在 solver 是 `claude-*` 时给上游 `prepare` 加 `--drop-sampling`，两项都去掉。设 `1` 或 `0` 可以覆盖。
+   - 没改的：AHE 的 evolve agent（`evolve_agent.yaml`，0.7）、agent debugger（0.4）、explore agent（0.2）和上下文压缩时的总结调用（0）也给 proposer 模型发 temperature，上游没有开关。Meta-Harness 的 proposer、ModularRSI 的 editor 和 composer、PluginRSI 都不发 temperature。
 5. **held-out 的标记**：
    - 4 个方法都一样：没有 `result.json` 的 held-out 试验记 0 分。
    - `rounds.json` 每行有 `heldout_n_missing`（因没有结果记 0 的试验数；PluginRSI 是它自己从均值里排除的 held-out 行数）和 `heldout_error`（已知时填）。这两项不进 CSV 和二维码。
