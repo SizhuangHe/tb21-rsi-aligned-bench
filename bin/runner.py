@@ -402,11 +402,31 @@ def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
         print(f"  {tool:10s}: {'OK -> ' + p if p else 'MISSING (required for TB2.1 Harbor containers)'}")
         if not p:
             ok = False
-    for opt in ("uv", "claude"):
-        p = shutil.which(opt)
-        print(f"  {opt:10s}: {'OK -> ' + p if p else 'not found (optional except claude for meta-harness)'}")
-
     fws = [x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()]
+    uv_p = shutil.which("uv")
+    if "meta-harness" in fws:
+        # Upstream run_eval.sh and validate_candidate call `uv run` unconditionally.
+        print(f"  {'uv':10s}: {'OK -> ' + uv_p if uv_p else 'MISSING (REQUIRED for meta-harness: upstream run_eval.sh / validate_candidate call `uv run`)'}")
+        if not uv_p:
+            ok = False
+    else:
+        print(f"  {'uv':10s}: {'OK -> ' + uv_p if uv_p else 'not found (optional; only meta-harness needs it)'}")
+    cl_p = shutil.which("claude")
+    print(f"  {'claude':10s}: {'OK -> ' + cl_p if cl_p else 'not found (optional; only META_HARNESS_PROPOSER_BACKEND=claude_cli needs it)'}")
+
+    # Bundled packages need Python >= 3.12 (ModularRSI, nexau, harbor-ljh); Meta-Harness TB2 needs >=3.12,<3.13.
+    # Every pip venv is created with the interpreter running this kit.
+    py_ver = sys.version_info[:2]
+    py_s = f"{py_ver[0]}.{py_ver[1]} ({sys.executable})"
+    if py_ver < (3, 12):
+        print(f"  {'python ver':10s}: FAIL {py_s} -- bundled packages need Python >= 3.12")
+        ok = False
+    elif py_ver >= (3, 13) and "meta-harness" in fws and not uv_p:
+        print(f"  {'python ver':10s}: WARN {py_s} -- meta-harness needs exactly 3.12 when uv is absent (TB2 pyproject: >=3.12,<3.13)")
+    else:
+        note = " (meta-harness: `uv sync` must find or download a 3.12 interpreter)" if py_ver >= (3, 13) and "meta-harness" in fws else ""
+        print(f"  {'python ver':10s}: OK {py_s}{note}")
+
     specs = parse_model_specs(cfg, cli_models)
     has_g = bool(cfg.get("GEMINI_API_KEY"))
     has_a = bool(cfg.get("ANTHROPIC_API_KEY"))

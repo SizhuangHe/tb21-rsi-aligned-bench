@@ -6,7 +6,7 @@
 
 | ID | 开源仓库与来源 | 需 Docker? | 前置依赖与模型归属 | 逐轮采集项 |
 |---|---|---|---|---|
-| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期对 `baseline_kira` 与最佳演化候选（按 `frontier_val.json` 的 `_best` 在 `evolution_summary.jsonl` 查 `import_path`）各离线评 30×3 held-out；没有演化候选时只评 baseline | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`results/heldout_summary.json`、`agents/*.py` LOC |
+| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + `uv`（必需）+ 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期对 `baseline_kira` 与最佳演化候选（按 `frontier_val.json` 的 `_best` 在 `evolution_summary.jsonl` 查 `import_path`）各离线评 30×3 held-out；没有演化候选时只评 baseline | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`results/heldout_summary.json`、`agents/*.py` LOC |
 | `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；固定使用 `configs/terminal_bench.yaml`，按 `k=2`/`k=3` 展开为 `114` train / `90` held-out 行，保留论文原版 `offspring_per_phase=8`、`recomposition_offspring=1`、`feedback_batch_size=40`（20 题×k=2） | `iterations/iter_*` (`beam`/`slots`) 选中候选及其 `harness.yaml` 显式引用插件 LOC、`iteration_usage.json` token、selection/heldout 得分 |
 | `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`（20 反思/槽位 → `4` epochs） | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
 | `ahe` | `china-qijizhifeng/agentic-harness-engineering` (`arXiv:2604.25850`) | **是** | Docker（通过本地 `ahe-evo-run` Harbor+`bwrap` 适配器）+ OpenAI-compat；指向同一批 `M` 题 `tasks-search/`、`ITERATIONS=R`、`K=K`，循环结束后对 30 道 held-out 执行 `POSTEVAL=heldout` | 逐轮 `experiment/runs/iteration_NNN/input/workspace`（含 7 类 NexAU 组件）与最终 `experiment/workspace` LOC、`iteration_scores.yaml` 搜索分、`heldout/` 留出分与 trial token/费用 |
@@ -33,6 +33,11 @@
    - 未实际测量的列（如单文件框架的 `unimported_py_loc`、无日志字段时的 `tokens`/`cost_usd`、纯 patch 框架未读取源码时的 `branch_count`/`chars_total`）统一记录为 `null`（报表显示 `N/A`），不以 `0` 或估算值填充。
 
 ## 三、三步上手（建议在 `tmux` 中跑）
+
+前置条件（`./rsi_kit.sh check` 会逐项检查）：
+- `python3` ≥ 3.12：所有 pip venv 都用运行本工具包的 `python3` 创建；ModularRSI、nexau、harbor-ljh 要求 ≥ 3.12。
+- `uv`：选了 `meta-harness` 时必需（上游 `scripts/run_eval.sh` 与 `validate_candidate` 无条件调用 `uv run`）。Meta-Harness 的 TB2 `pyproject.toml` 要求 `>=3.12,<3.13`；没有 `uv` 时只有 Python 3.12 能装上。
+- `docker`、`git`。
 
 1. **交互向导（填 API Key + 选套件 + 自动跑 `$0` 离线自检）**：
    ```bash
