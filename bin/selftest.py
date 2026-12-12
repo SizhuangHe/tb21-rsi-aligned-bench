@@ -325,7 +325,8 @@ def main() -> int:
                                      expected_selection_tasks=n_rows, expected_heldout_tasks=6)
             ref["search"]["iterations"] = 2
             ref["evaluation"].update(feedback_tasks="tr.jsonl", selection_tasks="tr.jsonl", heldout_tasks="ho.jsonl", concurrency=6)
-            ref["evaluation"]["benchmark_options"]["environment"] = {"type": "docker"}
+            ref["evaluation"]["benchmark_options"]["environment"] = {"import_path": runner.PLUGINRSI_DOCKER_ENV}
+            ref["evaluation"]["benchmark_options"]["module_paths"] = [str(runner.PLUGINRSI_HARBOR_DIR)]
             ref["solver"]["model"], ref["proposer"]["agent"]["model"] = "m", "m"
             ref["search"]["max_task_rollouts"] = 2 * (n_rows + 2 * (8 * 20 + n_rows) + 3 * 6)
             assert json.dumps(got) == json.dumps(ref), (n_rows, got["search"])
@@ -339,6 +340,50 @@ def main() -> int:
         runner.apply_pluginrsi_d1(wp2, {**_pr_params(57), "worker_python": "/w/x"})
         assert wp2["evaluation"]["benchmark_options"]["worker_python"] == "/opt/py"
         assert '"-e", ".[harbor]"' in Path(runner.__file__).read_text()
+        # per-trial compose project: the adapter (loaded with a stub harbor) and runner.pluginrsi_compose_project
+        # give the same project name; cleanup removes only containers of this run's attempts
+        import importlib.util, types
+        env_mod, env_cls = runner.PLUGINRSI_DOCKER_ENV.split(":")
+        stub_names = ("harbor", "harbor.environments", "harbor.environments.docker", "harbor.environments.docker.docker")
+        saved_mods = {n: sys.modules.get(n) for n in stub_names}
+        class _StubDockerEnv:
+            def __init__(self, *a, session_id, trial_paths, **kw):
+                self.session_id = session_id
+        for n in stub_names:
+            sys.modules[n] = types.ModuleType(n)
+        sys.modules["harbor.environments.docker.docker"].DockerEnvironment = _StubDockerEnv
+        try:
+            spec_ad = importlib.util.spec_from_file_location(env_mod, runner.PLUGINRSI_HARBOR_DIR / f"{env_mod}.py")
+            ad = importlib.util.module_from_spec(spec_ad); spec_ad.loader.exec_module(ad)
+            t_dirs = [tmp / "prsi_cleanup" / "run" / "evaluations" / e / "tasks" / "t1" / a / "harbor" / "trial"
+                      for e, a in (("e000000", "attempt_1"), ("e000000", "attempt_2"), ("e000001", "attempt_1"))]
+            for t_dir in t_dirs:
+                t_dir.mkdir(parents=True)
+            names = [getattr(ad, env_cls)(session_id="trial__env", trial_paths=types.SimpleNamespace(trial_dir=t)).session_id
+                     for t in t_dirs]
+            assert names == [runner.pluginrsi_compose_project(t) for t in t_dirs] and len(set(names)) == 3, names
+        finally:
+            for n, m in saved_mods.items():
+                if m is None:
+                    sys.modules.pop(n, None)
+                else:
+                    sys.modules[n] = m
+        seen_cmds: list[list[str]] = []
+        def _docker_fake(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            seen_cmds.append(list(cmd))
+            if cmd[:2] == ["docker", "ps"]:
+                return 0, f"c1 {names[0]}\nc2 {names[0]}\nc3 trial__env-000000000000\nc4 other__env\n"
+            return (0, "") if capture_output else 0
+        real_run, real_which = runner.run_cmd, runner.shutil.which
+        runner.run_cmd, runner.shutil.which = _docker_fake, (lambda name: "/usr/bin/docker")
+        try:
+            assert runner.pluginrsi_cleanup_compose_projects([tmp / "prsi_cleanup" / "run" / "evaluations"]) == 2
+            assert ["docker", "rm", "-f", "c1", "c2"] in seen_cmds and ["docker", "network", "rm", f"{names[0]}_default"] in seen_cmds
+            assert not any("c3" in c or "c4" in c for c in seen_cmds), seen_cmds
+            seen_cmds.clear()
+            assert runner.pluginrsi_cleanup_compose_projects([tmp / "prsi_cleanup_none"]) == 0 and not seen_cmds
+        finally:
+            runner.run_cmd, runner.shutil.which = real_run, real_which
         assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
         assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
         assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])
@@ -445,6 +490,13 @@ def main() -> int:
         ljh_lock = tomllib.loads((runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "harbor-ljh" / "uv.lock").read_text())
         locked = {pk["name"]: pk["version"] for pk in ljh_lock["package"] if pk["name"].startswith("daytona")}
         assert sorted(runner.AHE_KIT_CONSTRAINTS) == sorted(f"{n}=={v}" for n, v in locked.items()), locked
+        # openai / anthropic: same major as nexau's uv.lock, on the host (kit-constraints) and in the task container
+        nx_lock = tomllib.loads((runner.KIT_DIR / "offline_bundle" / "repos" / "nexau" / "uv.lock").read_text())
+        nx = {pk["name"]: pk["version"] for pk in nx_lock["package"] if pk["name"] in ("openai", "anthropic")}
+        assert runner.AHE_SDK_CONSTRAINTS == [f"openai<{int(nx['openai'].split('.')[0]) + 1}",
+                                              f"anthropic<{int(nx['anthropic'].split('.')[0]) + 1}"], nx
+        tpl_txt = (runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "ahe-evo-run" / "install_nexau_evo.sh.j2").read_text()
+        assert all(f'"{c}"' in tpl_txt for c in runner.AHE_SDK_CONSTRAINTS)
 
         # S4: staged ADB copy requires nexau from git; with the bundled nexau dir it becomes plain "nexau" (idempotent)
         adb_up = runner.KIT_DIR / "offline_bundle" / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source"

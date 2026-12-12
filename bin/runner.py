@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -723,6 +724,11 @@ MH_DEAD_TB_PIN = "1a6ffa9674b571da0ed040c470cb40c4d85f9b9b"
 # no longer exports AsyncSandbox at the package root (ImportError). Pin the versions in harbor-ljh's uv.lock.
 AHE_KIT_CONSTRAINTS = [f"{n}==0.130.0" for n in ("daytona", "daytona-api-client", "daytona-api-client-async",
                                                  "daytona-toolbox-api-client", "daytona-toolbox-api-client-async")]
+# nexau@28511d9 passes an httpx.Timeout to the openai / anthropic client (nexau/archs/llm/llm_config.py:230 ->
+# main_sub/agent.py:629-654). openai>=3 and anthropic>=1 use httpx2 and reject it, so the client is None ("'NoneType'
+# object has no attribute 'chat'"; smoke 4). nexau's uv.lock has openai 2.14.0 / anthropic 0.84.0. The solver venv
+# inside each task container gets the same pins from ahe-evo-run/install_nexau_evo.sh.j2.
+AHE_SDK_CONSTRAINTS = ["openai<3", "anthropic<1"]
 
 
 def _mh_drop_dead_tb_pin(pyproject: Path) -> None:
@@ -800,6 +806,10 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
                     if src_sub.is_dir() and not dst_sub.exists():
                         print(f"[offline] Staging {sub_nm} -> {dst_sub}")
                         shutil.copytree(src_sub, dst_sub)
+                # The container install template has no local state: refresh it so a reused work dir gets new pins.
+                tpl = bundle / "ahe_local_docker" / "ahe-evo-run" / "install_nexau_evo.sh.j2"
+                if tpl.is_file() and (repos_dir / "ahe-evo-run").is_dir():
+                    shutil.copy2(tpl, repos_dir / "ahe-evo-run" / tpl.name)
             evo_dir = repos_dir / "ahe-evo-run"
             if evo_dir.is_dir():
                 py = ensure_venv(evo_dir / ".venv")
@@ -835,7 +845,7 @@ yaml.safe_dump(y, open(p, 'w'), sort_keys=False, allow_unicode=True)
                 if c_txt.is_file():
                     install_pkgs = ["-c", str(c_txt), *install_pkgs]
                 kit_c = evo_dir / "kit-constraints.txt"
-                kit_c.write_text("".join(f"{ln}\n" for ln in AHE_KIT_CONSTRAINTS))
+                kit_c.write_text("".join(f"{ln}\n" for ln in AHE_KIT_CONSTRAINTS + AHE_SDK_CONSTRAINTS))
                 install_pkgs = ["-c", str(kit_c), *install_pkgs]
                 run_cmd(_pip_cmd(py, install_pkgs, bundle), cwd=evo_dir)
             else:
@@ -1319,13 +1329,47 @@ def pluginrsi_planned_rollouts(d: dict[str, Any], n_selection: int, n_heldout: i
     return n_selection + int(se["iterations"]) * (local + int(se["recomposition_offspring"]) * n_selection) + ho_cands * n_heldout
 
 
+PLUGINRSI_HARBOR_DIR = BIN_DIR / "pluginrsi_harbor"
+PLUGINRSI_DOCKER_ENV = "pluginrsi_docker_env:PerTrialDockerEnvironment"
+
+
+def pluginrsi_compose_project(trial_dir: Path) -> str:
+    """Compose project of one PluginRSI attempt under PerTrialDockerEnvironment (bin/pluginrsi_harbor): harbor's
+    session id for trial_name "trial" ("trial__env") plus a digest of the resolved trial dir. Same rule as the
+    adapter; selftest checks that they agree."""
+    return "trial__env-" + hashlib.sha1(str(trial_dir.resolve()).encode()).hexdigest()[:12]
+
+
+def pluginrsi_cleanup_compose_projects(eval_roots: list[Path]) -> int:
+    """Remove the containers (and default networks) of this run's PluginRSI attempts that are still there.
+
+    PluginRSI SIGKILLs a worker that overruns its phase limits (search/proposer.py:48-67), so harbor's
+    `docker compose down` never runs for it. With one compose project per trial nothing else removes those
+    containers. Only projects computed from this run's attempt dirs (`<eval root>/*/tasks/*/attempt_*/harbor/trial`)
+    are touched. Returns the number of containers removed."""
+    want = {pluginrsi_compose_project(t) for root in eval_roots for t in root.glob("*/tasks/*/attempt_*/harbor/trial")}
+    if not want or not shutil.which("docker"):
+        return 0
+    _, out = run_cmd(["docker", "ps", "-a", "--filter", "label=com.docker.compose.project",
+                      "--format", '{{.ID}} {{.Label "com.docker.compose.project"}}'], check=False, capture_output=True)
+    hits = [ln.split() for ln in out.splitlines() if len(ln.split()) == 2 and ln.split()[1] in want]
+    if not hits:
+        return 0
+    run_cmd(["docker", "rm", "-f", *[h[0] for h in hits]], check=False, capture_output=True)
+    projects = sorted({h[1] for h in hits})
+    for proj in projects:
+        run_cmd(["docker", "network", "rm", f"{proj}_default"], check=False, capture_output=True)
+    print(f"[pluginrsi] removed {len(hits)} leftover container(s) of {len(projects)} killed attempt(s)")
+    return len(hits)
+
+
 def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     """Apply the kit's overrides to the upstream configs/terminal_bench.yaml dict, in place (decision D1, 2026-12-12).
 
     Search settings stay upstream (feedback_batch_size 20, local_failure_tasks 10, offspring_per_phase 8,
     recomposition_offspring 1, parallel_heldout true, proposer concurrency 20 and reasoning_effort xhigh) except:
     iterations = p["iters"] (user: 20, upstream 15); task files = the aligned 57 train rows (k=1) and the 30 held-out
-    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; docker environment; models.
+    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; local Docker with a per-trial compose project; models.
     max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
     errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
     Smoke tests with fewer train rows than feedback_batch_size (S2): upstream refuses such a config
@@ -1355,7 +1399,13 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     ev["heldout_tasks"] = p["heldout_jsonl"]
     ev["concurrency"] = int(p["concurrency"])
     bo = ev.setdefault("benchmark_options", {})
-    bo["environment"] = {"type": "docker"}
+    # Local Docker with one compose project per trial. PluginRSI names every Harbor trial "trial"
+    # (evaluation/benchmarks/terminal_bench.py), so with type: docker all concurrent attempts share the compose
+    # project "trial__env" and remove each other's containers (smoke 4). Upstream's custom-environment knob
+    # (environment.import_path + benchmark_options.module_paths, reference.md) selects a DockerEnvironment subclass
+    # that only adds a per-trial suffix to the project name; PluginRSI and Harbor code stay unchanged.
+    bo["environment"] = {"import_path": PLUGINRSI_DOCKER_ENV}
+    bo["module_paths"] = [*(bo.get("module_paths") or []), str(PLUGINRSI_HARBOR_DIR)]
     # Upstream ships worker_python: '' and its runner uses options.get("worker_python", sys.executable), so ''
     # reaches subprocess (PermissionError). Empty means "the launcher's interpreter" (upstream reference.md), which
     # is the PluginRSI venv python. Keep the venv path as is (experiment.py must not resolve the symlink).
@@ -1466,6 +1516,11 @@ print(f"[pluginrsi] planned rollouts {{planned}}, max_task_rollouts {{d['search'
         )
     except Exception as err:
         _try_collect_partial("pluginrsi", prepared_dir, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
+    finally:
+        try:
+            pluginrsi_cleanup_compose_projects(sorted(pr.glob(f".work/*/{run_id}/run/evaluations")))
+        except Exception as exc:  # cleanup must never hide the run's own result or error
+            print(f"[pluginrsi][warn] leftover container cleanup failed: {type(exc).__name__}: {exc}")
     return _collect_snapshot("pluginrsi", prepared_dir, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
 
 
