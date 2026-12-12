@@ -324,6 +324,23 @@ def main() -> int:
         mrsi_tr_ids = [r["name"] for r in json.loads((views["modularrsi_support_dir"] / "manifest.json").read_text())["tasks"]]
         assert sorted(set(pr_tr_base)) == sorted(views["train_ids"]) and views["train_ids"] == mrsi_tr_ids, "aligned TB2.1 train task IDs diverged across frameworks!"
 
+        # T1: dead terminal-bench git pin dropped from a copy of the real upstream pyproject.toml; the empty
+        # [tool.uv.sources] table left behind is still valid TOML
+        import tomllib
+        mh_pp_up = runner.KIT_DIR / "offline_bundle" / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2" / "pyproject.toml"
+        mh_pp = tmp / "mh_pyproject" / "pyproject.toml"
+        mh_pp.parent.mkdir()
+        shutil.copy2(mh_pp_up, mh_pp)
+        assert runner.MH_DEAD_TB_PIN in mh_pp.read_text()
+        runner._mh_drop_dead_tb_pin(mh_pp)
+        mh_pp_toml = tomllib.loads(mh_pp.read_text())
+        assert runner.MH_DEAD_TB_PIN not in mh_pp.read_text() and mh_pp_toml["tool"]["uv"]["sources"] == {}, mh_pp_toml
+        assert "terminal-bench==0.2.18" in mh_pp_toml["project"]["dependencies"]
+        assert tomllib.loads(mh_pp_up.read_text())["tool"]["uv"]["sources"]["terminal-bench"]["rev"] == runner.MH_DEAD_TB_PIN
+        before_txt = mh_pp.read_text()
+        runner._mh_drop_dead_tb_pin(mh_pp)
+        assert mh_pp.read_text() == before_txt  # idempotent
+
         mh_tb_patch_dir = tmp / "mh_tb_patch"
         (mh_tb_patch_dir / "scripts").mkdir(parents=True)
         (mh_tb_patch_dir / "meta_harness.py").write_text(
