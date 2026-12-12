@@ -157,6 +157,13 @@ def main() -> int:
                 raise AssertionError("ensure_venv must fail when pip is missing and uv is absent")
             except RuntimeError as e:
                 assert "python3-venv" in str(e)
+            # V1: `python -m venv` fails (rc 1) and uv is missing: the error gives the rc and both fixes
+            runner.run_cmd = lambda cmd, *a, **kw: 1
+            try:
+                runner.ensure_venv(tmp / "venv_rc_fail")
+                raise AssertionError("ensure_venv must fail when venv fails and uv is absent")
+            except RuntimeError as e:
+                assert "rc=1" in str(e) and "python3-venv" in str(e) and "install uv" in str(e), str(e)
         finally:
             runner.run_cmd, runner.shutil.which = real_run, real_which
 

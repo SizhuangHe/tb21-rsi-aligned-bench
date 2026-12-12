@@ -377,13 +377,16 @@ def ensure_venv(venv_dir: Path) -> Path:
     """Create the venv with `python -m venv`. Debian/Ubuntu without the python3-venv package leave a venv
     with no pip; then fall back to `uv venv --seed` (same interpreter), which also repairs such a venv."""
     py = venv_dir / "bin" / "python"
+    venv_rc: int | None = None
     if not py.exists():
-        run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False)
+        venv_rc = run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False)
     if not (venv_dir / "bin" / "pip").exists():
         uv = shutil.which("uv")
         if not uv:
-            raise RuntimeError(f"`{sys.executable} -m venv` gave no pip in {venv_dir} and `uv` is not installed. "
-                               "Install the python3-venv package (Debian/Ubuntu) or uv.")
+            rc_note = f"rc={venv_rc}" if venv_rc is not None else "not run again: the venv dir already has bin/python"
+            raise RuntimeError(f"`{sys.executable} -m venv {venv_dir}` ({rc_note}) gave no pip, and `uv` is not installed. "
+                               "Fix one of: install the python3-venv package (Debian/Ubuntu: sudo apt install python3-venv), "
+                               "or install uv (https://docs.astral.sh/uv/); then run the download again.")
         print(f"[venv] `python -m venv` gave no pip (python3-venv missing?); using `uv venv --seed` for {venv_dir}")
         run_cmd([uv, "venv", "--seed", "--allow-existing", "--python", sys.executable, str(venv_dir)])
     return py
