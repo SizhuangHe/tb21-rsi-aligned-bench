@@ -1,4 +1,4 @@
-# Mai RSI Bloat Kit v5 — Agent-Harness 长程逐轮膨胀观测包（25–30 轮聚焦版）
+# Mai RSI Bloat Kit v5 — Agent-Harness 长程逐轮膨胀观测包（20 轮版）
 
 给 Mai 使用的实验工具包：用自己的 **Gemini 4 + Claude 5** API Key（或内部 OpenAI/Anthropic 兼容网关），围绕 **演化 Agent Harness 的 4 个核心开源框架**做长程运行，按轮采集代码体积、增删行数、得分与日志内的 token/费用字段，并生成**适合手机拍屏幕的汇总页与 CRC32 校验二维码卡片**。
 
@@ -7,20 +7,27 @@
 | ID | 开源仓库与来源 | 需 Docker? | 前置依赖与模型归属 | 逐轮采集项 |
 |---|---|---|---|---|
 | `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + `uv`（必需）+ 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期对 `baseline_kira` 与最佳演化候选（按 `frontier_val.json` 的 `_best` 在 `evolution_summary.jsonl` 查 `import_path`）各离线评 30×3 held-out；没有演化候选时只评 baseline | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`work/mh_heldout/<run>/heldout_summary.json`、`agents/*.py` LOC |
-| `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；固定使用 `configs/terminal_bench.yaml`，按 `k=2`/`k=3` 展开为 `114` train / `90` held-out 行，保留论文原版 `offspring_per_phase=8`、`recomposition_offspring=1`、`feedback_batch_size=40`（20 题×k=2） | `iterations/iter_*` (`beam`/`slots`) 选中候选及其 `harness.yaml` 显式引用插件 LOC、`iteration_usage.json` token、selection/heldout 得分 |
-| `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`（20 反思/槽位 → `4` epochs） | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
+| `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；固定使用 `configs/terminal_bench.yaml`，按 `k=2`/`k=3` 展开为 `114` train / `90` held-out 行，保留上游 `offspring_per_phase=8`、`recomposition_offspring=1`；`feedback_batch_size=40`（上游为 20）：每个分支从 114 个展开行里按行抽 40 行，同一道题可能出现 0、1 或 2 次，所以一个 batch 一般不是「20 题×2」 | `iterations/iter_*` (`beam`/`slots`) 选中候选及其 `harness.yaml` 显式引用插件 LOC、`iteration_usage.json` token、selection/heldout 得分 |
+| `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`；`EPOCHS=ceil(20×10/57)=4`，每个槽位跑 57×4=228 题次，约 22–23 次反思（最多 22 个满 10 题的窗口 + 1 次尾部反思；反思比求解慢时会更少），不是 20 次 | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
 | `ahe` | `china-qijizhifeng/agentic-harness-engineering` (`arXiv:2604.25850`) | **是** | Docker（通过本地 `ahe-evo-run` Harbor+`bwrap` 适配器）+ OpenAI-compat；指向同一批 `M` 题 `tasks-search/`、`ITERATIONS=R`、`K=K`，循环结束后对 30 道 held-out 执行 `POSTEVAL=heldout` | 逐轮 `experiment/runs/iteration_NNN/input/workspace`（含 7 类 NexAU 组件）与最终 `experiment/workspace` LOC、`iteration_scores.yaml` 搜索分、`heldout/` 留出分与 trial token/费用 |
 
-> **统一数据切分（TB2.1-only）**：4 个框架共享工具包根目录下的 `tb21_split.json`（57 train / 30 held-out，0 重叠，与 `Harmony RSI` 同源）。运行时由 `build_aligned_tb21_views` 生成完全一致的 `M` 题训练集视图与 30 题离线留出视图。此前 7 个扩展对照框架与 `hyperagents` 均已移除（旧版备份在 Mac mini `_snapshots/mai-rsi-bloat-kit-v5-11fw/`）。
+> **统一数据切分（TB2.1-only）**：4 个框架共享工具包根目录下的 `tb21_split.json`（57 train / 30 held-out，0 重叠）。来源：`pluginrsi-pi` 的 `experiments/full.json`，即 PluginRSI 上游 59/30 划分去掉 2 道 qemu 题（`qemu-alpine-ssh`、`qemu-startup`）；它不是本项目早先 RSI 实验用的 16 题 held-out。运行时由 `build_aligned_tb21_views` 生成完全一致的 `M` 题训练集视图与 30 题离线留出视图。此前 7 个扩展对照框架与 `hyperagents` 均已移除（旧版备份在 Mac mini `_snapshots/mai-rsi-bloat-kit-v5-11fw/`）。
 
 ## 二、网络依赖、安全隔离与费用控制（务必先读）
 
-1. **外网依赖与离线交付（若公司网络无法访问 GitHub/HF/Docker Hub）**：
-   - 在线模式下需要访问：`github.com`（4 个框架仓库与 NexAU）、`pypi.org`、`huggingface.co`（PluginRSI `qa_transfer` 与 ModularRSI 题目子集）、`registry-1.docker.io`（TB2.1 `alexgshaw/*` 题目镜像）、`npmjs.org`（`claude` CLI）。
+1. **外网依赖**：
+   - 本仓库自带 `offline_bundle/`：`repos/`（meta-harness、pluginrsi、modularrsi、ahe、nexau 的源码目录）、`ahe_local_docker/`（ahe-evo-run、ahe-run、harbor-ljh、common）、`tb21-tasks/`（87 道题）。`./rsi_kit.sh download` 从这里复制源码，不从 GitHub clone 这 5 个仓库（`_clone_or_extract_repo` 也认 `repos/<fw>.bundle` 和 `repos/<fw>.tar.gz`）。没有 `wheels/` 目录；若放入 `offline_bundle/wheels/`，pip 会改用 `--no-index --find-links`（`_pip_cmd`）。
+   - 默认 Meta-Harness proposer 是 `litellm`，不需要 Node.js / npm / `claude` CLI；TB2.1 路径不从 `huggingface.co` 下载任何东西。
+   - 仍需要的网络访问：
+     - `pypi.org`：`./rsi_kit.sh download` 里的 `pip install`（pluginrsi、modularrsi、ahe-evo-run 的依赖、harbor-ljh、nexau；`bin/runner.py` `download_frameworks`、`_pip_cmd`）。
+     - `github.com`（Meta-Harness 安装时）：有 `uv` 时 `uv sync` 按 `reference_examples/terminal_bench_2/pyproject.toml:17` 的 `[tool.uv.sources]` 从 GitHub 拉 `terminal-bench`（仓库里没有 `uv.lock`）。
+     - Docker Hub（`registry-1.docker.io`）：87 道题的 `task.toml` 全部用 `alexgshaw/*` 镜像。
+     - 题目容器内（验证阶段）：80/87 道题的 `tests/test.sh` 会 `apt-get` 装包，并从 `astral.sh` 下载 uv（如 `adaptive-rejection-sampler/tests/test.sh`）。
+     - 题目容器内（AHE 安装 agent）：`offline_bundle/ahe_local_docker/ahe-evo-run/install_nexau_evo.sh.j2` 在每个容器里 `apt-get`（缺工具时，第 15 行）、`curl https://astral.sh/uv/install.sh`（第 24 行），再从 `github.com` 安装 NexAU-harbor 和 nexau（第 36–37 行）。
+     - 模型 API：`generativelanguage.googleapis.com`、`api.anthropic.com`（`bin/runner.py` `GEMINI_OPENAI_BASE`、`ANTHROPIC_OPENAI_BASE`，`check_env` 查模型列表），或你设置的网关。
    - 若使用内网网关调模型，在 `config.env` 设置 `USE_CUSTOM_GATEWAY=1`、`CUSTOM_BASE_URL`、`CUSTOM_API_KEY`（以及可选 `CUSTOM_ANTHROPIC_BASE_URL`）。
-   - 若需要离线运行，可在 `OFFLINE_BUNDLE_DIR`（默认 `./offline_bundle`）放置提前打包好的 `repos/*.bundle`、`wheels/` 与 `datasets/`，`./rsi_kit.sh download` 会优先从本地离线包加载。
 2. **模型生成代码的隔离风险**：
-   - `meta-harness` 上游以 `claude --dangerously-skip-permissions` 运行提案并直接在宿主机执行生成的 `agents/*.py`；
+   - `meta-harness` 默认用 `litellm` proposer（`bin/mh_litellm_proposer.py`）：文件工具限制在 `terminal_bench_2` 工作区内，`run_bash` 在宿主机执行 `bash -lc`，不限制路径和网络；生成的 `agents/*.py` 也在宿主机被导入执行。切到 `claude_cli` 时上游以 `claude --dangerously-skip-permissions` 运行提案；
    - `ahe` 上游默认在宿主机 shell 运行 evolve agent（使用 `ahe-evo-run` 时默认以 `AGENT_SANDBOX=bwrap` 隔离，但请仍保持最小权限）。
    - `meta-harness` 的 3 个模型共用一个 `terminal_bench_2` 工作区。每个模型开跑前，其他 run 的 `logs/<run>/`、`jobs/<run>/` 和非 baseline 的 `agents/*` 会被移到（不删除）`work/mh_archive/<run>/`；held-out 的 jobs 与 `heldout_summary.json` 写在工作区之外的 `work/mh_heldout/<run>/`。proposer 的文件工具读不到这两处（`run_bash` 不受此限）。
    - **强烈建议在独立 VM 或无敏感权限的专用账号下运行，不要在存放敏感凭据的主工作环境下直接运行。**
@@ -44,12 +51,12 @@
    ```bash
    ./START.sh
    ```
-2. **先做连通性检查与 3 轮冒烟测试，再跑 25 轮长程**：
+2. **先做连通性检查与 3 轮冒烟测试，再跑 20 轮长程**：
    ```bash
    ./rsi_kit.sh check
    ./rsi_kit.sh download
    ./rsi_kit.sh run --iters 3 meta-harness   # 先测单轮费用与耗时
-   ./rsi_kit.sh run                          # 全量 25 轮（支持 --skip-done 断点续跑）
+   ./rsi_kit.sh run                          # 全量 20 轮（支持 --skip-done 断点续跑）
    ```
    若任意目录中途中断，也可用 `scan` 手动补采并更新报告：
    ```bash

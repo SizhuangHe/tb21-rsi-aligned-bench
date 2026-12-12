@@ -12,7 +12,7 @@ Runs four harness self-improvement methods on Terminal-Bench 2.1 (TB2.1) under o
 | Meta-Harness proposer | pure-Python litellm tool loop (`bin/mh_litellm_proposer.py`) instead of `claude -p` |
 | PluginRSI / ModularRSI search settings | each paper's own setup |
 
-Everything needed to start without GitHub is in this repo. Still needed from the network at run time: Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub), Python packages (PyPI, unless a `offline_bundle/wheels/` dir is added), and the model APIs.
+The upstream sources and the TB2.1 tasks are in this repo, so `download` does not clone them from GitHub. Still needed from the network: Python packages (PyPI, unless an `offline_bundle/wheels/` dir is added); GitHub for the Meta-Harness `uv sync` (terminal-bench git source) and for the AHE agent install inside each task container; Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub); apt and the astral.sh uv installer inside the task containers during tests (80 of 87 tasks); and the model APIs. Details with file references: README.txt section 2.
 
 ## Layout
 

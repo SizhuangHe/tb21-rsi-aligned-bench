@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download, configure, run, and snapshot 11 popular open-source RSI frameworks across Gemini 4 & Claude 5 models."""
+"""Download, configure, run, and snapshot 4 harness self-improvement methods on TB2.1 across Gemini 4 & Claude 5 models."""
 from __future__ import annotations
 
 import argparse
@@ -450,7 +450,7 @@ def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
             ok = False
 
     bundle = offline_bundle_dir(cfg)
-    print(f"  Offline   : {'FOUND -> ' + str(bundle) if bundle else 'not present (will use GitHub/PyPI/HF unless offline_bundle/ is supplied)'}")
+    print(f"  Offline   : {'FOUND -> ' + str(bundle) if bundle else 'not present (will clone the repos from GitHub unless offline_bundle/ is supplied)'}")
 
     # Live model discovery & reachability check (fails check if a required API endpoint is unreachable)
     if has_g and not custom_gateway_active(cfg):
@@ -1317,7 +1317,7 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     skip_done = cfg.get("SKIP_DONE", "") == "1"
     conc = min(int(cfg.get("CONCURRENCY", "6")), 4)
     attempts = views["k_search"]
-    # Paper setup: REFLECT_EVERY=10 across all 5 slots (on 57 tasks, 20 reflections => ceil(20*10/57)=4 epochs/slot)
+    # REFLECT_EVERY=10 across all 5 slots. On 57 tasks: ceil(20*10/57)=4 epochs = 228 tasks/slot, about 22-23 reflections/slot
     reflect_every = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
     max_tasks = m_train
     epochs = max(1, math.ceil(iters * reflect_every / max(max_tasks, 1)))
