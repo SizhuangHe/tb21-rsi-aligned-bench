@@ -563,6 +563,7 @@ def build_aligned_tb21_views(
     k_heldout: int = 3,
     split_path: Path = DEFAULT_SPLIT_PATH,
     h_tasks: int = 0,
+    train_pick: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Materialize strictly aligned TB2.1 train/held-out views for all 4 frameworks (zero held-out leakage).
 
@@ -574,6 +575,8 @@ def build_aligned_tb21_views(
     `k_heldout` copies (`<id>__r1..rK`, same `task_path`; the PluginRSI runner evaluates 1 rollout per row id).
     `k_search` still applies to Meta-Harness, AHE and ModularRSI.
     `h_tasks` (ALIGNED_HELDOUT_TASKS, smoke tests only): keep the first `h_tasks` held-out ids (0 = all 30).
+    `train_pick` (ALIGNED_TRAIN_IDS, smoke tests only): use exactly these train ids (in split order) instead of the
+    first `m_tasks`, e.g. tasks the solver fails so the improvement step runs. Every id must be a train id.
     """
     tb_root = tb21_tasks_dir.expanduser().resolve()
     if not tb_root.is_dir():
@@ -588,7 +591,14 @@ def build_aligned_tb21_views(
     if set(all_train) & set(heldout_ids):
         raise ValueError("tb21_split.json has overlap between train and heldout!")
 
-    train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
+    if train_pick:
+        bad = [t for t in train_pick if t not in all_train]
+        if bad:
+            raise ValueError(f"ALIGNED_TRAIN_IDS must be train ids of {split_path.name}; not train: {bad}"
+                             + (" (held-out ids)" if set(bad) <= set(heldout_ids) else ""))
+        train_ids = [t for t in all_train if t in set(train_pick)]
+    else:
+        train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
     if 0 < h_tasks < len(heldout_ids):
         heldout_ids = heldout_ids[:h_tasks]
     for tid in train_ids + heldout_ids:
@@ -599,7 +609,8 @@ def build_aligned_tb21_views(
     k_s = max(1, int(k_search))
     k_h = max(1, int(k_heldout))
     h_sfx = f"_h{len(heldout_ids)}" if len(heldout_ids) < len(split["heldout"]) else ""
-    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}{h_sfx}"
+    p_sfx = f"_p{hashlib.sha1(','.join(train_ids).encode()).hexdigest()[:8]}" if train_pick else ""
+    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}{h_sfx}{p_sfx}"
     train_sym = view_root / "train_tasks"
     held_sym = view_root / "heldout_tasks"
     mrsi_dir = view_root / "modularrsi_support"
@@ -648,6 +659,7 @@ def build_aligned_tb21_views(
         "pluginrsi_heldout_rows": len(pr_held_lines),
         "train_ids": train_ids,
         "heldout_ids": heldout_ids,
+        "train_pick": list(train_pick),
     }, indent=2) + "\n")
     return {
         "view_root": view_root,
@@ -684,7 +696,13 @@ def _resolve_tb21_views(cfg: dict[str, str], wr: Path) -> dict[str, Any]:
     k_s = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
     k_h = int(cfg.get("HELDOUT_TRIALS", "3") or "3")
     h_tasks = int(cfg.get("ALIGNED_HELDOUT_TASKS", "0") or "0")
-    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h, h_tasks=h_tasks)
+    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h, h_tasks=h_tasks,
+                                    train_pick=aligned_train_pick(cfg))
+
+
+def aligned_train_pick(cfg: dict[str, str]) -> tuple[str, ...]:
+    """ALIGNED_TRAIN_IDS (smoke tests only): comma-separated train ids; overrides ALIGNED_TRAIN_TASKS."""
+    return tuple(dict.fromkeys(t.strip() for t in cfg.get("ALIGNED_TRAIN_IDS", "").split(",") if t.strip()))
 
 
 def _pip_cmd(py: Path, args: list[str], bundle: Path | None) -> list[str]:
@@ -2189,7 +2207,7 @@ def main() -> int:
             f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
         )
         if "modularrsi" in targets:
-            m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
+            m_tasks = len(aligned_train_pick(cfg)) or int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
             k_att = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
             ref_ev = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
             ep = max(1, math.ceil(iters * ref_ev / max(m_tasks, 1)))

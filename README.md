@@ -17,7 +17,7 @@ Runs four harness self-improvement methods on Terminal-Bench 2.1 (TB2.1) under o
 
 Every round is evaluated on the 30 held-out tasks x 3 attempts. The score is the quality of that round's harness, not the best so far.
 
-For smoke tests only, `ALIGNED_HELDOUT_TASKS=N` evaluates the first N of the 30 held-out tasks for all 4 methods (default 0 = all 30; START.sh preset 3 uses 3).
+For smoke tests only, `ALIGNED_HELDOUT_TASKS=N` evaluates the first N of the 30 held-out tasks for all 4 methods (default 0 = all 30; START.sh preset 3 uses 3). `ALIGNED_TRAIN_IDS=a,b,c` (smoke tests only) uses exactly these train tasks instead of the first `ALIGNED_TRAIN_TASKS`, for example tasks the solver fails, so ModularRSI reflects and AHE evolves.
 
 | Method | Round 0 | Round r | When |
 |---|---|---|---|

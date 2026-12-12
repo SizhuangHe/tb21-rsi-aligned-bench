@@ -400,6 +400,23 @@ def main() -> int:
             assert runner.pluginrsi_cleanup_compose_projects([tmp / "prsi_cleanup_none"]) == 0 and not seen_cmds
         finally:
             runner.run_cmd, runner.shutil.which = real_run, real_which
+        # ALIGNED_TRAIN_IDS (smoke): exactly the picked train ids, split order, own view dir; non-train ids refused
+        tr_all = split_data["train"]
+        assert runner.aligned_train_pick({"ALIGNED_TRAIN_IDS": f" {tr_all[6]}, {tr_all[4]},{tr_all[6]} "}) == (tr_all[6], tr_all[4])
+        assert runner.aligned_train_pick({}) == ()
+        pv = runner.build_aligned_tb21_views(tmp / "work_pick", tb_mock, m_tasks=2, k_search=1, k_heldout=1, h_tasks=2,
+                                             train_pick=(tr_all[6], tr_all[4]))
+        assert pv["train_ids"] == [tr_all[4], tr_all[6]] and pv["m_train"] == 2 and pv["n_heldout"] == 2
+        assert sorted(q.name for q in pv["train_tasks_dir"].iterdir()) == sorted([tr_all[4], tr_all[6]])
+        assert [r["name"] for r in json.loads((pv["modularrsi_support_dir"] / "manifest.json").read_text())["tasks"]] == [tr_all[4], tr_all[6]]
+        first2 = runner.build_aligned_tb21_views(tmp / "work_pick", tb_mock, m_tasks=2, k_search=1, k_heldout=1, h_tasks=2)
+        assert first2["view_root"] != pv["view_root"] and first2["train_ids"] == tr_all[:2]
+        for bad_pick in ((split_data["heldout"][0],), ("no-such-task",)):
+            try:
+                runner.build_aligned_tb21_views(tmp / "work_pick", tb_mock, m_tasks=2, train_pick=bad_pick)
+                raise AssertionError(f"ALIGNED_TRAIN_IDS {bad_pick} must be refused")
+            except ValueError as exc:
+                assert "not train" in str(exc)
         assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
         assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
         assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])
