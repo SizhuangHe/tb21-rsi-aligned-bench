@@ -6,12 +6,30 @@
 
 | ID | 开源仓库与来源 | 需 Docker? | 前置依赖与模型归属 | 逐轮采集项 |
 |---|---|---|---|---|
-| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + `uv`（必需）+ 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，末期对 `baseline_kira` 与最佳演化候选（按 `frontier_val.json` 的 `_best` 在 `evolution_summary.jsonl` 查 `import_path`；`_best` 是 baseline 时取 `avg_pass_rate` 最高的演化候选，上游此时不评演化候选）各离线评 30×3 held-out；没有演化候选时只评 baseline | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`work/mh_heldout/<run>/heldout_summary.json`、`agents/*.py` LOC |
-| `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；固定使用 `configs/terminal_bench.yaml`，按 `k=2`/`k=3` 展开为 `114` train / `90` held-out 行，保留上游 `offspring_per_phase=8`、`recomposition_offspring=1`；`feedback_batch_size=40`（上游为 20）：每个分支从 114 个展开行里按行抽 40 行，同一道题可能出现 0、1 或 2 次，所以一个 batch 一般不是「20 题×2」 | `iterations/iter_*` (`beam`/`slots`) 选中候选及其 `harness.yaml` 显式引用插件 LOC、`iteration_usage.json` token、selection/heldout 得分 |
-| `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`；`EPOCHS=ceil(20×10/57)=4`，每个槽位跑 57×4=228 题次，约 22–23 次反思（最多 22 个满 10 题的窗口 + 1 次尾部反思；反思比求解慢时会更少），不是 20 次 | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
-| `ahe` | `china-qijizhifeng/agentic-harness-engineering` (`arXiv:2604.25850`) | **是** | Docker（通过本地 `ahe-evo-run` Harbor+`bwrap` 适配器）+ OpenAI-compat；指向同一批 `M` 题 `tasks-search/`、`ITERATIONS=R`、`K=K`，循环结束后对 30 道 held-out 执行 `POSTEVAL=heldout` | 逐轮 `experiment/runs/iteration_NNN/input/workspace`（含 7 类 NexAU 组件）与最终 `experiment/workspace` LOC、`iteration_scores.yaml` 搜索分、`heldout/` 留出分与 trial token/费用 |
+| `meta-harness` | `stanford-iris-lab/meta-harness` (COLM 2026) | **是** | Docker + `uv`（必需）+ 纯 Python `litellm` proposer（默认 `META_HARNESS_PROPOSER_BACKEND=litellm`，免装 Node.js / `claude` CLI，Claude 5 与 Gemini 4 100% 对称；可切 `claude_cli`）；固定使用 `reference_examples/terminal_bench_2` 指向同一批 `57` 道 TB2.1 train 题，搜索结束后，对 `baseline_kira`（第 0 轮）和每一轮在 train 上评过的全部新候选（`evolution_summary.jsonl` 里 `per_task` 非空的行）各评 30×3 held-out，候选比当前最好的差也评；结果写在 tb2 工作区之外的 `work/mh_heldout/<run>/` | `logs/<run>/evolution_summary.jsonl` (`avg_pass_rate` / `rollout_metrics`)、`claude_sessions/iter*.json` proposer token、`work/mh_heldout/<run>/heldout_summary.json`、`agents/*.py` LOC |
+| `pluginrsi` | `syr-cn/PluginRSI` (`arXiv:2609.32423`) | **是** | Docker + OpenAI-compat；使用上游 `configs/terminal_bench.yaml` 的设置：57 道 train 题各 1 行（k=1），30 道 held-out 题各 3 行（`<id>__r1..r3`，共 90 行）；`feedback_batch_size=20`、`local_failure_tasks=10`、`offspring_per_phase=8`、`recomposition_offspring=1`、`parallel_heldout=true`（seed 和每轮的 recomposition 候选都评 held-out）、proposer 并发 20、`reasoning_effort=xhigh`。改动只有：`iterations=20`（上游 15）、评测并发 = `CONCURRENCY` | 第 N 轮 = `iterations/iter_N/harness_recomposition.json` 的新候选（不是当前最好的 `beam[0]`）及其 `harness.yaml` 显式引用插件 LOC；selection 分；held-out 分来自 `state.json` 的 `final:heldout:<cid>` → `evaluations/<eid>/evaluation.json`；`iteration_usage.json` token |
+| `modularrsi` | `IQuestLab/ModularRSI` (`arXiv:2609.14857`) | **是** | Docker + OpenAI-compat；使用同一批 `57` 道 TB2.1 train 题（零 HF 下载），保留论文原版全部 5 个槽位（`MODULARRSI_MODULE=all`）与 `REFLECT_EVERY=10`、`ATTEMPTS=2`、`SANITY_SOURCE=batch`；`EPOCHS=ceil(20×10/57)=4`，每个槽位跑 57×4=228 题次，约 22–23 次反思（最多 22 个满 10 题的窗口 + 1 次尾部反思；反思比求解慢时会更少），不是 20 次。所有槽位跑完后评 held-out：第 r 轮 = 5 个槽位各自第 r 次反思后的库合并（r=0 是共同的 `gen_0`），r=0..20，某槽位超过 20 次反思时再加一个 `final`；与上一轮完全相同的库沿用上一轮的结果 | 并列输出三口径：全库 `loc_total`、`status=active` 子集 `status_active_loc`、以及 `<modules_root>/active_bundle.json`（或按 `archive.json` 非 excluded 最新槽位）`active_bundle_loc`；从 `progress.json` 按 `gen_used` 聚合 `reward` 与嵌套 `summary` token |
+| `ahe` | `china-qijizhifeng/agentic-harness-engineering` (`arXiv:2604.25850`) | **是** | Docker（通过本地 `ahe-evo-run` Harbor+`bwrap` 适配器）+ OpenAI-compat；指向同一批 `M` 题 `tasks-search/`、`ITERATIONS=R`、`K=K`，循环结束后对 30 道 held-out 执行 `POSTEVAL=heldout`：第 r 轮 = `iteration_{r+1}` 开始前的 workspace 快照，`final` = 最后一轮之后的 workspace | 逐轮 `experiment/runs/iteration_NNN/input/workspace`（含 7 类 NexAU 组件）与最终 `experiment/workspace` LOC、`iteration_scores.yaml` 搜索分、`heldout/` 留出分与 trial token/费用 |
 
 > **统一数据切分（TB2.1-only）**：4 个框架共享工具包根目录下的 `tb21_split.json`（57 train / 30 held-out，0 重叠）。来源：`pluginrsi-pi` 的 `experiments/full.json`，即 PluginRSI 上游 59/30 划分去掉 2 道 qemu 题（`qemu-alpine-ssh`、`qemu-startup`）；它不是本项目早先 RSI 实验用的 16 题 held-out。运行时由 `build_aligned_tb21_views` 生成完全一致的 `M` 题训练集视图与 30 题离线留出视图。此前 7 个扩展对照框架与 `hyperagents` 均已移除（旧版备份在 Mac mini `_snapshots/mai-rsi-bloat-kit-v5-11fw/`）。
+
+## 一点五、逐轮 held-out 与累计计算量（2026-12-12 定）
+
+- 4 个方法每一轮都在 30 道 held-out 题上各跑 3 次，记录这一轮 harness 本身的分数，不是「到目前为止最好的」。第 0 轮：Meta-Harness 是 `baseline_kira`，PluginRSI 是 seed `c000000`，AHE 是 `iteration_001`，ModularRSI 是 `gen_0`。
+- `rounds.json` 每行另有 `cum_search_trials`、`cum_search_tokens`、`cum_search_cost_usd`：到第 r 轮搜索迭代结束为止的全部搜索工作量（不含 held-out），可以按计算量画曲线。`cum_search_missing` 列出该方法没有记录的部分（如 PluginRSI 不记美元费用、ModularRSI 的 composer 调用不记 token），这时 token 和费用是下限。ModularRSI 第 r 轮 = 5 个槽位各自到第 r 次反思为止的工作量之和。
+- ModularRSI 有两点暂用默认值，等你定：`MODULARRSI_COUNT_UNTRIGGERED=0`（一个窗口里所有试验都通过时，上游跳过反思，这种窗口不算一次反思）；`MODULARRSI_HELDOUT_ARCHIVE=promotion`（composer 可选的变体状态取当前 gen 被晋升那次反思之后的 `archive.json`；改成 `reflection` 则取第 r 次反思之后的，没有晋升的回滚也算变化）。运行中一个旁路进程在每次反思后复制 `archive.json` 到 `work/modularrsi_watch/<run>/`，两种取法都能事后重算。
+
+每个模型（每个方法各跑一次）的试验数：
+
+| 方法 | 搜索试验数 | held-out 试验数 |
+|---|---|---|
+| Meta-Harness | 2 个 baseline×57×2 + 20×c×57×2 = 2508（c = 每轮候选数，上游 skill 要求 1） | (1+20c)×30×3 = 1890（c=1） |
+| PluginRSI | 上游计划上限 57 + 20×(8×20 + 1×57) = 4397 | (1+20)×90 = 1890（被拒、没评 selection 的候选没有 held-out） |
+| AHE | 20×57×2 = 2280 | (20+1)×30×3 = 1890 |
+| ModularRSI | 5 个槽位×57×4 epoch×2 = 2280，另加 sanity gate 试验 | 最多 (21+1)×30×3 = 1980；与上一轮相同的库不重跑 |
+
+- PluginRSI `max_task_rollouts` = (4397 + 1890)×(1 + infra_retry_attempts 1) = 12574（上游 `scripts/experiment.py:124-126` 的计划数，每个 rollout 最多因 infra 错误重试 1 次）。
+- PluginRSI 上游 `evaluation_timeout_seconds=3600` 按每次评测从开始计时，selection（57 行）和 held-out（90 行）共用 `CONCURRENCY` 个并发位；`CONCURRENCY=6` 时，3600 秒内没跑完的行记为无效（selection 有效行少于 54/57 时搜索停止）。
 
 ## 二、网络依赖、安全隔离与费用控制（务必先读）
 
@@ -37,7 +55,7 @@
      ```bash
      ./rsi_kit.sh run --iters 3 meta-harness
      ```
-   - `MAX_RUN_SECONDS`（默认 `0` = 不限时）限制的是单个命令的墙钟时间。一个命令就包住整个搜索：Meta-Harness、PluginRSI（含其 held-out）、AHE 的 20 轮搜索各是一个命令，ModularRSI 每个槽位是一个命令；AHE 的 held-out 和 Meta-Harness 每个 held-out 目标各另算一个命令。所以设成非 0 值时，限制的是整个搜索，不是单轮。超时时用 `start_new_session` + `os.killpg` 终止整个进程组，并**对已完成轮次补采快照**（标记为 `partial_timeout`）。
+   - `MAX_RUN_SECONDS`（默认 `0` = 不限时）限制的是单个命令的墙钟时间。一个命令就包住整个搜索：Meta-Harness、PluginRSI（含其 held-out）、AHE 的 20 轮搜索各是一个命令，ModularRSI 每个槽位是一个命令；AHE 的 held-out、Meta-Harness 每个 held-out 目标、ModularRSI 每一轮的 held-out 各另算一个命令。所以设成非 0 值时，限制的是整个搜索，不是单轮。超时时用 `start_new_session` + `os.killpg` 终止整个进程组，并**对已完成轮次补采快照**（标记为 `partial_timeout`）。
    - 未实际测量的列（如单文件框架的 `unimported_py_loc`、无日志字段时的 `tokens`/`cost_usd`、纯 patch 框架未读取源码时的 `branch_count`/`chars_total`）统一记录为 `null`（报表显示 `N/A`），不以 `0` 或估算值填充。
 
 ## 三、三步上手（建议在 `tmux` 中跑）
@@ -68,4 +86,4 @@
      ```bash
      python3 ~/Code/rsi-baselines/mai-rsi-bloat-kit/bin/decode_qr.py photo*.jpg --out-dir decoded_mai
      ```
-     通过 macOS Vision 解码并校验 CRC32，还原 `decoded.json` 与表头严格对齐的 21 列 `decoded_rounds.csv`。
+     通过 macOS Vision 解码并校验 CRC32，还原 `decoded.json` 与表头严格对齐的 24 列 `decoded_rounds.csv`（最后 3 列是累计搜索计算量）。
