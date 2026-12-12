@@ -1313,6 +1313,23 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     return last_snap
 
 
+def logged_cost_usd(snap_files: list[Path]) -> tuple[float | None, list[str]]:
+    """Sum summary.total_cost_usd over snapshot files. Returns (sum of known costs or None if none known,
+    files whose cost is unknown). Unknown costs are reported, not counted as 0."""
+    known: list[float] = []
+    unknown: list[str] = []
+    for fp in snap_files:
+        try:
+            c = json.loads(Path(fp).read_text()).get("summary", {}).get("total_cost_usd")
+        except Exception:
+            c = None
+        if isinstance(c, (int, float)) and not isinstance(c, bool):
+            known.append(float(c))
+        else:
+            unknown.append(str(fp))
+    return (round(sum(known), 4) if known else None), unknown
+
+
 RUNNERS = {
     "meta-harness": run_meta_harness,
     "pluginrsi": run_pluginrsi,
@@ -1418,28 +1435,39 @@ def main() -> int:
                 t0 = time.time()
                 try:
                     out_jp = RUNNERS[fw](cfg, iters, spec, snap_dir)
-                    run_cost = None
-                    try:
-                        snap_sum = json.loads(Path(out_jp).read_text()).get("summary", {})
-                        if isinstance(snap_sum.get("total_cost_usd"), (int, float)):
-                            run_cost = float(snap_sum["total_cost_usd"])
-                            cumulative_cost_usd += run_cost
-                    except Exception:
-                        pass
+                    # ModularRSI: sum all slot snapshots of this model run, not only the last slot returned
+                    cost_files = [fp for fp in snap_fps if fp.exists()] if fw == "modularrsi" else [Path(out_jp)]
+                    run_cost, cost_unknown = logged_cost_usd(cost_files)
+                    if run_cost is not None:
+                        cumulative_cost_usd += run_cost
+                    if cost_unknown:
+                        print(f"[cost] {pair_id}: no logged cost in {len(cost_unknown)}/{len(cost_files)} snapshot(s); "
+                              f"logged_cost_usd={run_cost} covers the rest only")
                     status[pair_id] = {
                         "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": "ok",
                         "elapsed_s": round(time.time() - t0, 1), "logged_cost_usd": run_cost, "snapshot": str(out_jp),
                     }
+                    if cost_unknown:
+                        status[pair_id]["cost_unknown_snapshots"] = cost_unknown
                 except PartialRunError as pe:
                     st_label = "partial_timeout" if pe.timed_out else "partial_error"
                     print(f"[{st_label.upper()}] {pair_id} after {time.time() - t0:.1f}s: {pe}")
                     if pe.snapshot_path:
                         print(f"[continue] Partial snapshot preserved at {pe.snapshot_path}")
+                    # Count logged cost of what was snapshotted (all ModularRSI slots run so far)
+                    cost_files = [fp for fp in snap_fps if fp.exists()] if fw == "modularrsi" else (
+                        [Path(pe.snapshot_path)] if pe.snapshot_path and Path(pe.snapshot_path).exists() else [])
+                    run_cost, cost_unknown = logged_cost_usd(cost_files)
+                    if run_cost is not None:
+                        cumulative_cost_usd += run_cost
                     status[pair_id] = {
                         "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": st_label,
                         "elapsed_s": round(time.time() - t0, 1), "error": str(pe),
                         "snapshot": str(pe.snapshot_path) if pe.snapshot_path else None,
+                        "logged_cost_usd": run_cost,
                     }
+                    if cost_unknown:
+                        status[pair_id]["cost_unknown_snapshots"] = cost_unknown
                 except Exception as e:
                     print(f"[ERROR] {pair_id} failed after {time.time() - t0:.1f}s: {e}")
                     print("[continue] Keeping going with remaining runs...")

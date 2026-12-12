@@ -150,6 +150,15 @@ def main() -> int:
         mr_slot_dirs = runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "all"}, mr_snap)
         assert [d.name for _, d in mr_slot_dirs] == [f"modularrsi__claude-haiku-5-5__{s}" for s in runner.MODULARRSI_ALL_SLOTS]
         assert runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "tools"}, mr_snap) == [("tools", mr_snap)]
+        # Outer cost check sums all slot snapshots; unknown cost stays unknown (F6)
+        slot_costs = [1.5, None, 2.0, None, 0.25]
+        for (_, d), c in zip(mr_slot_dirs, slot_costs):
+            d.mkdir(parents=True)
+            (d / "rounds.json").write_text(json.dumps({"summary": {"total_cost_usd": c}}))
+        slot_fps = [d / "rounds.json" for _, d in mr_slot_dirs]
+        c_sum, c_unknown = runner.logged_cost_usd(slot_fps)
+        assert c_sum == 3.75 and c_unknown == [str(slot_fps[1]), str(slot_fps[3])], (c_sum, c_unknown)
+        assert runner.logged_cost_usd([slot_fps[1]]) == (None, [str(slot_fps[1])])
 
         # 0d2. End-to-end 3-turn mock test of pure-Python mh_litellm_proposer (tool calls + path confinement + JSON log)
         prop_ws = tmp / "mh_proposer_ws"
