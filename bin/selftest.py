@@ -285,16 +285,33 @@ def main() -> int:
         (mh_tb / "logs" / "tb2_run" / "evolution_summary.jsonl").write_text(
             json.dumps({
                 "iteration": 1, "agent": "iter1-ctx", "import_path": "agents.iter1_ctx:AgentHarness",
-                "avg_pass_rate": 0.65, "rollout_metrics": {"total_tokens": 14000, "cost_usd": 0.42},
+                "avg_pass_rate": 0.65, "per_task": {"t1": 0.65},
+                # summarize_trial_metrics keys (meta_harness.py:345-355)
+                "rollout_metrics": {"n_trials": 114, "total_cost_usd": 0.42, "mean_cost_usd": 0.004, "total_input_tokens": 12000,
+                                    "total_output_tokens": 2000, "total_cache_tokens": 500, "mean_turns": 9.0, "per_task": {}},
             }) + "\n"
         )
+        # D3: Phase 0 baseline jobs (jobs/<run>/<baseline>-t<k>) and proposer sessions (claude_sessions/iter<N>.json)
+        for bl in ("kira-baseline-t2", "terminus2-baseline-t2"):
+            for i in range(2):
+                (mh_tb / "jobs" / "tb2_run" / bl / f"t{i}__abc").mkdir(parents=True)
+                (mh_tb / "jobs" / "tb2_run" / bl / f"t{i}__abc" / "result.json").write_text(json.dumps({
+                    "task_name": f"t{i}", "verifier_result": {"rewards": {"reward": 1.0}},
+                    "agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "cost_usd": 0.01}}))
+        (mh_tb / "jobs" / "tb2_run" / "kira-baseline-t2" / "result.json").write_text(json.dumps({"stats": {}}))
+        (mh_tb / "logs" / "tb2_run" / "claude_sessions").mkdir(parents=True)
+        (mh_tb / "logs" / "tb2_run" / "claude_sessions" / "iter1.json").write_text(json.dumps({"token_usage": {"total_tokens": 500}, "cost_usd": 0.0}))
+        (mh_tb / "logs" / "tb2_run" / "claude_sessions" / "iter2.json").write_text(json.dumps({"token_usage": {"total_tokens": 300}, "cost_usd": 0.02}))
         (mh_tb / "logs" / "tb2_run" / "results" / "heldout_summary.json").write_text(
             json.dumps({"baseline_kira": {"avg_pass_rate": 0.4}, "iter1_ctx": {"avg_pass_rate": 0.55}})
         )
         mh_tb_r = snapshot_collector.collect_meta_harness(mh_tb, run_name="tb2_run")
         assert len(mh_tb_r) == 2 and mh_tb_r[0]["label"] == "baseline_kira" and mh_tb_r[0]["score_test"] == 0.4
         assert mh_tb_r[1]["label"] == "iter1_ctx" and mh_tb_r[1]["score_val"] == 0.65 and mh_tb_r[1]["score_test"] == 0.55
-        assert mh_tb_r[1]["tokens"] == 14000 and mh_tb_r[1]["cost_usd"] == 0.42
+        assert mh_tb_r[1]["tokens"] == 14000 + 500 and mh_tb_r[1]["cost_usd"] == 0.42  # + proposer iter1 tokens
+        assert (mh_tb_r[0]["cum_search_trials"], mh_tb_r[0]["cum_search_tokens"], mh_tb_r[0]["cum_search_cost_usd"]) == (4, 440, 0.04), mh_tb_r[0]
+        assert (mh_tb_r[1]["cum_search_trials"], mh_tb_r[1]["cum_search_tokens"], mh_tb_r[1]["cum_search_cost_usd"]) == (118, 440 + 14000 + 500, 0.46), mh_tb_r[1]
+        assert "proposer_cost" in mh_tb_r[1]["cum_search_missing"]
 
         # 1c2. Shared tb2 workspace: current run has no logs yet -> never use another run's logs (F4)
         mh_sh = tmp / "mh_shared"
@@ -471,6 +488,10 @@ def main() -> int:
         assert pr_r[2]["heldout_status"] == "infra_error" and pr_r[2]["heldout_valid_rows"] == 80 and pr_r[1]["heldout_rows"] == 90
         assert pr_r[2]["tools"] == 1 and pr_r[2]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[2]}"
         assert pr_r[1]["tokens"] == 9500 and pr_r[0]["tokens"] == 2000
+        # D3: initialization + iterations <= r of iteration_usage.json (held-out bucket excluded); no USD logged
+        assert [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in pr_r] == [
+            (57, 2000, None), (274, 11500, None), (491, 19000, None), (651, 24500, None)], [r.get("cum_search_trials") for r in pr_r]
+        assert pr_r[3]["cum_search_missing"] == ["cost_not_logged"]
         # heldout_report.json (finished search) is only a fallback for candidates without a state.json key
         (pr_run / "heldout_report.json").write_text(json.dumps({"results": {"c000004": {"mean_score": 0.11, "valid": True}}}))
         assert snapshot_collector.collect_pluginrsi(pr_exp)[3]["score_test"] == 0.11
@@ -687,7 +708,27 @@ def main() -> int:
             assert harbor_calls == [], f"finished jobs of identical libraries must be reused: {harbor_calls}"
         finally:
             runner.run_cmd = real_run_cmd
+        # D3 fixtures: editor trajectories (final_metrics), sanity trials; step_id = gen_<candidate_n>_candidate_<ts>
+        for root, sid, pt, ct in [(T, "gen_1_candidate_1000", 5000, 500), (T, "gen_3_candidate_2000", 3000, 300),
+                                  (T, "gen_3_candidate_4000", 1000, 100), (O, "gen_1_candidate_1500", None, None),
+                                  (O, "gen_1_candidate_2500", None, None)]:
+            ed = root / "editor_logs" / f"{sid}_A" / "agent"
+            ed.mkdir(parents=True)
+            if pt is not None:
+                (ed / "trajectory.json").write_text(json.dumps({"final_metrics": {
+                    "total_prompt_tokens": pt, "total_completion_tokens": ct, "total_cached_tokens": 0, "total_cost_usd": 0.0}}))
+        sc_t = T / "sanity_check" / "gen_1_candidate_1000_A" / "01_t1" / "r0" / "job" / "t1__x"
+        sc_t.mkdir(parents=True)
+        (sc_t / "result.json").write_text(json.dumps({"task_name": "t1", "verifier_result": {"rewards": {"reward": 1.0}},
+                                                     "agent_result": {"n_input_tokens": 50, "n_output_tokens": 5}}))
         mr_m_rows = snapshot_collector.collect_modularrsi(ho_root)
+        # D3: sum over slots of solver rolls (progress[:n_end]) + sanity trials, solver + editor + sanity tokens
+        assert [(r["cum_search_trials"], r["cum_search_tokens"]) for r in mr_m_rows] == [
+            (0, None), (23, 29755), (41, 52855), (62, 77055), (62, 77055)], [(r["cum_search_trials"], r["cum_search_tokens"]) for r in mr_m_rows]
+        assert all(r["cum_search_cost_usd"] is None for r in mr_m_rows) and "composer_tokens_not_logged" in mr_m_rows[1]["cum_search_missing"]
+        assert "editor_step_unmatched" not in mr_m_rows[3]["cum_search_missing"]
+        mr_t_rows = snapshot_collector.collect_modularrsi(T)
+        assert [(r["round"], r["cum_search_trials"]) for r in mr_t_rows] == [(0, 0), (1, 13), (2, 13), (3, 42)], [(r["round"], r["cum_search_trials"]) for r in mr_t_rows]
         assert [r["round"] for r in mr_m_rows] == [0, 1, 2, 3, 4] and [r["score_test"] for r in mr_m_rows] == [0.1, 0.1, 0.1, 0.5, 0.5]
         assert mr_m_rows[2]["slot_gens"] == {"tools": "gen_2", "observation": "gen_1"} and mr_m_rows[4]["reused_from"] == "r003"
         assert mr_m_rows[3]["added"] == 1 and mr_m_rows[2]["archive_sources"] == ["snapshot"]
@@ -762,6 +803,8 @@ def main() -> int:
         (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin").mkdir(parents=True)
         (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin" / "result.json").write_text(json.dumps({
             "task_name": "h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+        (ahe_dir / "experiment" / "runs" / "iteration_001" / "evolve" / "nexau_in_memory_tracer.cleaned.json").write_text(
+            json.dumps({"total_tokens": 800, "calculated_total_cost": "N/A", "messages": []}))
         # D2 label -> round mapping: iteration_N/input/workspace is the state BEFORE iteration N (evolve.py:4270-4280)
         assert snapshot_collector.ahe_round_labels(ahe_dir) == [(0, "iteration_001"), (1, "iteration_002"), (2, "final")]
         ahe_r = snapshot_collector.collect_ahe(ahe_dir)
@@ -769,6 +812,10 @@ def main() -> int:
         assert ahe_r[1]["round"] == 1 and ahe_r[1]["score_val"] == 0.65 and ahe_r[1]["score_test"] == 1.0 and ahe_r[1]["tokens"] == 12000
         assert ahe_r[2]["label"] == "final (post-evolve)" and ahe_r[2]["round"] == 2 and ahe_r[2]["skills"] == 1 and ahe_r[2]["unimported_py_loc"] == 0
         assert ahe_r[2]["score_test"] == 0.0 and [r["heldout_label"] for r in ahe_r] == ["iteration_001", "iteration_002", "final"]
+        # D3: round r = iterations 1..r (train eval of round r-1 + evolve step r); round 0 = no work yet
+        assert [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in ahe_r] == [
+            (0, None, None), (1, 6800, 0.15), (2, 18800, 0.45)], [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in ahe_r]
+        assert {"adb_tokens_not_logged", "evolve_cost", "evolve_trace"} <= set(ahe_r[2]["cum_search_missing"])
         # Unfinished posteval label re-run into '<label>.retry-<ts>' (ahe_evo.py:426-427): the finished retry is read
         rt = ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "jobs" / "j1" / "h1__rt"
         rt.mkdir(parents=True)
@@ -799,6 +846,12 @@ def main() -> int:
         subprocess.run(["git", "-C", str(gdir), "add", "."], check=True)
         subprocess.run(["git", "-C", str(gdir), "commit", "-q", "-m", "add skill"], check=True)
         payloads.append(snapshot_collector.summarize_rounds("generic-git", "t_git", snapshot_collector.collect_generic_git(gdir)))
+
+        # D3: cumulative fields never decrease from one round to the next, for every collected run
+        for pl in payloads + [{"run_name": "mr_merged", "rounds": mr_m_rows}, {"run_name": "pr", "rounds": pr_r}]:
+            for key in ("cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"):
+                vals = [r.get(key) for r in pl["rounds"] if r.get(key) is not None]
+                assert vals == sorted(vals), (pl["run_name"], key, vals)
 
         # 12. Render SCORECARD + HTML + QR roundtrip + STRICT 21-col CSV alignment check (KC-1) + macOS Vision PNG roundtrip (KC-13)
         payload = {"runs": payloads}
@@ -831,9 +884,9 @@ def main() -> int:
         with (dec_out / "decoded_rounds.csv").open() as f:
             csv_rows = list(csv.reader(f))
         header = csv_rows[0]
-        assert len(header) == 21, f"expected 21 CSV headers, got {len(header)}: {header}"
+        assert len(header) == 24, f"expected 24 CSV headers, got {len(header)}: {header}"
         assert header[:6] == ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added"]
-        assert header[-3:] == ["score_train", "score_val", "score_test"]
+        assert header[-6:] == ["score_train", "score_val", "score_test", "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"]
         for row in csv_rows[1:]:
             assert len(row) == len(header), f"CSV header/row column mismatch: {len(row)} != {len(header)}: {row}"
         # Verify ModularRSI gen_2 row values line up cleanly with exact CSV columns
@@ -847,7 +900,7 @@ def main() -> int:
 
         print(
             f"[selftest] PASS: v5 real-schema fixtures ({len(payloads)} runs, killpg timeout, custom GW, "
-            f"+++ /dev/null deletions, 21-col CSV aligned, {vision_note}, {len(chunks)} QR card(s))"
+            f"+++ /dev/null deletions, 24-col CSV aligned, {vision_note}, {len(chunks)} QR card(s))"
         )
     return 0
 

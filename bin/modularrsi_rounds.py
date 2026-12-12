@@ -281,6 +281,7 @@ def build_rounds(slot_roots: dict[str, Path], snap_roots: dict[str, Path | None]
             arch, a_src = _slot_archive_at(snap_roots.get(s), root, seq)
             slot_states[s] = {"modules": root / gen / "modules", "archive": arch}
             slots_info[s] = {"reflections_done": k, "reflections_total": len(tl), "gen": gen,
+                             "reflection_seq": row["reflection_seq"] if row else 0,
                              "archive_from_reflection_seq": seq, "archive_source": a_src,
                              "n_end": row["n_end"] if row else 0}
         lib = libs_root / label

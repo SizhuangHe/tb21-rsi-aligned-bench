@@ -96,6 +96,9 @@ COL_NAME_MAP = {
     "tr": "score_train",
     "va": "score_val",
     "te": "score_test",
+    "ctr": "cum_search_trials",
+    "ctok": "cum_search_tokens",
+    "cusd": "cum_search_cost_usd",
 }
 DEFAULT_COLS = list(COL_NAME_MAP.keys())
 

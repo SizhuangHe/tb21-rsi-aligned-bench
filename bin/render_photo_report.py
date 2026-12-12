@@ -49,12 +49,15 @@ def pack_qr_chunks(payload: dict[str, Any]) -> list[str]:
                 r.get("score_train"),
                 r.get("score_val"),
                 r.get("score_test"),
+                r.get("cum_search_trials"),
+                r.get("cum_search_tokens"),
+                r.get("cum_search_cost_usd"),
             ])
         compact["runs"].append({
             "fw": run.get("framework"),
             "name": run.get("run_name"),
             "sum": run.get("summary", {}),
-            "cols": ["r", "loc", "act", "add", "rem", "edt", "tool", "skil", "hook", "prmp", "nc", "tst", "unimp", "br", "tok", "usd", "tr", "va", "te"],
+            "cols": ["r", "loc", "act", "add", "rem", "edt", "tool", "skil", "hook", "prmp", "nc", "tst", "unimp", "br", "tok", "usd", "tr", "va", "te", "ctr", "ctok", "cusd"],
             "rows": c_rounds,
         })
     raw = json.dumps(compact, separators=(",", ":"), ensure_ascii=False).encode("utf-8")

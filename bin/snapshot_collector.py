@@ -20,6 +20,8 @@ Scanned File Extensions & Clutter Metrics:
   - unimported_py_loc : cross-file 0-import helper .py modules (None/null when not measured on single-file runs)
   - branch_count      : AST count of Python control-flow branches (None/null when source unavailable)
   - tokens / cost_usd : per-round total token & total API cost when logged by the framework (None/null if absent)
+  - cum_search_*      : D3 cumulative search trials / tokens / cost up to the round (held-out excluded);
+                        cum_search_missing lists what the framework does not log (sums are then lower bounds)
 
 Pure Python stdlib (zero external dependencies).
 """
@@ -37,6 +39,9 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import modularrsi_rounds  # noqa: E402
 
 CODE_EXTS = {".py", ".ts", ".js", ".mjs", ".mts", ".tsx", ".jsx", ".sh"}
 PROMPT_EXTS = {".md", ".txt", ".yaml", ".yml", ".tmpl", ".prompt"}
@@ -345,14 +350,15 @@ def _extract_tokens_cost(obj: dict[str, Any] | None) -> tuple[int | None, float 
             v = d.get(tk)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return int(v)
-        for ik, ok in (("input_tokens", "output_tokens"), ("n_input_tokens", "n_output_tokens"), ("llm_input_tokens", "llm_output_tokens")):
+        for ik, ok in (("input_tokens", "output_tokens"), ("n_input_tokens", "n_output_tokens"), ("llm_input_tokens", "llm_output_tokens"),
+                       ("total_input_tokens", "total_output_tokens")):
             vi, vo = d.get(ik), d.get(ok)
             if isinstance(vi, (int, float)) and isinstance(vo, (int, float)) and not isinstance(vi, bool) and not isinstance(vo, bool):
                 return int(vi + vo)
         return None
 
     def _cost_from(d: dict[str, Any]) -> float | None:
-        for ck in ("cost_usd", "total_cost", "api_cost", "cost"):
+        for ck in ("cost_usd", "total_cost_usd", "total_cost", "api_cost", "cost"):
             v = d.get(ck)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 return round(float(v), 5)
@@ -368,6 +374,74 @@ def _extract_tokens_cost(obj: dict[str, Any] | None) -> tuple[int | None, float 
             if cost is None:
                 cost = _cost_from(sub)
     return tok, cost
+
+
+# ---------------------------------------------------------------------------
+# D3: cumulative search work per round (decision 2026-12-12)
+#   cum_search_* at round r = all search work logged up to the end of search iteration r
+#   (round 0 = work before iteration 1; ModularRSI round r = each slot up to its r-th reflection).
+#   Held-out evaluations are not search work and are not counted.
+#   cum_search_tokens / cum_search_cost_usd sum the values that were logged; cum_search_missing lists
+#   what was not logged (so those sums are lower bounds); cost 0.0 from unpriced models counts as not logged.
+# ---------------------------------------------------------------------------
+
+def _inc(trials: int = 0, tokens: int | None = None, cost: float | None = None, missing: set[str] | None = None) -> dict[str, Any]:
+    return {"trials": trials, "tokens": tokens, "cost": cost, "missing": set(missing or ())}
+
+
+def _inc_add(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
+    def _s(x: Any, y: Any) -> Any:
+        return y if x is None else (x if y is None else x + y)
+    return {"trials": a["trials"] + b["trials"], "tokens": _s(a["tokens"], b["tokens"]), "cost": _s(a["cost"], b["cost"]),
+            "missing": a["missing"] | b["missing"]}
+
+
+def _cum_fields(c: dict[str, Any]) -> dict[str, Any]:
+    return {"cum_search_trials": int(c["trials"]),
+            "cum_search_tokens": int(c["tokens"]) if c["tokens"] is not None else None,
+            "cum_search_cost_usd": round(float(c["cost"]), 5) if c["cost"] is not None else None,
+            "cum_search_missing": sorted(c["missing"])}
+
+
+def attach_cumulative(rows: list[dict[str, Any]], inc_by_iter: dict[int, dict[str, Any]]) -> None:
+    """rows[i]["round"] = r gets the sum of increments of iterations <= r."""
+    for row in rows:
+        r = row.get("round")
+        if not isinstance(r, int):
+            continue
+        c = _inc()
+        for it in sorted(inc_by_iter):
+            if it <= r:
+                c = _inc_add(c, inc_by_iter[it])
+        row.update(_cum_fields(c))
+
+
+def harbor_trial_stats(root: Path) -> dict[str, Any]:
+    """Trials (trial-level result.json: has verifier_result / agent_result / exception_info) with agent_result
+    tokens (n_input + n_output) and cost_usd (> 0 only) under `root`."""
+    inc = _inc()
+    if not root.is_dir():
+        return inc
+    for rf in root.rglob("result.json"):
+        try:
+            d = json.loads(rf.read_text(errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(d, dict) or not ({"verifier_result", "agent_result", "exception_info"} & set(d)):
+            continue
+        inc["trials"] += 1
+        ar = d.get("agent_result") if isinstance(d.get("agent_result"), dict) else {}
+        ti, to = ar.get("n_input_tokens"), ar.get("n_output_tokens")
+        if isinstance(ti, (int, float)) and isinstance(to, (int, float)):
+            inc["tokens"] = (inc["tokens"] or 0) + int(ti) + int(to)
+        else:
+            inc["missing"].add("solver_tokens")
+        c = ar.get("cost_usd")
+        if isinstance(c, (int, float)) and not isinstance(c, bool) and c > 0:
+            inc["cost"] = (inc["cost"] or 0.0) + float(c)
+        else:
+            inc["missing"].add("solver_cost")
+    return inc
 
 
 # ---------------------------------------------------------------------------
@@ -400,6 +474,72 @@ def _load_mh_split_metrics(logs_dir: Path, filename: str) -> tuple[dict[str, flo
         if isinstance(tin, (int, float)) and isinstance(tout, (int, float)):
             toks[sys_nm] = toks.get(sys_nm, 0) + int(tin + tout)
     return {k: round(statistics.mean(v), 2) for k, v in accs.items()}, toks
+
+
+def _mh_search_increments(run_dir: Path, run_name: str, log_root: Path, rows: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Search work per Meta-Harness iteration (0 = Phase 0 baselines).
+
+    0: jobs/<run>/<baseline>-t<k> trial results (meta_harness.py:603-660; kira-baseline and terminus2-baseline).
+    N: every candidate row of iteration N: rollout_metrics (n_trials, total_input/output_tokens, total_cost_usd;
+       meta_harness.py:310-355, :427), or the harbor job dir jobs/<run>/evolve-<agent>-t<k> when the job crashed
+       (no rollout_metrics); plus the proposer session claude_sessions/iter<N>.json token_usage / cost_usd.
+    """
+    jobs_root = run_dir / "jobs" / run_name if run_name else run_dir / "jobs"
+    inc: dict[int, dict[str, Any]] = {}
+    base = _inc()
+    bl_dirs = sorted(jobs_root.glob("*-baseline-t*")) if jobs_root.is_dir() else []
+    for d in bl_dirs:
+        base = _inc_add(base, harbor_trial_stats(d))
+    if not bl_dirs:
+        base["missing"].add("baseline_jobs_not_found")
+    inc[0] = base
+    its: set[int] = set()
+    for r in rows:
+        try:
+            its.add(int(r.get("iteration")))
+        except (TypeError, ValueError):
+            continue
+    sess = log_root / "claude_sessions"
+    if sess.is_dir():
+        for fp in sess.glob("iter*.json"):
+            m = re.fullmatch(r"iter(\d+)\.json", fp.name)
+            if m:
+                its.add(int(m.group(1)))
+    for it in sorted(its):
+        c = _inc()
+        for r in rows:
+            if str(r.get("iteration")) != str(it):
+                continue
+            rm = r.get("rollout_metrics")
+            if isinstance(rm, dict):
+                ti, to, tc = rm.get("total_input_tokens"), rm.get("total_output_tokens"), rm.get("total_cost_usd")
+                c = _inc_add(c, _inc(
+                    int(rm.get("n_trials") or 0),
+                    int((ti or 0) + (to or 0)) if (ti is not None or to is not None) else None,
+                    float(tc) if isinstance(tc, (int, float)) and tc > 0 else None,
+                    ({"solver_tokens"} if ti is None and to is None else set()) | ({"solver_cost"} if not (isinstance(tc, (int, float)) and tc > 0) else set()),
+                ))
+            else:
+                for jd in sorted(jobs_root.glob(f"evolve-{r.get('agent')}-t*")) if jobs_root.is_dir() and r.get("agent") else []:
+                    c = _inc_add(c, harbor_trial_stats(jd))
+        pl_fp = sess / f"iter{it}.json"
+        pl = None
+        if pl_fp.is_file():
+            try:
+                pl = json.loads(pl_fp.read_text(errors="ignore"))
+            except Exception:
+                pl = None
+        if isinstance(pl, dict):
+            pt = (pl.get("token_usage") or {}).get("total_tokens")
+            pc = pl.get("cost_usd")
+            c = _inc_add(c, _inc(0, int(pt) if isinstance(pt, (int, float)) else None,
+                                 float(pc) if isinstance(pc, (int, float)) and pc > 0 else None,
+                                 ({"proposer_tokens"} if not isinstance(pt, (int, float)) else set())
+                                 | ({"proposer_cost"} if not (isinstance(pc, (int, float)) and pc > 0) else set())))
+        else:
+            c["missing"].add("proposer_log")
+        inc[it] = c
+    return inc
 
 
 def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Path | None = None) -> list[dict[str, Any]]:
@@ -472,6 +612,7 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
             "score_train": None, "score_val": val_accs_disk.get(b_nm), "score_test": test_accs_disk.get(b_nm),
         })
 
+    rows = []
     if summary_path:
         rows = [json.loads(l) for l in summary_path.read_text(errors="ignore").splitlines() if l.strip()]
         by_iter: dict[int, list[dict[str, Any]]] = {}
@@ -561,6 +702,7 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
                 "tokens": val_toks_disk.get(fp.stem), "cost_usd": None,
                 "score_train": None, "score_val": val_accs_disk.get(fp.stem), "score_test": test_accs_disk.get(fp.stem),
             })
+    attach_cumulative(rounds, _mh_search_increments(run_dir, run_name, log_root, rows))
     return rounds
 
 
@@ -620,10 +762,28 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
 
     usage_by_iter: dict[int, int] = {}
     init_tokens: int | None = None
+    pr_inc: dict[int, dict[str, Any]] = {}
     usage_fp = sdir / "iteration_usage.json"
+
+    def _usage_inc(b: dict[str, Any], enabled: dict[str, Any]) -> dict[str, Any]:
+        # search/usage.py:14-131: solver.rollouts = task attempts incl. retries; tokens only from API metrics;
+        # no USD cost is recorded by PluginRSI
+        so, ev = b.get("solver") or {}, b.get("evolver") or {}
+        miss = {"cost_not_logged"}
+        if any(int((x or {}).get("requests_without_usage") or 0) for x in (so, ev)):
+            miss.add("tokens_partial")
+        if enabled and not all(enabled.get(k, True) for k in ("solver", "evolver")):
+            miss.add("tokens_metrics_disabled")
+        return _inc(int(so.get("rollouts") or 0), int(so.get("total_tokens") or 0) + int(ev.get("total_tokens") or 0), None, miss)
+
     if usage_fp.is_file():
         try:
             ug = json.loads(usage_fp.read_text(errors="ignore"))
+            ug_en = ug.get("metrics_enabled") or {}
+            pr_inc[0] = _usage_inc(ug.get("initialization") or {}, ug_en)
+            for row in ug.get("iterations") or []:
+                if isinstance(row, dict) and isinstance(row.get("iteration"), int):
+                    pr_inc[int(row["iteration"])] = _usage_inc(row, ug_en)
             init_b = ug.get("initialization") or {}
             init_t = sum(int((init_b.get(role) or {}).get("total_tokens") or 0) for role in ("solver", "evolver"))
             if init_t > 0:
@@ -846,6 +1006,12 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                     "tokens": tok, "cost_usd": usd,
                     "score_train": sc_train, "score_val": sc_val, "score_test": heldout_scores.get(best_cid),
                 })
+    if pr_inc:
+        attach_cumulative(rounds, pr_inc)
+    else:
+        for row in rounds:
+            row.update({"cum_search_trials": None, "cum_search_tokens": None, "cum_search_cost_usd": None,
+                        "cum_search_missing": ["iteration_usage_missing"]})
     return rounds
 
 
@@ -962,6 +1128,84 @@ def _modularrsi_status_active_loc(mod_root: Path, cur_files: dict[str, list[str]
     return total
 
 
+_MR_STEP_RE = re.compile(r"^(gen_(\d+)_candidate_(\d+))")
+
+
+def modularrsi_slot_work(arch_root: Path, upto_seq: int, n_end: int) -> dict[str, Any]:
+    """Search work of one ModularRSI slot up to reflection record `upto_seq` (1-based over all reflection records;
+    0 = none), when the solver had written `n_end` roll records.
+
+    solver: progress[:n_end], one trial per record, summary n_input_tokens + n_output_tokens
+            (online_evo.py:2913, 2939, 3099-3119; trajectory_analysis.py:526-535).
+    editor: editor_logs/<step_id>_*/**/trajectory.json final_metrics (kernel/orchestration.py:494-501) of the
+            triggered reflections 1..upto_seq; step_id = gen_<candidate_gen_n>_candidate_<unix ts>
+            (online_evo.py:2131-2132), matched to reflections in time order per candidate_gen_n.
+    sanity: trial result.json under sanity_check/<step_id>_* (online_evo.py:1828-1837).
+    Not logged anywhere: the per-task composer call and the evidence routing call (composer/llm_dynamic.py:392-420,
+    evidence_pass.py:438-462). Cost: the default HARBOR_MODEL_INFO prices tokens at 0 (evolve.sh:75-76), so
+    0.0 counts as not logged.
+    """
+    progress = modularrsi_rounds.read_json(arch_root / "progress.json")
+    c = _inc(0, None, None, {"composer_tokens_not_logged"})
+    if not isinstance(progress, list):
+        c["missing"].add("progress_missing")
+        return c
+    for rec in progress[:n_end]:
+        c["trials"] += 1
+        sm = rec.get("summary") if isinstance(rec, dict) else None
+        if isinstance(sm, dict) and isinstance(sm.get("n_input_tokens"), (int, float)):
+            c["tokens"] = (c["tokens"] or 0) + int(sm["n_input_tokens"]) + int(sm.get("n_output_tokens") or 0)
+        else:
+            c["missing"].add("solver_tokens_partial")
+    c["missing"].add("solver_cost")
+    by_n: dict[int, list[tuple[int, str]]] = {}
+    seen: set[str] = set()
+    for sub, it in (("editor_logs", "iterdir"), ("sanity_check", "iterdir"), ("findings", "iterdir")):
+        d = arch_root / sub
+        for q in (d.iterdir() if d.is_dir() else []):
+            m = _MR_STEP_RE.match(q.name)
+            if m and m.group(1) not in seen:
+                seen.add(m.group(1))
+                by_n.setdefault(int(m.group(2)), []).append((int(m.group(3)), m.group(1)))
+    queues = {n: [sid for _, sid in sorted(v)] for n, v in by_n.items()}
+    seq = 0
+    used: dict[int, int] = {}
+    for rec in progress:
+        ref = rec.get("reflection") if isinstance(rec, dict) else None
+        if not isinstance(ref, dict):
+            continue
+        seq += 1
+        if seq > upto_seq:
+            break
+        if not ref.get("triggered"):
+            continue
+        n = ref.get("candidate_gen_n")
+        q = queues.get(n) if isinstance(n, int) else None
+        k = used.get(n, 0) if isinstance(n, int) else 0
+        if not q or k >= len(q):
+            c["missing"].add("editor_step_unmatched")
+            continue
+        used[n] = k + 1
+        sid = q[k]
+        for ed in sorted((arch_root / "editor_logs").glob(f"{sid}*")) if (arch_root / "editor_logs").is_dir() else []:
+            for tj in ed.rglob("trajectory.json"):
+                fm = (modularrsi_rounds.read_json(tj) or {}).get("final_metrics") or {}
+                pt, ct, uc = fm.get("total_prompt_tokens"), fm.get("total_completion_tokens"), fm.get("total_cost_usd")
+                if isinstance(pt, (int, float)) or isinstance(ct, (int, float)):
+                    c["tokens"] = (c["tokens"] or 0) + int(pt or 0) + int(ct or 0)
+                else:
+                    c["missing"].add("editor_tokens")
+                if isinstance(uc, (int, float)) and uc > 0:
+                    c["cost"] = (c["cost"] or 0.0) + float(uc)
+                else:
+                    c["missing"].add("editor_cost")
+        for sd in sorted((arch_root / "sanity_check").glob(f"{sid}*")) if (arch_root / "sanity_check").is_dir() else []:
+            c = _inc_add(c, harbor_trial_stats(sd))
+    if any(len(q) > used.get(n, 0) for n, q in queues.items()) and seq <= upto_seq:
+        c["missing"].add("editor_step_unmatched")
+    return c
+
+
 def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
     """Per-round rows of the merged 5-slot ModularRSI library (D2), from <ho_root>/rounds_manifest.json written by
     runner.run_modularrsi_heldout. Round r = all slots after their r-th reflection; 'final' = all slots' last
@@ -992,6 +1236,13 @@ def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
             "slot_reflections": {s: v.get("reflections_done") for s, v in slots.items()},
             "archive_sources": sorted({str(v.get("archive_source")) for v in slots.values()}),
         })
+        # D3: sum over the slots of each slot's work up to its r-th reflection
+        c = _inc()
+        for s_name, v in slots.items():
+            arch = (man.get("slots") or {}).get(s_name)
+            if arch:
+                c = _inc_add(c, modularrsi_slot_work(Path(arch), int(v.get("reflection_seq") or 0), int(v.get("n_end") or 0)))
+        rows[-1].update(_cum_fields(c))
     return rows
 
 
@@ -1138,6 +1389,28 @@ def collect_modularrsi(run_dir: Path) -> list[dict[str, Any]]:
             "tokens": tok, "cost_usd": usd,
             "score_train": sc_tr, "score_val": None, "score_test": None,
         })
+    # D3 for per-slot gen rows: work up to the reflection that promoted gen_N (Promotion.gen, state.py:14-27)
+    prog = modularrsi_rounds.read_json(run_dir / "progress.json")
+    promo_at: dict[str, tuple[int, int]] = {}
+    if isinstance(prog, list):
+        seq = 0
+        for i, rec in enumerate(prog):
+            ref = rec.get("reflection") if isinstance(rec, dict) else None
+            if not isinstance(ref, dict):
+                continue
+            seq += 1
+            n_end = i + 1 + int(ref.get("solver_groups_during_reflection") or 0)
+            for g in [pr.get("gen") for pr in (ref.get("promotions") or []) if isinstance(pr, dict)] + [ref.get("promoted_gen")]:
+                gn = modularrsi_rounds.gen_name(g)
+                if gn and gn not in promo_at:
+                    promo_at[gn] = (seq, n_end)
+    for row in rounds:
+        seq_end = (0, 0) if row["round"] == 0 else promo_at.get(f"gen_{row['round']}")
+        if seq_end is None:
+            row.update({"cum_search_trials": None, "cum_search_tokens": None, "cum_search_cost_usd": None,
+                        "cum_search_missing": ["promotion_not_in_progress"]})
+        else:
+            row.update(_cum_fields(modularrsi_slot_work(run_dir, seq_end[0], seq_end[1])))
     return rounds
 
 
@@ -1268,6 +1541,38 @@ def ahe_round_labels(run_dir: Path) -> list[tuple[int, str]]:
     return out
 
 
+def _ahe_search_increments(exp: Path) -> dict[int, dict[str, Any]]:
+    """Search work per AHE iteration N: train trials of runs/iteration_N/input/benchmark (harbor result.json,
+    NexAU agent_result tokens) + evolve agent runs/iteration_N/evolve/nexau_in_memory_tracer.cleaned.json
+    total_tokens / calculated_total_cost (evolve.py:2949-2985, trace_converter.py:785-803; 'N/A' when 0).
+    Agent-debugger (ADB) calls log no tokens (evolve.py: only tool_usage counts)."""
+    inc: dict[int, dict[str, Any]] = {}
+    runs = exp / "runs"
+    for d in sorted(runs.glob("iteration_*")) if runs.is_dir() else []:
+        m = re.fullmatch(r"iteration_(\d+)", d.name)
+        if not m or not d.is_dir():
+            continue
+        c = harbor_trial_stats(d / "input" / "benchmark")
+        c["missing"].add("adb_tokens_not_logged")
+        tr_fp = d / "evolve" / "nexau_in_memory_tracer.cleaned.json"
+        tr = None
+        if tr_fp.is_file():
+            try:
+                tr = json.loads(tr_fp.read_text(errors="ignore"))
+            except Exception:
+                tr = None
+        if isinstance(tr, dict):
+            tt, tc = tr.get("total_tokens"), tr.get("calculated_total_cost")
+            c = _inc_add(c, _inc(0, int(tt) if isinstance(tt, (int, float)) else None,
+                                 float(tc) if isinstance(tc, (int, float)) and tc > 0 else None,
+                                 ({"evolve_tokens"} if not isinstance(tt, (int, float)) else set())
+                                 | ({"evolve_cost"} if not (isinstance(tc, (int, float)) and tc > 0) else set())))
+        elif (d / "evolve").is_dir():
+            c["missing"].add("evolve_trace")
+        inc[int(m.group(1))] = c
+    return inc
+
+
 def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
     """Collect per-iteration NexAU workspace snapshots from AHE (`evolve.py` or `ahe-evo-run`).
 
@@ -1325,6 +1630,7 @@ def collect_ahe(run_dir: Path) -> list[dict[str, Any]]:
             "score_train": sc_val, "score_val": sc_val, "score_test": ho_pass,
             "heldout_label": label,
         })
+    attach_cumulative(rounds, _ahe_search_increments(exp))
     return rounds
 
 
@@ -1417,6 +1723,10 @@ def summarize_rounds(
         "score_start": r0.get("score_val") if r0.get("score_val") is not None else r0.get("score_train"),
         "score_end": rl.get("score_val") if rl.get("score_val") is not None else rl.get("score_train"),
         "score_test_end": rl.get("score_test"),
+        # D3: cumulative search work at the last round (held-out excluded); see attach_cumulative
+        "cum_search_trials_end": rl.get("cum_search_trials"),
+        "cum_search_tokens_end": rl.get("cum_search_tokens"),
+        "cum_search_cost_usd_end": rl.get("cum_search_cost_usd"),
     }
     if r0.get("status_active_loc") is not None and rl.get("status_active_loc") is not None:
         sa0 = max(r0["status_active_loc"], 1)
@@ -1446,6 +1756,7 @@ def write_snapshot(payload: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
         "non_code_loc", "test_loc", "unimported_py_loc", "chars_total", "prompt_chars",
         "added", "removed", "edited", "net_delta", "tools", "skills", "hooks_or_mw",
         "branch_count", "tokens", "cost_usd", "score_train", "score_val", "score_test",
+        "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd",
     ]
     with cp.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
