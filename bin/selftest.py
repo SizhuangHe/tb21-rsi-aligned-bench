@@ -807,6 +807,10 @@ def main() -> int:
         assert [r["round"] for r in pr_part] == [0, 1, 2, 3, 4], pr_part
         assert pr_part[4]["label"] is None and pr_part[4]["score_test"] is None and pr_part[4]["score_val"] is None, pr_part[4]
         assert pr_part[4]["candidate_status"] == "no_recomposition_candidate", pr_part[4]
+        # F4: that row has no harness: size / LOC / diff None (not copied from round 3); *_end values skip it
+        assert all(pr_part[4][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), pr_part[4]
+        pr_part_sum = snapshot_collector.summarize_rounds("pluginrsi", "pr_part", pr_part)["summary"]
+        assert pr_part_sum["loc_end"] == pr_part[3]["loc_total"] and pr_part_sum["n_rounds"] == 4, pr_part_sum
         assert pr_part[3]["score_test"] == 0.11
         payloads.append(snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_1r", pr_r))
 

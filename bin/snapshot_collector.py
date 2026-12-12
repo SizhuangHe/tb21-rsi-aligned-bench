@@ -1010,14 +1010,13 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
             if not best_cid and rounds and any((idir / fn).is_file() for fn in ("harness_recomposition.json", "plugin_mutation.json")):
                 # Iteration ran but proposed no usable recomposition candidate (partial run, slot dir missing):
                 # keep the row so CSV/QR columns stay stable, with no candidate and no score of any other round.
+                # F4: no harness of its own -> size / LOC / diff None (not the previous row's values); same as R4.
                 rounds.append({
-                    **{k: v for k, v in rounds[-1].items() if k not in (
-                        "round", "label", "added", "removed", "edited", "net_delta", "tokens", "cost_usd", "score_train",
-                        "score_val", "score_test", "heldout_valid_rows", "heldout_rows", "heldout_status", "candidate_status",
-                        "incumbent", "heldout_candidates")},
-                    "round": iter_num, "label": None, "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
+                    **no_harness_fields(),
+                    "round": iter_num, "label": None,
                     "tokens": tok, "cost_usd": usd, "score_train": None, "score_val": None, "score_test": None,
                     "heldout_valid_rows": None, "heldout_rows": None, "heldout_status": None,
+                    "heldout_n_missing": None, "heldout_error": None,
                     "candidate_status": "no_recomposition_candidate", "incumbent": None, "heldout_candidates": [],
                 })
             elif best_cid and (cands_dir / best_cid).is_dir():
