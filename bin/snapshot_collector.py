@@ -1739,9 +1739,10 @@ def summarize_rounds(
     if not rounds:
         return {"framework": framework, "run_name": run_name, "rounds": [], "summary": {}}
     # Rows without a harness of their own (loc_total None: R4 merge-error round, F4 no-candidate row) are skipped
-    # for every *_end value; the last row with a harness is the end.
+    # for every *_end value; the last row with a harness is the end. Likewise the first row with a harness is the
+    # start (and the base of the *_ratio_end values) when round 0 has none.
     real = [r for r in rounds if r.get("loc_total") is not None]
-    r0, rl = rounds[0], (real[-1] if real else rounds[-1])
+    r0, rl = (real[0] if real else rounds[0]), (real[-1] if real else rounds[-1])
     base_loc = max(r0.get("loc_total") or 1, 1)
     base_act = max(r0.get("active_bundle_loc") or base_loc, 1)
     max_loc = max((r["loc_total"] for r in real), default=0)

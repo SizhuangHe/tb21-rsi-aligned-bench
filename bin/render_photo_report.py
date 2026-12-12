@@ -169,8 +169,8 @@ def render_inline_svg_chart(runs: list[dict[str, Any]], title: str = "Active Har
             v = r.get("active_bundle_loc")
             v = v if isinstance(v, (int, float)) else r.get("loc_total")
             return float(v) if isinstance(v, (int, float)) else None
-        b_loc = max(_val(rds[0]) or 0.0, 1.0)
-        # rows without a harness (size None) are left out of the curve, not drawn as 0
+        # rows without a harness (size None) are left out of the curve, not drawn as 0, and are not the baseline
+        b_loc = max(next((v for r in rds if (v := _val(r)) is not None), 0.0), 1.0)
         pts = [(r.get("round", 0), v / b_loc) for r in rds if (v := _val(r)) is not None]
         if not pts:
             continue

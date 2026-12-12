@@ -1260,6 +1260,21 @@ def main() -> int:
         err_sum = snapshot_collector.summarize_rounds("modularrsi", "m_merged_err", err_rows[:3])["summary"]
         assert err_sum["loc_end"] == err_rows[1]["loc_total"] and err_sum["active_end"] == err_rows[1]["active_bundle_loc"], err_sum
         assert err_sum["tools_end"] == err_rows[1]["tools"] and err_sum["loc_max"] == max(r["loc_total"] for r in err_rows[:2])
+        # R4: round 0 without a harness: the first real round is the start and the base of the ratios
+        nh0 = [{**err_rows[0], **snapshot_collector.no_harness_fields()}] + err_rows[1:2] + err_rows[3:4]
+        nh0_sum = snapshot_collector.summarize_rounds("modularrsi", "m_nh0", nh0)["summary"]
+        assert nh0_sum["loc_start"] == err_rows[1]["loc_total"] and nh0_sum["active_start"] == err_rows[1]["active_bundle_loc"], nh0_sum
+        assert nh0_sum["loc_ratio_end"] == round(err_rows[3]["loc_total"] / err_rows[1]["loc_total"], 2), nh0_sum
+        # R4: the SVG chart leaves rows without a harness out (not drawn as 0) and never uses one as the baseline
+        import re as _re
+        svg_rows = [{"round": 0, **snapshot_collector.no_harness_fields()}, {"round": 1, "loc_total": 100},
+                    {"round": 2, **snapshot_collector.no_harness_fields()}, {"round": 3, "loc_total": 150}]
+        svg_txt = render_photo_report.render_inline_svg_chart([{"framework": "m", "run_name": "svg", "rounds": svg_rows}])
+        svg_pts = [p_.split(",") for p_ in _re.findall(r'points="([^"]*)"', svg_txt)[0].split()]
+        assert len(svg_pts) == 2, svg_pts  # rounds 1 and 3 only
+        svg_ref = render_photo_report.render_inline_svg_chart(
+            [{"framework": "m", "run_name": "svg", "rounds": [{"round": 1, "loc_total": 100}, {"round": 3, "loc_total": 150}]}])
+        assert _re.findall(r'points="([^"]*)"', svg_ref)[0].split() == [",".join(p_) for p_ in svg_pts], (svg_ref, svg_pts)
         assert err_sum["n_rounds"] == 2 and err_sum["total_added"] == err_rows[1]["added"]
         payloads.append(snapshot_collector.summarize_rounds("modularrsi", "m_merged_err", err_rows))
 
