@@ -697,6 +697,21 @@ def main() -> int:
         modularrsi_rounds.snapshot_new_reflections(T, late_w)
         assert [json.loads((late_w / "reflections" / f"r{i:03d}" / "SNAPSHOT.json").read_text())["exact"] for i in (1, 2, 3, 4)] == [False, False, False, True]
 
+        # Reflection k+1 wrote archive.json before progress.json gained record k+1: newest record, yet NOT exact
+        race_root, race_w = mr_work / "race_root", mr_work / "race_watch"
+        race_root.mkdir()
+        race_prog = [{"task_idx": 0, "reflection": {"triggered": True, "promoted_gen": None, "candidate_gen_n": None}}]
+        (race_root / "progress.json").write_text(json.dumps(race_prog))
+        (race_root / "archive.json").write_text("[]")
+        os.utime(race_root / "progress.json", ns=(2_000_000_000_000_000_000, 2_000_000_000_000_000_000))
+        os.utime(race_root / "archive.json", ns=(2_000_000_000_000_000_001, 2_000_000_000_000_000_001))  # newer than progress
+        modularrsi_rounds.snapshot_new_reflections(race_root, race_w)
+        assert json.loads((race_w / "reflections" / "r001" / "SNAPSHOT.json").read_text())["exact"] is False
+        race_w2 = mr_work / "race_watch2"
+        os.utime(race_root / "archive.json", ns=(1_999_999_999_000_000_000, 1_999_999_999_000_000_000))  # written before the record
+        modularrsi_rounds.snapshot_new_reflections(race_root, race_w2)
+        assert json.loads((race_w2 / "reflections" / "r001" / "SNAPSHOT.json").read_text())["exact"] is True
+
         slot_roots = {"tools": T, "observation": O}
         mr_rounds = modularrsi_rounds.build_rounds(slot_roots, {"tools": TW, "observation": OW}, mr_work / "libs_a", 4, mr_seed_archive)
         assert [m["label"] for m in mr_rounds] == ["r000", "r001", "r002", "r003", "r004"]

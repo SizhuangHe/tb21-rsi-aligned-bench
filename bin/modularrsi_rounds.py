@@ -60,10 +60,19 @@ def gen_name(p: Any) -> str | None:
 # Sidecar: copy archive.json (+ logs) for every new reflection record
 # ---------------------------------------------------------------------------
 
+def _mtime_ns(fp: Path) -> int | None:
+    try:
+        return fp.stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def snapshot_new_reflections(arch_root: Path, snap_dir: Path) -> int:
     """Copy archive.json, evolution_log.jsonl, editor_memory.jsonl into <snap_dir>/reflections/r<NNN>/ for each
     reflection record of progress.json that has no snapshot yet. NNN = 1-based index over ALL reflection records
-    (triggered or not). `exact` is True only when the copy was taken while that record was the newest one."""
+    (triggered or not). `exact` is True only when the copy was taken while that record was the newest one AND
+    archive.json was not written after the last progress.json write AND neither file changed during the copy
+    (reflection k+1 can write archive.json before progress.json gains its record)."""
     progress = read_json(arch_root / "progress.json")
     if not isinstance(progress, list):
         return 0
@@ -75,13 +84,19 @@ def snapshot_new_reflections(arch_root: Path, snap_dir: Path) -> int:
             continue
         tmp = snap_dir / "reflections" / f".r{seq:03d}.tmp{int(time.time() * 1000)}"
         tmp.mkdir(parents=True)
+        p_before, a_before = _mtime_ns(arch_root / "progress.json"), _mtime_ns(arch_root / "archive.json")
         for fn in ("archive.json", "evolution_log.jsonl", "editor_memory.jsonl"):
             if (arch_root / fn).is_file():
                 shutil.copy2(arch_root / fn, tmp / fn)
+        p_after, a_after = _mtime_ns(arch_root / "progress.json"), _mtime_ns(arch_root / "archive.json")
+        progress2 = read_json(arch_root / "progress.json")
+        n_after = sum(1 for e in progress2 if isinstance(e, dict) and isinstance(e.get("reflection"), dict)) if isinstance(progress2, list) else -1
+        exact = (seq == len(refl) and n_after == len(refl) and p_before == p_after and a_before == a_after
+                 and (a_before is None or (p_before is not None and a_before <= p_before)))
         (tmp / "SNAPSHOT.json").write_text(json.dumps({
             "reflection_seq": seq, "anchor_idx": idx, "triggered": ref.get("triggered"),
             "promoted_gen": gen_name(ref.get("promoted_gen")), "candidate_gen_n": ref.get("candidate_gen_n"),
-            "n_reflection_records": len(refl), "exact": seq == len(refl), "taken_at": time.time(),
+            "n_reflection_records": len(refl), "exact": exact, "taken_at": time.time(),
         }, indent=1))
         tmp.rename(dest)
         made += 1
