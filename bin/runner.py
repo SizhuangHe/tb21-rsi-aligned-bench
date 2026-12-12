@@ -20,6 +20,8 @@ from typing import Any, Callable
 
 KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
+sys.path.insert(0, str(BIN_DIR))
+from harbor_scoring import harbor_task_id  # noqa: E402
 
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 ANTHROPIC_OPENAI_BASE = "https://api.anthropic.com/v1/"
@@ -1021,7 +1023,8 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
     task is padded with 0 up to k trials: a killed trial without result.json counts as 0, not as absent
     (`n_missing` = padded trials; ids outside the list are ignored). Still None when the dir has no trial at all.
     Trial result.json files are the ones with verifier_result / agent_result; tasks are
-    grouped by the task_name field (trial dir names are cut at 32 chars). Also sums agent_result tokens / cost."""
+    grouped by the task_name field (trial dir names are cut at 32 chars) with any '<dataset>/' prefix dropped
+    (harbor writes 'terminal-bench/<id>'; expected ids are bare). Also sums agent_result tokens / cost."""
     if not job_dir.is_dir():
         return None
     rews: dict[str, list[float]] = {}
@@ -1037,7 +1040,7 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
             continue
         if not isinstance(rd, dict) or ("verifier_result" not in rd and "agent_result" not in rd):
             continue
-        tn = str(rd.get("task_name") or rf.parent.name.split("__", 1)[0])
+        tn = harbor_task_id(str(rd.get("task_name") or rf.parent.name.split("__", 1)[0]))
         rv = ((rd.get("verifier_result") or {}).get("rewards") or {}).get("reward")
         if not isinstance(rv, (int, float)) or isinstance(rv, bool):
             n_no_reward += 1

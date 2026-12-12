@@ -42,6 +42,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import modularrsi_rounds  # noqa: E402
+from harbor_scoring import harbor_task_id  # noqa: E402
 
 CODE_EXTS = {".py", ".ts", ".js", ".mjs", ".mts", ".tsx", ".jsx", ".sh"}
 PROMPT_EXTS = {".md", ".txt", ".yaml", ".yml", ".tmpl", ".prompt"}
@@ -1498,7 +1499,7 @@ def _ahe_trials_metrics(root_dir: Path) -> tuple[float | None, int | None, float
         # Only trial-level result.json has agent_result or verifier_result (skip job-level summary result.json)
         if "verifier_result" not in d and "agent_result" not in d and "exception_info" not in d:
             continue
-        tname = str(d.get("task_name") or rf.parent.name.split("__", 1)[0])
+        tname = harbor_task_id(str(d.get("task_name") or rf.parent.name.split("__", 1)[0]))
         vr = d.get("verifier_result") or {}
         rews = vr.get("rewards") if isinstance(vr, dict) else None
         val = None

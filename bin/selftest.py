@@ -411,7 +411,7 @@ def main() -> int:
             for i in range(2):
                 (mh_tb / "jobs" / "tb2_run" / bl / f"t{i}__abc").mkdir(parents=True)
                 (mh_tb / "jobs" / "tb2_run" / bl / f"t{i}__abc" / "result.json").write_text(json.dumps({
-                    "task_name": f"t{i}", "verifier_result": {"rewards": {"reward": 1.0}},
+                    "task_name": f"terminal-bench/t{i}", "verifier_result": {"rewards": {"reward": 1.0}},
                     "agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "cost_usd": 0.01}}))
         (mh_tb / "jobs" / "tb2_run" / "kira-baseline-t2" / "result.json").write_text(json.dumps({"stats": {}}))
         (mh_tb / "logs" / "tb2_run" / "claude_sessions").mkdir(parents=True)
@@ -521,10 +521,13 @@ def main() -> int:
         assert [t["label"] for t in runner.mh_heldout_targets(mh_ho_log)] == ["baseline_kira"]
         # Held-out job scoring: reward >= 1 passes, missing reward = 0, mean of per-task means, task_name field
         hj = tmp / "mh_ho_job" / "heldout_iter1_ctx"
-        for i, (tn, rw) in enumerate([("task-a", 1.0), ("task-a", 0.0), ("task-a", 1.0), ("task-b-with-a-long-name-cut-at-32", None)]):
-            (hj / f"{tn[:32]}__{i:07d}").mkdir(parents=True)
+        # R1: harbor writes task_name "terminal-bench/<id>" (one bare-form trial is kept for the bare case)
+        for i, (tn, rw) in enumerate([("terminal-bench/task-a", 1.0), ("terminal-bench/task-a", 0.0), ("task-a", 1.0),
+                                      ("terminal-bench/task-b-with-a-long-name-cut-at-32", None)]):
+            tdir = hj / f"{tn.rsplit('/', 1)[-1][:32]}__{i:07d}"
+            tdir.mkdir(parents=True)
             vr = {"rewards": {"reward": rw}} if rw is not None else None
-            (hj / f"{tn[:32]}__{i:07d}" / "result.json").write_text(json.dumps({
+            (tdir / "result.json").write_text(json.dumps({
                 "task_name": tn, "verifier_result": vr, "agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "cost_usd": 0.0}}))
         (hj / "result.json").write_text(json.dumps({"stats": {"n_completed_trials": 4}}))
         hsc = runner.score_harbor_trials(hj)
@@ -535,6 +538,7 @@ def main() -> int:
         assert hsc2["n_missing"] == 2 + 3 and hsc2["n_tasks"] == 3 and hsc2["n_trials"] == 4 and hsc2["n_no_reward"] == 1, hsc2
         assert hsc2["avg_pass_rate"] == round((2 / 3 + 0 + 0) / 3, 4), hsc2
         assert runner.score_harbor_trials(hj, ["task-a"], 3)["n_missing"] == 0
+        assert [runner.harbor_task_id(x) for x in ("terminal-bench/task-a", "task-a", "a/b/task-a")] == ["task-a"] * 3
         # A failed/timed-out Meta-Harness search must not skip the held-out of what exists on disk (baseline + benchmarked candidates)
         e2e_wr = tmp / "mh_e2e_wr"
         e2e_tb2 = e2e_wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
@@ -559,7 +563,7 @@ def main() -> int:
                 for tn in ("ha", "hb", "hc"):
                     for a_ in range(2):
                         (jd / f"{tn}__{a_}").mkdir(parents=True)
-                        (jd / f"{tn}__{a_}" / "result.json").write_text(json.dumps({"task_name": tn, "verifier_result": {"rewards": {"reward": 1.0}}}))
+                        (jd / f"{tn}__{a_}" / "result.json").write_text(json.dumps({"task_name": f"terminal-bench/{tn}", "verifier_result": {"rewards": {"reward": 1.0}}}))
             return (0, "") if capture_output else 0
 
         def e2e_partial(framework, run_dir, run_name, out_dir, proposer_model, solver_model, err, extra_args=None):
@@ -949,7 +953,7 @@ def main() -> int:
                     for a in range(3):
                         td = jd / f"h{ti}__{a}"
                         td.mkdir(parents=True)
-                        (td / "result.json").write_text(json.dumps({"task_name": f"h{ti}", "verifier_result": {"rewards": {
+                        (td / "result.json").write_text(json.dumps({"task_name": f"terminal-bench/h{ti}", "verifier_result": {"rewards": {
                             "reward": 1.0 if (ti < 15 and good) or ti < 3 else 0.0}}, "agent_result": {"n_input_tokens": 10, "n_output_tokens": 1}}))
             return (0, "") if capture_output else 0
 
@@ -1008,7 +1012,7 @@ def main() -> int:
                     "total_prompt_tokens": pt, "total_completion_tokens": ct, "total_cached_tokens": 0, "total_cost_usd": 0.0}}))
         sc_t = T / "sanity_check" / "gen_1_candidate_1000_A" / "01_t1" / "r0" / "job" / "t1__x"
         sc_t.mkdir(parents=True)
-        (sc_t / "result.json").write_text(json.dumps({"task_name": "t1", "verifier_result": {"rewards": {"reward": 1.0}},
+        (sc_t / "result.json").write_text(json.dumps({"task_name": "terminal-bench/t1", "verifier_result": {"rewards": {"reward": 1.0}},
                                                      "agent_result": {"n_input_tokens": 50, "n_output_tokens": 5}}))
         mr_m_rows = snapshot_collector.collect_modularrsi(ho_root)
         # D3: sum over slots of solver rolls (progress[:n_end]) + sanity trials, solver + editor + sanity tokens
@@ -1058,14 +1062,14 @@ def main() -> int:
             tr_dir = ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "input" / "benchmark" / "job1" / "t1__abc"
             tr_dir.mkdir(parents=True)
             (tr_dir / "result.json").write_text(json.dumps({
-                "task_name": "t1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
+                "task_name": "terminal-bench/t1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
                 "agent_result": {"n_input_tokens": 5000 * it, "n_output_tokens": 1000 * it, "cost_usd": 0.15 * it},
             }))
             # Heldout trial result.json
             ho_dir = ahe_dir / "heldout" / f"iteration_{it:03d}" / "jobs" / "j1" / "h1__xyz"
             ho_dir.mkdir(parents=True)
             (ho_dir / "result.json").write_text(json.dumps({
-                "task_name": "h1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
+                "task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
             }))
         (ahe_dir / "experiment" / "iteration_scores.yaml").write_text(
             "scores:\n"
@@ -1091,7 +1095,7 @@ def main() -> int:
             (ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "evolve" / "evolve_summary.md").write_text("# Iteration\n")
         (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin").mkdir(parents=True)
         (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin" / "result.json").write_text(json.dumps({
-            "task_name": "h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+            "task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
         (ahe_dir / "experiment" / "runs" / "iteration_001" / "evolve" / "nexau_in_memory_tracer.cleaned.json").write_text(
             json.dumps({"total_tokens": 800, "calculated_total_cost": "N/A", "messages": []}))
         # D2 label -> round mapping: iteration_N/input/workspace is the state BEFORE iteration N (evolve.py:4270-4280)
@@ -1108,7 +1112,7 @@ def main() -> int:
         # Unfinished posteval label re-run into '<label>.retry-<ts>' (ahe_evo.py:426-427): the finished retry is read
         rt = ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "jobs" / "j1" / "h1__rt"
         rt.mkdir(parents=True)
-        (rt / "result.json").write_text(json.dumps({"task_name": "h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+        (rt / "result.json").write_text(json.dumps({"task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
         (ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "done.json").write_text("{}")
         assert snapshot_collector.collect_ahe(ahe_dir)[1]["score_test"] == 0.0
         # Loop left before evolving in the last iteration (target reached, evolve.py:4402-4429): final repeats round 1
