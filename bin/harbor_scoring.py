@@ -14,6 +14,18 @@ def harbor_task_id(name: str) -> str:
     return str(name).rsplit("/", 1)[-1]
 
 
+def iter_trial_results(job_dir: Path):
+    """Yield (path, dict) of every trial-level result.json under job_dir: the ones with verifier_result /
+    agent_result / exception_info (a job-level result.json has none of these)."""
+    for rf in sorted(job_dir.rglob("result.json")):
+        try:
+            rd = json.loads(rf.read_text(errors="ignore"))
+        except Exception:
+            continue
+        if isinstance(rd, dict) and ({"verifier_result", "agent_result", "exception_info"} & set(rd)):
+            yield rf, rd
+
+
 def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, k: int = 1) -> dict[str, Any] | None:
     """Score a harbor job dir: per task, reward >= 1.0 -> 1 else 0 (missing reward = 0); mean over tasks of the
     per-task mean over attempts.
@@ -34,13 +46,7 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
     has_tok = False
     cost = 0.0
     has_cost = False
-    for rf in sorted(job_dir.rglob("result.json")):
-        try:
-            rd = json.loads(rf.read_text(errors="ignore"))
-        except Exception:
-            continue
-        if not isinstance(rd, dict) or not ({"verifier_result", "agent_result", "exception_info"} & set(rd)):
-            continue
+    for rf, rd in iter_trial_results(job_dir):
         tn = harbor_task_id(str(rd.get("task_name") or rf.parent.name.split("__", 1)[0]))
         vr = rd.get("verifier_result")
         rv = ((vr.get("rewards") if isinstance(vr, dict) else None) or {}).get("reward")

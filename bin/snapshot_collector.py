@@ -42,7 +42,7 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import modularrsi_rounds  # noqa: E402
-from harbor_scoring import score_harbor_trials  # noqa: E402
+from harbor_scoring import iter_trial_results, score_harbor_trials  # noqa: E402
 
 CODE_EXTS = {".py", ".ts", ".js", ".mjs", ".mts", ".tsx", ".jsx", ".sh"}
 PROMPT_EXTS = {".md", ".txt", ".yaml", ".yml", ".tmpl", ".prompt"}
@@ -1508,11 +1508,24 @@ def _parse_ahe_iteration_scores(yaml_fp: Path) -> dict[int, float]:
 
 def _ahe_trials_metrics(root_dir: Path) -> tuple[float | None, int | None, float | None]:
     """Harbor trial result.json files under root_dir (train benchmark, final_eval) -> (mean_pass_rate, total_tokens,
-    total_cost_usd), via the shared harbor_scoring.score_harbor_trials (no expected task list)."""
+    total_cost_usd). The score is the shared harbor_scoring.score_harbor_trials (no expected task list). Tokens and
+    cost are read from each trial's agent_result with _extract_tokens_cost as before (total_tokens, usage/summary
+    sub-dicts, a cost of 0 kept as 0), so these AHE columns do not change with the shared scorer."""
     sc = score_harbor_trials(root_dir)
     if sc is None:
         return None, None, None
-    return sc["avg_pass_rate"], sc["tokens"], sc["cost_usd"]
+    tok_sum, has_tok, cost_sum, has_cost = 0, False, 0.0, False
+    for _rf, d in iter_trial_results(root_dir):
+        ar = d.get("agent_result")
+        if isinstance(ar, dict):
+            t, u = _extract_tokens_cost(ar)
+            if t is not None:
+                tok_sum += t
+                has_tok = True
+            if u is not None:
+                cost_sum += u
+                has_cost = True
+    return sc["avg_pass_rate"], (tok_sum if has_tok else None), (round(cost_sum, 5) if has_cost else None)
 
 
 KIT_SPLIT_PATH = Path(__file__).resolve().parents[1] / "tb21_split.json"

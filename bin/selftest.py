@@ -1329,6 +1329,18 @@ def main() -> int:
             "task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
         (ahe_dir / "experiment" / "runs" / "iteration_001" / "evolve" / "nexau_in_memory_tracer.cleaned.json").write_text(
             json.dumps({"total_tokens": 800, "calculated_total_cost": "N/A", "messages": []}))
+        # AHE train / final_eval trials: tokens and cost as before the shared scorer (total_tokens, total_cost_usd,
+        # a cost of 0 kept as 0); the score comes from score_harbor_trials
+        ahe_tc = tmp / "ahe_tok_cost_job"
+        for tid, ar, rw in (("t1", {"n_input_tokens": 10, "n_output_tokens": 5, "cost_usd": 0.0}, 1.0),
+                            ("t2", {"total_tokens": 100, "total_cost_usd": 0.5}, 0.0)):
+            (ahe_tc / f"{tid}__x").mkdir(parents=True)
+            (ahe_tc / f"{tid}__x" / "result.json").write_text(json.dumps({
+                "task_name": f"terminal-bench/{tid}", "verifier_result": {"rewards": {"reward": rw}}, "agent_result": ar}))
+        assert snapshot_collector._ahe_trials_metrics(ahe_tc) == (0.5, 115, 0.5), snapshot_collector._ahe_trials_metrics(ahe_tc)
+        (ahe_tc / "t2__x" / "result.json").write_text(json.dumps({
+            "task_name": "terminal-bench/t2", "verifier_result": {"rewards": {"reward": 0.0}}, "agent_result": {"cost_usd": 0.0}}))
+        assert snapshot_collector._ahe_trials_metrics(ahe_tc) == (0.5, 15, 0.0), snapshot_collector._ahe_trials_metrics(ahe_tc)
         # posteval held-out set of this run (run/tasks-heldout, ahe_evo.py:468-472) and k (run.json heldout_k)
         (ahe_dir / "tasks-heldout" / "h1").mkdir(parents=True)
         (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 1}))
