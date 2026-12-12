@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Download, configure, run, and snapshot 11 popular open-source RSI frameworks across Gemini 4 & Claude 5 models."""
+"""Download, configure, run, and snapshot 4 harness self-improvement methods on TB2.1 across Gemini 4 & Claude 5 models."""
 from __future__ import annotations
 
 import argparse
@@ -266,7 +266,12 @@ def run_cmd(
     timeout: int | None = None,
     capture_output: bool = False,
 ) -> int | tuple[int, str]:
-    """Run command in its own process group so timeout kills the entire tree (not just direct child)."""
+    """Run command in its own process group so timeout kills the entire tree (not just direct child).
+
+    timeout None or <= 0 means no limit.
+    """
+    if not timeout or timeout <= 0:
+        timeout = None
     t_note = f"  (timeout={timeout}s)" if timeout else ""
     print(f"[cmd] {' '.join(cmd)}" + (f"  (cwd={cwd})" if cwd else "") + t_note)
     proc = subprocess.Popen(
@@ -298,7 +303,12 @@ def run_cmd(
 
 
 def max_run_seconds(cfg: dict[str, str]) -> int | None:
-    raw = cfg.get("MAX_RUN_SECONDS", "7200").strip()
+    """Wall-clock limit for one run_cmd call. Default 0 = no limit.
+
+    For Meta-Harness, PluginRSI and AHE one call wraps the whole multi-round search
+    (and the AHE / Meta-Harness held-out step is one more call), so a non-zero value bounds the whole search.
+    """
+    raw = cfg.get("MAX_RUN_SECONDS", "0").strip()
     if not raw:
         return None
     val = int(raw)
@@ -392,11 +402,31 @@ def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
         print(f"  {tool:10s}: {'OK -> ' + p if p else 'MISSING (required for TB2.1 Harbor containers)'}")
         if not p:
             ok = False
-    for opt in ("uv", "claude"):
-        p = shutil.which(opt)
-        print(f"  {opt:10s}: {'OK -> ' + p if p else 'not found (optional except claude for meta-harness)'}")
-
     fws = [x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()]
+    uv_p = shutil.which("uv")
+    if "meta-harness" in fws:
+        # Upstream run_eval.sh and validate_candidate call `uv run` unconditionally.
+        print(f"  {'uv':10s}: {'OK -> ' + uv_p if uv_p else 'MISSING (REQUIRED for meta-harness: upstream run_eval.sh / validate_candidate call `uv run`)'}")
+        if not uv_p:
+            ok = False
+    else:
+        print(f"  {'uv':10s}: {'OK -> ' + uv_p if uv_p else 'not found (optional; only meta-harness needs it)'}")
+    cl_p = shutil.which("claude")
+    print(f"  {'claude':10s}: {'OK -> ' + cl_p if cl_p else 'not found (optional; only META_HARNESS_PROPOSER_BACKEND=claude_cli needs it)'}")
+
+    # Bundled packages need Python >= 3.12 (ModularRSI, nexau, harbor-ljh); Meta-Harness TB2 needs >=3.12,<3.13.
+    # Every pip venv is created with the interpreter running this kit.
+    py_ver = sys.version_info[:2]
+    py_s = f"{py_ver[0]}.{py_ver[1]} ({sys.executable})"
+    if py_ver < (3, 12):
+        print(f"  {'python ver':10s}: FAIL {py_s} -- bundled packages need Python >= 3.12")
+        ok = False
+    elif py_ver >= (3, 13) and "meta-harness" in fws and not uv_p:
+        print(f"  {'python ver':10s}: WARN {py_s} -- meta-harness needs exactly 3.12 when uv is absent (TB2 pyproject: >=3.12,<3.13)")
+    else:
+        note = " (meta-harness: `uv sync` must find or download a 3.12 interpreter)" if py_ver >= (3, 13) and "meta-harness" in fws else ""
+        print(f"  {'python ver':10s}: OK {py_s}{note}")
+
     specs = parse_model_specs(cfg, cli_models)
     has_g = bool(cfg.get("GEMINI_API_KEY"))
     has_a = bool(cfg.get("ANTHROPIC_API_KEY"))
@@ -420,7 +450,7 @@ def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
             ok = False
 
     bundle = offline_bundle_dir(cfg)
-    print(f"  Offline   : {'FOUND -> ' + str(bundle) if bundle else 'not present (will use GitHub/PyPI/HF unless offline_bundle/ is supplied)'}")
+    print(f"  Offline   : {'FOUND -> ' + str(bundle) if bundle else 'not present (will clone the repos from GitHub unless offline_bundle/ is supplied)'}")
 
     # Live model discovery & reachability check (fails check if a required API endpoint is unreachable)
     if has_g and not custom_gateway_active(cfg):
@@ -727,11 +757,12 @@ def _try_collect_partial(
     proposer_model: str,
     solver_model: str,
     err: Exception,
+    extra_args: list[str] | None = None,
 ) -> None:
     snap_path: Path | None = None
     try:
         if run_dir.exists():
-            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model)
+            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model, extra_args=extra_args)
             print(f"[partial] Saved partial snapshot before abort -> {snap_path}")
     except Exception as snap_err:
         print(f"[partial] No collectable rounds yet for {framework}/{run_name}: {snap_err}")
@@ -745,6 +776,7 @@ def _collect_snapshot(
     out_dir: Path,
     proposer_model: str = "",
     solver_model: str = "",
+    extra_args: list[str] | None = None,
 ) -> Path:
     cmd = [
         sys.executable, str(BIN_DIR / "snapshot_collector.py"),
@@ -755,6 +787,7 @@ def _collect_snapshot(
         cmd.extend(["--proposer", proposer_model])
     if solver_model:
         cmd.extend(["--solver", solver_model])
+    cmd.extend(extra_args or [])
     run_cmd(cmd)
     return out_dir / "rounds.json"
 
@@ -824,6 +857,126 @@ def _patch_meta_harness_tb2(tb2: Path) -> None:
             pass
 
 
+MH_BASELINE_IMPORTS = {"agents.baseline_kira:AgentHarness", "agents.baseline_terminus2:AgentHarness"}
+MH_BASELINE_NAMES = {"kira-baseline", "terminus2-baseline"}
+
+
+def mh_best_evolved(log_dir: Path) -> tuple[str, str] | None:
+    """Return (agent, import_path) of the best evolved Meta-Harness candidate, or None.
+
+    Upstream frontier_val.json `_best` holds only {agent, avg_pass_rate}; the import path is looked up in
+    evolution_summary.jsonl by agent name (meta_harness.py Phase Final). If `_best` is a baseline or
+    missing, take the evolved row with the highest avg_pass_rate (first one wins ties, like update_frontier).
+    Rows with an empty per_task dict were never benchmarked (invalid or crashed) and are skipped.
+    """
+    es_fp = log_dir / "evolution_summary.jsonl"
+    if not es_fp.is_file():
+        return None
+    rows: list[dict[str, Any]] = []
+    for ln in es_fp.read_text(errors="ignore").splitlines():
+        try:
+            r = json.loads(ln) if ln.strip() else None
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        imp = str(r.get("import_path") or "")
+        if not imp or imp in MH_BASELINE_IMPORTS or r.get("agent") in MH_BASELINE_NAMES:
+            continue
+        if "per_task" in r and not r.get("per_task"):
+            continue
+        rows.append(r)
+    if not rows:
+        return None
+    best_name = ""
+    fv_fp = log_dir / "frontier_val.json"
+    if fv_fp.is_file():
+        try:
+            best_name = str((json.loads(fv_fp.read_text()).get("_best") or {}).get("agent") or "")
+        except (json.JSONDecodeError, OSError, AttributeError):
+            best_name = ""
+    pick = next((r for r in rows if r.get("agent") == best_name), None)
+    if pick is None:
+        pick = rows[0]
+        for r in rows[1:]:
+            if float(r.get("avg_pass_rate") or 0) > float(pick.get("avg_pass_rate") or 0):
+                pick = r
+    return str(pick.get("agent") or ""), str(pick["import_path"])
+
+
+def mh_heldout_targets(log_dir: Path) -> list[tuple[str, str]]:
+    """Held-out targets: baseline_kira plus the best evolved candidate (label = agent module stem)."""
+    targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
+    best = mh_best_evolved(log_dir)
+    if best:
+        b_ag, b_imp = best
+        stem = b_imp.split(":", 1)[0].split(".")[-1]
+        targets.append((stem or b_ag, b_imp))
+    return targets
+
+
+MH_KEEP_AGENT_FILES = {"__pycache__", "__init__.py", "baseline_kira.py", "baseline_terminus2.py"}
+
+
+def _mh_unique_dest(dest: Path) -> Path:
+    return dest if not dest.exists() else dest.with_name(f"{dest.name}_{time.strftime('%Y%m%d_%H%M%S')}_{os.getpid()}")
+
+
+def mh_archive_other_runs(tb2: Path, archive_root: Path, run_name: str) -> list[Path]:
+    """Move (never delete) other model runs' data out of the shared tb2 workspace before `run_name` starts.
+
+    All model runs share one tb2 dir, and the proposer may read anything under it. Moves
+    logs/<other>/ and jobs/<other>/ to <archive_root>/<other>/{logs,jobs}/<other>/, and the previous run's
+    non-baseline agents/* to <archive_root>/<owner>/agents/ (baseline files are copied there too, so
+    `./rsi_kit.sh scan meta-harness <archive_root>/<other> <other>` still works). The current run's own
+    files stay in place (upstream layout). Returns the moved paths' new locations.
+    """
+    moved: list[Path] = []
+    for sub in ("logs", "jobs"):
+        base = tb2 / sub
+        if not base.is_dir():
+            continue
+        for d in sorted(base.iterdir()):
+            if not d.is_dir() or d.name == run_name:
+                continue
+            dest = _mh_unique_dest(archive_root / d.name / sub / d.name)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(d), str(dest))
+            moved.append(dest)
+    owner_fp = archive_root / ".tb2_agents_owner"
+    owner = owner_fp.read_text().strip() if owner_fp.is_file() else ""
+    agents_dir = tb2 / "agents"
+    if agents_dir.is_dir() and owner != run_name:
+        extra = [f for f in sorted(agents_dir.iterdir()) if f.name not in MH_KEEP_AGENT_FILES and (f.is_dir() or f.suffix == ".py")]
+        if extra:
+            ag_dest = archive_root / (owner or f"_unknown_{time.strftime('%Y%m%d_%H%M%S')}") / "agents"
+            ag_dest.mkdir(parents=True, exist_ok=True)
+            for keep in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
+                if (agents_dir / keep).is_file() and not (ag_dest / keep).exists():
+                    shutil.copy2(agents_dir / keep, ag_dest / keep)
+            for f in extra:
+                dest = _mh_unique_dest(ag_dest / f.name)
+                shutil.move(str(f), str(dest))
+                moved.append(dest)
+        # Bytecode of the moved agents (agents/__pycache__/<name>.cpython-*.pyc) is readable too; move it as well.
+        pyc_dir = agents_dir / "__pycache__"
+        keep_stems = {Path(k).stem for k in MH_KEEP_AGENT_FILES if k.endswith(".py")}
+        if pyc_dir.is_dir():
+            stale = [p for p in sorted(pyc_dir.iterdir()) if p.is_file() and p.name.split(".", 1)[0] not in keep_stems]
+            if stale:
+                pyc_dest = archive_root / (owner or f"_unknown_{time.strftime('%Y%m%d_%H%M%S')}") / "agents_pycache"
+                pyc_dest.mkdir(parents=True, exist_ok=True)
+                for p in stale:
+                    dest = _mh_unique_dest(pyc_dest / p.name)
+                    shutil.move(str(p), str(dest))
+                    moved.append(dest)
+    archive_root.mkdir(parents=True, exist_ok=True)
+    owner_fp.write_text(run_name + "\n")
+    if moved:
+        print(f"[meta-harness] Moved {len(moved)} item(s) of other runs out of the tb2 workspace -> {archive_root}")
+    return moved
+
+
 def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     tb2 = wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
@@ -872,6 +1025,12 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
         env["LITELLM_API_BASE"] = cfg.get("CUSTOM_BASE_URL", "")
 
     run_name = f"{eff_slug}_tb21_m{views['m_train']}_{iters}r"
+    # Keep other model runs' logs/jobs/agents out of reach of this run's proposer (MH-4)
+    mh_archive_other_runs(tb2, wr / "mh_archive", run_name)
+    # Held-out jobs and summary live outside tb2 so no later proposer can read them
+    ho_root = wr / "mh_heldout" / run_name
+    ho_sum_fp = ho_root / "heldout_summary.json"
+    collect_args = ["--mh-heldout-summary", str(ho_sum_fp)]
     print(f"[meta-harness] TB2.1 aligned ({backend} proposer): {views['m_train']} train tasks x {iters}r (k={trials}) | proposer={env['META_HARNESS_PROPOSER_MODEL']} | solver={exec_litellm}")
     py = ["uv", "run", "python"] if (shutil.which("uv") and not (tb2 / ".venv" / "bin" / "python").exists()) else [str(tb2 / ".venv" / "bin" / "python")]
     timeout_s = max_run_seconds(cfg)
@@ -886,20 +1045,11 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
             ho_env = env.copy()
             ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
             log_dir = tb2 / "logs" / run_name
-            eval_targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
-            fv_fp = log_dir / "frontier_val.json"
-            if fv_fp.is_file():
-                try:
-                    best_meta = json.loads(fv_fp.read_text()).get("_best") or {}
-                    b_imp = best_meta.get("import_path") or ""
-                    b_ag = best_meta.get("agent") or ""
-                    if b_imp and b_imp != "agents.baseline_kira:AgentHarness":
-                        stem = b_imp.split(":", 1)[0].split(".")[-1]
-                        eval_targets.append((stem or b_ag, b_imp))
-                except Exception:
-                    pass
+            eval_targets = mh_heldout_targets(log_dir)
+            if len(eval_targets) == 1:
+                print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
             ho_summary: dict[str, Any] = {}
-            ho_jobs_dir = tb2 / "jobs" / run_name / "heldout"
+            ho_jobs_dir = ho_root / "jobs"
             ho_jobs_dir.mkdir(parents=True, exist_ok=True)
             for label, imp_path in eval_targets:
                 jname = f"heldout_{label}"
@@ -928,12 +1078,10 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
                             "k_heldout": views["k_heldout"],
                         }
             if ho_summary:
-                res_dir = log_dir / "results"
-                res_dir.mkdir(parents=True, exist_ok=True)
-                (res_dir / "heldout_summary.json").write_text(json.dumps(ho_summary, indent=2) + "\n")
+                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
     except Exception as err:
-        _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err)
-    return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model)
+        _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err, extra_args=collect_args)
+    return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model, extra_args=collect_args)
 
 
 def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
@@ -1155,6 +1303,15 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
 MODULARRSI_ALL_SLOTS = ("agent_loop", "context_mgmt", "observation", "tools", "verification")
 
 
+def modularrsi_slot_snap_dirs(cfg: dict[str, str], snap_dir: Path) -> list[tuple[str, Path]]:
+    """(slot, snapshot dir) for each selected ModularRSI slot; one slot writes to snap_dir itself."""
+    raw_mod = cfg.get("MODULARRSI_MODULE", "all").strip() or "all"
+    slots = list(MODULARRSI_ALL_SLOTS) if raw_mod.lower() == "all" else [s.strip() for s in raw_mod.split(",") if s.strip()]
+    if len(slots) == 1:
+        return [(slots[0], snap_dir)]
+    return [(slot, snap_dir.parent / f"{snap_dir.name}__{slot}") for slot in slots]
+
+
 def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     mr = wr / "repos" / "modularrsi"
@@ -1168,17 +1325,21 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     p_key, p_base = spec.api_for(spec.proposer_provider, cfg)
     py = str(mr / ".venv" / "bin" / "python")
 
-    raw_mod = cfg.get("MODULARRSI_MODULE", "all").strip() or "all"
-    slots = list(MODULARRSI_ALL_SLOTS) if raw_mod.lower() == "all" else [s.strip() for s in raw_mod.split(",") if s.strip()]
+    slot_dirs = modularrsi_slot_snap_dirs(cfg, snap_dir)
+    skip_done = cfg.get("SKIP_DONE", "") == "1"
     conc = min(int(cfg.get("CONCURRENCY", "6")), 4)
     attempts = views["k_search"]
-    # Paper setup: REFLECT_EVERY=10 across all 5 slots (on 57 tasks, 20 reflections => ceil(20*10/57)=4 epochs/slot)
+    # REFLECT_EVERY=10 across all 5 slots. On 57 tasks: ceil(20*10/57)=4 epochs = 228 tasks/slot, about 22-23 reflections/slot
     reflect_every = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
     max_tasks = m_train
     epochs = max(1, math.ceil(iters * reflect_every / max(max_tasks, 1)))
 
     last_snap: Path | None = None
-    for locked_mod in slots:
+    for locked_mod, slot_snap_dir in slot_dirs:
+        if skip_done and (slot_snap_dir / "rounds.json").exists():
+            print(f"[skip] modularrsi slot {locked_mod} already has snapshot at {slot_snap_dir / 'rounds.json'}")
+            last_snap = slot_snap_dir / "rounds.json"
+            continue
         total_trials = max_tasks * epochs * attempts
         print(
             f"[modularrsi] TB2.1 paper setup ({locked_mod}): {max_tasks} tasks x {epochs} epochs x {attempts} attempts = "
@@ -1187,7 +1348,6 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
         run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
         arch_root = wr / "modularrsi_out" / run_name
         arch_root.mkdir(parents=True, exist_ok=True)
-        slot_snap_dir = snap_dir if len(slots) == 1 else (snap_dir.parent / f"{snap_dir.name}__{locked_mod}")
 
         env = base_api_env(cfg)
         env["PYTHON_BIN"] = py
@@ -1222,6 +1382,23 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     return last_snap
 
 
+def logged_cost_usd(snap_files: list[Path]) -> tuple[float | None, list[str]]:
+    """Sum summary.total_cost_usd over snapshot files. Returns (sum of known costs or None if none known,
+    files whose cost is unknown). Unknown costs are reported, not counted as 0."""
+    known: list[float] = []
+    unknown: list[str] = []
+    for fp in snap_files:
+        try:
+            c = json.loads(Path(fp).read_text()).get("summary", {}).get("total_cost_usd")
+        except Exception:
+            c = None
+        if isinstance(c, (int, float)) and not isinstance(c, bool):
+            known.append(float(c))
+        else:
+            unknown.append(str(fp))
+    return (round(sum(known), 4) if known else None), unknown
+
+
 RUNNERS = {
     "meta-harness": run_meta_harness,
     "pluginrsi": run_pluginrsi,
@@ -1254,7 +1431,7 @@ def main() -> int:
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
     ap.add_argument("--iters", type=int, default=None, help="Override ITERATIONS")
     ap.add_argument("--max-cost-usd", type=float, default=None, help="Override MAX_COST_USD outer budget stop")
-    ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS per-run wall timeout")
+    ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS (0 = no limit; one command wraps a whole search)")
     ap.add_argument("--skip-done", action="store_true", help="Skip (framework, model) pairs that already have rounds.json")
     args = ap.parse_args()
 
@@ -1270,6 +1447,8 @@ def main() -> int:
     cfg["MAX_COST_USD"] = str(max_cost)
     if args.max_run_seconds is not None:
         cfg["MAX_RUN_SECONDS"] = str(args.max_run_seconds)
+    if args.skip_done:
+        cfg["SKIP_DONE"] = "1"
     run_timeout = max_run_seconds(cfg)
 
     if args.action == "check":
@@ -1286,7 +1465,7 @@ def main() -> int:
 
         print(
             f"=== Planned Sweep: {len(targets)} framework(s) x {len(specs)} model(s) = {len(targets) * len(specs)} runs "
-            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-run timeout={run_timeout}s) ==="
+            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
         )
         if "modularrsi" in targets:
             m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
@@ -1309,9 +1488,10 @@ def main() -> int:
                 eff_prop, eff_solv, eff_slug = effective_pair_for(fw, spec, cfg)
                 pair_id = f"{fw}__{eff_slug}"
                 snap_dir = wr / "snapshots" / pair_id
-                snap_fp = snap_dir / "rounds.json"
-                if args.skip_done and snap_fp.exists():
-                    print(f"[skip] {pair_id} already has snapshot at {snap_fp}")
+                # ModularRSI with several slots writes one snapshot dir per slot (snapshots/<pair_id>__<slot>/)
+                snap_fps = [d / "rounds.json" for _, d in modularrsi_slot_snap_dirs(cfg, snap_dir)] if fw == "modularrsi" else [snap_dir / "rounds.json"]
+                if args.skip_done and all(fp.exists() for fp in snap_fps):
+                    print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in snap_fps)}")
                     continue
                 if max_cost > 0 and cumulative_cost_usd >= max_cost:
                     print(
@@ -1324,28 +1504,39 @@ def main() -> int:
                 t0 = time.time()
                 try:
                     out_jp = RUNNERS[fw](cfg, iters, spec, snap_dir)
-                    run_cost = None
-                    try:
-                        snap_sum = json.loads(Path(out_jp).read_text()).get("summary", {})
-                        if isinstance(snap_sum.get("total_cost_usd"), (int, float)):
-                            run_cost = float(snap_sum["total_cost_usd"])
-                            cumulative_cost_usd += run_cost
-                    except Exception:
-                        pass
+                    # ModularRSI: sum all slot snapshots of this model run, not only the last slot returned
+                    cost_files = [fp for fp in snap_fps if fp.exists()] if fw == "modularrsi" else [Path(out_jp)]
+                    run_cost, cost_unknown = logged_cost_usd(cost_files)
+                    if run_cost is not None:
+                        cumulative_cost_usd += run_cost
+                    if cost_unknown:
+                        print(f"[cost] {pair_id}: no logged cost in {len(cost_unknown)}/{len(cost_files)} snapshot(s); "
+                              f"logged_cost_usd={run_cost} covers the rest only")
                     status[pair_id] = {
                         "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": "ok",
                         "elapsed_s": round(time.time() - t0, 1), "logged_cost_usd": run_cost, "snapshot": str(out_jp),
                     }
+                    if cost_unknown:
+                        status[pair_id]["cost_unknown_snapshots"] = cost_unknown
                 except PartialRunError as pe:
                     st_label = "partial_timeout" if pe.timed_out else "partial_error"
                     print(f"[{st_label.upper()}] {pair_id} after {time.time() - t0:.1f}s: {pe}")
                     if pe.snapshot_path:
                         print(f"[continue] Partial snapshot preserved at {pe.snapshot_path}")
+                    # Count logged cost of what was snapshotted (all ModularRSI slots run so far)
+                    cost_files = [fp for fp in snap_fps if fp.exists()] if fw == "modularrsi" else (
+                        [Path(pe.snapshot_path)] if pe.snapshot_path and Path(pe.snapshot_path).exists() else [])
+                    run_cost, cost_unknown = logged_cost_usd(cost_files)
+                    if run_cost is not None:
+                        cumulative_cost_usd += run_cost
                     status[pair_id] = {
                         "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": st_label,
                         "elapsed_s": round(time.time() - t0, 1), "error": str(pe),
                         "snapshot": str(pe.snapshot_path) if pe.snapshot_path else None,
+                        "logged_cost_usd": run_cost,
                     }
+                    if cost_unknown:
+                        status[pair_id]["cost_unknown_snapshots"] = cost_unknown
                 except Exception as e:
                     print(f"[ERROR] {pair_id} failed after {time.time() - t0:.1f}s: {e}")
                     print("[continue] Keeping going with remaining runs...")

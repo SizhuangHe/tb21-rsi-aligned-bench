@@ -109,6 +109,9 @@ def main() -> int:
             except OSError:
                 alive = False
             assert not alive, f"grandchild pid {gc_pid} survived timeout killpg!"
+        # MAX_RUN_SECONDS default 0 = no limit; run_cmd treats 0 as no timeout (F1)
+        assert runner.max_run_seconds({}) is None and runner.max_run_seconds({"MAX_RUN_SECONDS": "0"}) is None
+        assert runner.run_cmd(["bash", "-c", "sleep 0.2"], timeout=0) == 0
 
         # 0d. Test TB2.1-only aligned view builder (zero overlap, identical M tasks across all 4 frameworks) + MH TB2 patch
         tb_mock = tmp / "tb21_mock"
@@ -141,6 +144,21 @@ def main() -> int:
         assert "HARBOR_TASKS_DIR" in (mh_tb_patch_dir / "scripts" / "run_eval.sh").read_text()
         mh_patched_src = (mh_tb_patch_dir / "meta_harness.py").read_text()
         assert "HARBOR_MODEL" in mh_patched_src and "mh_litellm_proposer.run" in mh_patched_src
+
+        # 0d1. ModularRSI per-slot snapshot dirs used by --skip-done (F5)
+        mr_snap = tmp / "snapshots" / "modularrsi__claude-haiku-5-5"
+        mr_slot_dirs = runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "all"}, mr_snap)
+        assert [d.name for _, d in mr_slot_dirs] == [f"modularrsi__claude-haiku-5-5__{s}" for s in runner.MODULARRSI_ALL_SLOTS]
+        assert runner.modularrsi_slot_snap_dirs({"MODULARRSI_MODULE": "tools"}, mr_snap) == [("tools", mr_snap)]
+        # Outer cost check sums all slot snapshots; unknown cost stays unknown (F6)
+        slot_costs = [1.5, None, 2.0, None, 0.25]
+        for (_, d), c in zip(mr_slot_dirs, slot_costs):
+            d.mkdir(parents=True)
+            (d / "rounds.json").write_text(json.dumps({"summary": {"total_cost_usd": c}}))
+        slot_fps = [d / "rounds.json" for _, d in mr_slot_dirs]
+        c_sum, c_unknown = runner.logged_cost_usd(slot_fps)
+        assert c_sum == 3.75 and c_unknown == [str(slot_fps[1]), str(slot_fps[3])], (c_sum, c_unknown)
+        assert runner.logged_cost_usd([slot_fps[1]]) == (None, [str(slot_fps[1])])
 
         # 0d2. End-to-end 3-turn mock test of pure-Python mh_litellm_proposer (tool calls + path confinement + JSON log)
         prop_ws = tmp / "mh_proposer_ws"
@@ -242,6 +260,75 @@ def main() -> int:
         assert len(mh_tb_r) == 2 and mh_tb_r[0]["label"] == "baseline_kira" and mh_tb_r[0]["score_test"] == 0.4
         assert mh_tb_r[1]["label"] == "iter1_ctx" and mh_tb_r[1]["score_val"] == 0.65 and mh_tb_r[1]["score_test"] == 0.55
         assert mh_tb_r[1]["tokens"] == 14000 and mh_tb_r[1]["cost_usd"] == 0.42
+
+        # 1c2. Shared tb2 workspace: current run has no logs yet -> never use another run's logs (F4)
+        mh_sh = tmp / "mh_shared"
+        (mh_sh / "agents").mkdir(parents=True)
+        (mh_sh / "agents" / "baseline_kira.py").write_text("class AgentHarness:\n    pass\n")
+        prev_log = mh_sh / "logs" / "claude-haiku-5-5_tb21_m57_20r"
+        (prev_log / "results").mkdir(parents=True)
+        (prev_log / "evolution_summary.jsonl").write_text(json.dumps({
+            "iteration": 1, "agent": "iter1_prev", "import_path": "agents.iter1_prev:AgentHarness",
+            "avg_pass_rate": 0.5, "per_task": {"t1": 0.5}}) + "\n")
+        (prev_log / "results" / "heldout_summary.json").write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.33}}))
+        (mh_sh / "logs" / "claude-sonnet-5-5_tb21_m57_20r").mkdir(parents=True)
+        mh_sh_r = snapshot_collector.collect_meta_harness(mh_sh, run_name="claude-sonnet-5-5_tb21_m57_20r")
+        assert [r["label"] for r in mh_sh_r] == ["baseline_kira"], mh_sh_r
+        assert all(r["score_test"] is None and r["score_val"] is None for r in mh_sh_r), f"foreign run score attached: {mh_sh_r}"
+
+        # 1c3. Before a new MH model run, other runs' logs/jobs/agents leave the shared tb2 workspace (F7 / MH-4)
+        mh_ws = tmp / "mh_ws_tb2"
+        (mh_ws / "agents").mkdir(parents=True)
+        for fn in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
+            (mh_ws / "agents" / fn).write_text("class AgentHarness:\n    pass\n")
+        (mh_ws / "agents" / "iter1_a.py").write_text("class AgentHarness:\n    def run(self):\n        return 1\n")
+        (mh_ws / "logs" / "runA").mkdir(parents=True)
+        (mh_ws / "logs" / "runA" / "evolution_summary.jsonl").write_text(json.dumps({
+            "iteration": 1, "agent": "iter1_a", "import_path": "agents.iter1_a:AgentHarness", "avg_pass_rate": 0.5, "per_task": {"t1": 0.5}}) + "\n")
+        (mh_ws / "jobs" / "runA" / "heldout" / "heldout_baseline_kira").mkdir(parents=True)
+        (mh_ws / "logs" / "runB").mkdir(parents=True)
+        mh_arch = tmp / "work_mh" / "mh_archive"
+        mh_arch.mkdir(parents=True)
+        (mh_arch / ".tb2_agents_owner").write_text("runA\n")
+        runner.mh_archive_other_runs(mh_ws, mh_arch, "runB")
+        assert sorted(p.name for p in (mh_ws / "logs").iterdir()) == ["runB"] and not (mh_ws / "jobs" / "runA").exists()
+        assert sorted(p.name for p in (mh_ws / "agents").iterdir()) == ["__init__.py", "baseline_kira.py", "baseline_terminus2.py"]
+        assert (mh_arch / "runA" / "logs" / "runA" / "evolution_summary.jsonl").is_file()
+        assert (mh_arch / "runA" / "jobs" / "runA" / "heldout" / "heldout_baseline_kira").is_dir()
+        assert (mh_arch / "runA" / "agents" / "iter1_a.py").is_file()
+        assert (mh_arch / ".tb2_agents_owner").read_text().strip() == "runB"
+        arch_r = snapshot_collector.collect_meta_harness(mh_arch / "runA", run_name="runA")
+        assert [r["label"] for r in arch_r] == ["baseline_kira", "iter1_a"], arch_r
+        ho_out = tmp / "work_mh" / "mh_heldout" / "runB" / "heldout_summary.json"
+        ho_out.parent.mkdir(parents=True)
+        ho_out.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.2}}))
+        ws_r = snapshot_collector.collect_meta_harness(mh_ws, run_name="runB", heldout_summary=ho_out)
+        assert ws_r[0]["label"] == "baseline_kira" and ws_r[0]["score_test"] == 0.2, ws_r
+
+        # 1d. MH held-out targets from upstream logs: frontier_val.json `_best` has no import_path (MH-1 / KF-10)
+        mh_ho_log = tmp / "mh_ho" / "logs" / "run_x"
+        mh_ho_log.mkdir(parents=True)
+        (mh_ho_log / "frontier_val.json").write_text(json.dumps({
+            "build-cython-ext": {"best_agent": "iter2_retry", "pass_rate": 1.0},
+            "_best": {"agent": "iter2_retry", "avg_pass_rate": 0.6},
+        }))
+        (mh_ho_log / "evolution_summary.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"iteration": 1, "agent": "iter1_ctx", "import_path": "agents.iter1_ctx:AgentHarness", "avg_pass_rate": 0.5,
+             "per_task": {"build-cython-ext": 0.5}, "hypothesis": "", "changes": "", "delta": 0.1, "outcome": "50.0% (+10.0%)"},
+            {"iteration": 1, "agent": "iter1_bad", "import_path": "agents.iter1_bad:AgentHarness", "avg_pass_rate": 0.0,
+             "per_task": {}, "hypothesis": "", "changes": "", "delta": -0.4, "outcome": "failed"},
+            {"iteration": 2, "agent": "iter2_retry", "import_path": "agents.iter2_retry:AgentHarness", "avg_pass_rate": 0.6,
+             "per_task": {"build-cython-ext": 1.0}, "hypothesis": "", "changes": "", "delta": 0.1, "outcome": "60.0% (+10.0%)"},
+        ]))
+        ho_targets = runner.mh_heldout_targets(mh_ho_log)
+        assert ho_targets == [("baseline_kira", "agents.baseline_kira:AgentHarness"), ("iter2_retry", "agents.iter2_retry:AgentHarness")], ho_targets
+        # `_best` is still a baseline -> best evolved row by avg_pass_rate
+        (mh_ho_log / "frontier_val.json").write_text(json.dumps({"_best": {"agent": "kira-baseline", "avg_pass_rate": 0.7}}))
+        assert runner.mh_heldout_targets(mh_ho_log)[1] == ("iter2_retry", "agents.iter2_retry:AgentHarness")
+        # No benchmarked evolved candidate -> baseline only
+        (mh_ho_log / "evolution_summary.jsonl").write_text(json.dumps(
+            {"iteration": 1, "agent": "iter1_bad", "import_path": "agents.iter1_bad:AgentHarness", "avg_pass_rate": 0.0, "per_task": {}}) + "\n")
+        assert runner.mh_heldout_targets(mh_ho_log) == [("baseline_kira", "agents.baseline_kira:AgentHarness")]
 
         # 2. pluginrsi REAL upstream layout: run/ + harness.yaml ref + beam/slots + state.json + heldout_report.json + iteration_usage.json (KC-4)
         pr_exp = tmp / "pr_exp"
