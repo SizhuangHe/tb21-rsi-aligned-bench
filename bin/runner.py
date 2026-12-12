@@ -719,6 +719,10 @@ def _clone_or_extract_repo(fw: str, dest: Path, bundle: Path | None) -> None:
 
 
 MH_DEAD_TB_PIN = "1a6ffa9674b571da0ed040c470cb40c4d85f9b9b"
+# harbor-ljh pins daytona>=0.121.0 only and imports daytona in harbor.environments.factory for every run; daytona 2.x
+# no longer exports AsyncSandbox at the package root (ImportError). Pin the versions in harbor-ljh's uv.lock.
+AHE_KIT_CONSTRAINTS = [f"{n}==0.130.0" for n in ("daytona", "daytona-api-client", "daytona-api-client-async",
+                                                 "daytona-toolbox-api-client", "daytona-toolbox-api-client-async")]
 
 
 def _mh_drop_dead_tb_pin(pyproject: Path) -> None:
@@ -830,6 +834,9 @@ yaml.safe_dump(y, open(p, 'w'), sort_keys=False, allow_unicode=True)
                 c_txt = evo_dir / "constraints.txt"
                 if c_txt.is_file():
                     install_pkgs = ["-c", str(c_txt), *install_pkgs]
+                kit_c = evo_dir / "kit-constraints.txt"
+                kit_c.write_text("".join(f"{ln}\n" for ln in AHE_KIT_CONSTRAINTS))
+                install_pkgs = ["-c", str(kit_c), *install_pkgs]
                 run_cmd(_pip_cmd(py, install_pkgs, bundle), cwd=evo_dir)
             else:
                 if shutil.which("uv") and not (bundle and (bundle / "wheels").is_dir()):
@@ -1558,6 +1565,8 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
                     meta = json.loads(rj.read_text())
                     meta["n_search_tasks"] = m_train
                     rj.write_text(json.dumps(meta, indent=1) + "\n")
+        ahe_apply_proposer_sampling(py, run_out / "config.yaml", ahe_evo_dir / ".build" / "adb_src",
+                                    ahe_drop_sampling(cfg, spec.proposer_model, "AHE_EVOLVE_DROP_SAMPLING"))
         search_timed_out = {"v": False}
 
         def ahe_search() -> None:
@@ -1719,16 +1728,54 @@ def mh_solver_temperature_env(cfg: dict[str, str], solver_model: str, env: dict[
     return t
 
 
-def ahe_drop_sampling(cfg: dict[str, str], solver_model: str) -> bool:
+def ahe_drop_sampling(cfg: dict[str, str], model: str, key: str = "AHE_DROP_SAMPLING") -> bool:
     """AHE_DROP_SAMPLING: pass upstream `ahe_evo.py prepare --drop-sampling` (removes temperature and top_p from the
     solver's code_agent.yaml; upstream sends temperature 0.7, top_p 0.95). 'auto' (default) = on for a claude-*
-    solver (Claude 5 rejects any temperature), else off; '1' / '0' force it."""
-    raw = (cfg.get("AHE_DROP_SAMPLING", "auto") or "auto").strip().lower()
+    solver (Claude 5 rejects any temperature), else off; '1' / '0' force it.
+    AHE_EVOLVE_DROP_SAMPLING (key=..., model = proposer) uses the same rule for the proposer side
+    (ahe_apply_proposer_sampling)."""
+    raw = (cfg.get(key, "auto") or "auto").strip().lower()
     if raw == "auto":
-        return strip_provider_prefix(solver_model).lower().startswith("claude-")
+        return strip_provider_prefix(model).lower().startswith("claude-")
     if raw in ("1", "0"):
         return raw == "1"
-    raise ValueError(f"AHE_DROP_SAMPLING must be auto, 1 or 0, got {raw!r}")
+    raise ValueError(f"{key} must be auto, 1 or 0, got {raw!r}")
+
+
+AHE_PROPOSER_SAMPLING_CODE = """
+import importlib.util, sys, yaml
+from pathlib import Path
+run_cfg, adb_src_cfg, drop = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+if drop and run_cfg.is_file():
+    c = yaml.safe_load(run_cfg.read_text())
+    for key in ("evolve_agent", "explore_agent_patch"):
+        c.setdefault(key, {}).setdefault("llm_config", {})["temperature"] = None
+    run_cfg.write_text(yaml.safe_dump(c, sort_keys=False))
+    print("[ahe] proposer: temperature null in config.yaml evolve_agent / explore_agent_patch (AHE_EVOLVE_DROP_SAMPLING)")
+if adb_src_cfg:
+    spec = importlib.util.find_spec("agent_debugger_core")
+    dst = Path(list(spec.submodule_search_locations)[0]) / "runtime" / "agent_config.yaml"
+    y = yaml.safe_load(Path(adb_src_cfg).read_text())
+    if drop:
+        for k in ("temperature", "top_p"):
+            y.get("llm_config", {}).pop(k, None)
+    dst.write_text(yaml.safe_dump(y, sort_keys=False, allow_unicode=True))
+    print(f"[ahe] ADB agent_config.yaml temperature: {y.get('llm_config', {}).get('temperature')}")
+"""
+
+
+def ahe_apply_proposer_sampling(py: str, run_cfg: Path, adb_src: Path, drop: bool) -> None:
+    """Claude 5 rejects any temperature. The AHE proposer side sends one from: evolve_agent.yaml (0.7; the run's
+    config.yaml patches it through evolve_agent.llm_config), the explore agent (disabled; explore_agent_patch), the
+    ADB debugger agent (runtime/agent_config.yaml, 0.4; pip-installed non-editable) and nexau context compaction
+    (copies the agent's temperature, llm_config_utils.py:77). With drop: config.yaml sets temperature null in both
+    patches (AHE deep_merge keeps the null; nexau omits a None temperature, llm_config.py:183), and the installed
+    ADB agent_config.yaml is rewritten from the staged adb_src copy without temperature / top_p. Without drop the
+    installed ADB config is rewritten from adb_src unchanged, so a later non-Claude run gets 0.4 back.
+    The installed ADB config is shared by every AHE run in this work dir (runs are sequential)."""
+    adb_cfg = adb_src / "agent_debugger_core" / "runtime" / "agent_config.yaml"
+    run_cmd([py, "-c", AHE_PROPOSER_SAMPLING_CODE, str(run_cfg), str(adb_cfg) if adb_cfg.is_file() else "",
+             "1" if drop else "0"])
 
 
 def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any], spec: ModelSpec, iters: int,

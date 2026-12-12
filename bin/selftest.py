@@ -231,6 +231,9 @@ def main() -> int:
         ahe_seen: dict[str, object] = {}
 
         def ahe_e2e_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if cmd[1] == "-c":  # ahe_apply_proposer_sampling
+                ahe_seen["proposer_sampling"] = list(cmd[3:])
+                return (0, "") if capture_output else 0
             rd = Path(cmd[cmd.index("--run-dir") + 1])
             if cmd[2] == "prepare":
                 ahe_seen["prepare_argv"] = list(cmd)
@@ -265,6 +268,8 @@ def main() -> int:
         run_ahe_e2e("Command failed (rc=1): ahe_evo.py run")
         assert ahe_seen.get("loop_exit_at_posteval") is False, ahe_seen
         assert "--drop-sampling" in ahe_seen["prepare_argv"], ahe_seen  # S3: claude-haiku-5-5 solver
+        ps = ahe_seen["proposer_sampling"]  # claude-haiku-5-5 proposer: drop; no staged adb_src in this mock
+        assert ps[0].endswith("claude-haiku-5-5_tb21_m57_1r/config.yaml") and ps[1:] == ["", "1"], ps
         run_ahe_e2e("Command timed out after 5s: ahe_evo.py run")
         assert ahe_seen.get("loop_exit_at_posteval") is True, ahe_seen
 
@@ -429,6 +434,17 @@ def main() -> int:
         assert runner.ahe_drop_sampling({}, "claude-haiku-5-5") and runner.ahe_drop_sampling({}, "openai/claude-opus-5-5")
         assert not runner.ahe_drop_sampling({}, "gemini-4-neon") and not runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "0"}, "claude-x")
         assert runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "1"}, "gemini-4-neon")
+        # proposer side: AHE_EVOLVE_DROP_SAMPLING, same rule; applied to config.yaml + installed ADB config in run_ahe
+        ev_key = "AHE_EVOLVE_DROP_SAMPLING"
+        assert runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "0"}, "claude-haiku-5-5", ev_key)
+        assert not runner.ahe_drop_sampling({ev_key: "0"}, "claude-haiku-5-5", ev_key)
+        assert not runner.ahe_drop_sampling({}, "deepseek-v4-flash", ev_key)
+        compile(runner.AHE_PROPOSER_SAMPLING_CODE, "ahe_proposer_sampling", "exec")
+        assert "ahe_apply_proposer_sampling(py, run_out / \"config.yaml\"" in Path(runner.__file__).read_text()
+        # AHE daytona pin = the versions in harbor-ljh's uv.lock
+        ljh_lock = tomllib.loads((runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "harbor-ljh" / "uv.lock").read_text())
+        locked = {pk["name"]: pk["version"] for pk in ljh_lock["package"] if pk["name"].startswith("daytona")}
+        assert sorted(runner.AHE_KIT_CONSTRAINTS) == sorted(f"{n}=={v}" for n, v in locked.items()), locked
 
         # S4: staged ADB copy requires nexau from git; with the bundled nexau dir it becomes plain "nexau" (idempotent)
         adb_up = runner.KIT_DIR / "offline_bundle" / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source"

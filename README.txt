@@ -66,6 +66,7 @@
    - ModularRSI 的 solver temperature：Claude 5 不接受任何 temperature（HTTP 400），上游 ModularRSI 发 0。`MODULARRSI_SOLVER_TEMPERATURE=auto`（默认）在 solver 是 `claude-*` 时不发 temperature，其他模型保持上游值；设 `unset` 或一个数字可以覆盖。搜索（`evolve.sh`）和 held-out 都按这个设置。
    - Meta-Harness 的 solver temperature：上游 `scripts/run_eval.sh` 给每个 solver agent（baseline 和候选）传 `--ak temperature=0.7`。`MH_SOLVER_TEMPERATURE=auto`（默认）在 solver 是 `claude-*` 时传 `temperature=null`，即不发 temperature；其他模型保持 0.7。设 `unset` 或一个数字可以覆盖。
    - AHE 的 solver temperature：上游从 solver 的 `code_agent.yaml` 发 temperature 0.7 和 top_p 0.95。`AHE_DROP_SAMPLING=auto`（默认）在 solver 是 `claude-*` 时给上游 `prepare` 加 `--drop-sampling`，两项都去掉。设 `1` 或 `0` 可以覆盖。
+   - AHE 的 proposer temperature：evolve agent 发 0.7，ADB 调试 agent 发 0.4。`AHE_EVOLVE_DROP_SAMPLING=auto`（默认）在 proposer 是 `claude-*` 时两项都去掉。设 `1` 或 `0` 可以覆盖。
    - 没改的：AHE 的 evolve agent（`evolve_agent.yaml`，0.7）、agent debugger（0.4）、explore agent（0.2）和上下文压缩时的总结调用（0）也给 proposer 模型发 temperature，上游没有开关。Meta-Harness 的 proposer、ModularRSI 的 editor 和 composer、PluginRSI 都不发 temperature。
 5. **held-out 的标记**：
    - Meta-Harness、ModularRSI、AHE 用同一个打分函数：没有 `result.json` 的 held-out 试验记 0 分。
