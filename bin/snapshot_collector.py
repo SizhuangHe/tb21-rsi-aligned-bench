@@ -945,7 +945,9 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                     ],
                 })
                 continue
-            for fn in ("harness_recomposition.json", "plugin_mutation.json", "summary.json"):
+            # plugin_mutation.json / harness_recomposition.json beam[0] is the best-so-far incumbent of ANOTHER round: never
+            # read it as this round's candidate (D2). Only the legacy summary.json is still read by this fallback.
+            for fn in ("summary.json",):
                 fp = idir / fn
                 if not fp.exists():
                     continue
@@ -995,7 +997,20 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                 if best_cid:
                     break
             # No arbitrary index-sampling fallback: skip iteration if no valid candidate was recorded
-            if best_cid and (cands_dir / best_cid).is_dir():
+            if not best_cid and rounds and any((idir / fn).is_file() for fn in ("harness_recomposition.json", "plugin_mutation.json")):
+                # Iteration ran but proposed no usable recomposition candidate (partial run, slot dir missing):
+                # keep the row so CSV/QR columns stay stable, with no candidate and no score of any other round.
+                rounds.append({
+                    **{k: v for k, v in rounds[-1].items() if k not in (
+                        "round", "label", "added", "removed", "edited", "net_delta", "tokens", "cost_usd", "score_train",
+                        "score_val", "score_test", "heldout_valid_rows", "heldout_rows", "heldout_status", "candidate_status",
+                        "incumbent", "heldout_candidates")},
+                    "round": iter_num, "label": None, "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
+                    "tokens": tok, "cost_usd": usd, "score_train": None, "score_val": None, "score_test": None,
+                    "heldout_valid_rows": None, "heldout_rows": None, "heldout_status": None,
+                    "candidate_status": "no_recomposition_candidate", "incumbent": None, "heldout_candidates": [],
+                })
+            elif best_cid and (cands_dir / best_cid).is_dir():
                 tot, fls = resolve_candidate_tree(cands_dir / best_cid)
                 add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
                 prev_files = fls

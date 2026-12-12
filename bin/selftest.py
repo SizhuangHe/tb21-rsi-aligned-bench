@@ -495,6 +495,17 @@ def main() -> int:
         # heldout_report.json (finished search) is only a fallback for candidates without a state.json key
         (pr_run / "heldout_report.json").write_text(json.dumps({"results": {"c000004": {"mean_score": 0.11, "valid": True}}}))
         assert snapshot_collector.collect_pluginrsi(pr_exp)[3]["score_test"] == 0.11
+        # Partial run: iter_0004 has only plugin_mutation.json (beam = incumbent c000001) -> must NOT show the incumbent as round 4
+        (pr_run / "iterations" / "iter_0004").mkdir()
+        (pr_run / "iterations" / "iter_0004" / "plugin_mutation.json").write_text(json.dumps({
+            "iteration": 4, "phase": "plugin_mutation", "completed": False, "parent": "c000001", "slots": [], "beam": ["c000001"]}))
+        (pr_run / "heldout_report.json").write_text(json.dumps({"results": {"c000004": {"mean_score": 0.11, "valid": True},
+                                                                              "c000001": {"mean_score": 0.5, "valid": True}}}))
+        pr_part = snapshot_collector.collect_pluginrsi(pr_exp)
+        assert [r["round"] for r in pr_part] == [0, 1, 2, 3, 4], pr_part
+        assert pr_part[4]["label"] is None and pr_part[4]["score_test"] is None and pr_part[4]["score_val"] is None, pr_part[4]
+        assert pr_part[4]["candidate_status"] == "no_recomposition_candidate", pr_part[4]
+        assert pr_part[3]["score_test"] == 0.11
         payloads.append(snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_1r", pr_r))
 
         # 3. modularrsi REAL upstream layout: gen_used path + nested summary tokens + <modules_root>/active_bundle.json + archive status (KC-2, KC-5, MR-6)
