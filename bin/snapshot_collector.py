@@ -5,7 +5,8 @@ Aligned Core Agent-Harness Frameworks (Terminal-Bench 2.1 / Harbor):
   - meta-harness : logs/<run>/evolution_summary.jsonl (text_classification & TB2) + agents/*.py + results/**/test.json
   - pluginrsi    : run/iterations/iter_*/harness_recomposition.json slots[0] (round N candidate) + candidates/c* + plugin_library/
                    + state.json evaluation_keys final:heldout:<cid> -> evaluations/<eid>/evaluation.json + iteration_usage.json
-  - modularrsi   : gen_0..N/modules/ (library, status=active, active_bundle.json/per-slot) + progress.json (gen_used + summary tokens)
+  - modularrsi   : gen_0..N/modules/ (library, status=active, active_bundle.json/per-slot) + progress.json (gen_used + summary tokens);
+                   or a kit held-out root (rounds_manifest.json): merged 5-slot library per round + its held-out score
   - ahe          : experiment/runs/iteration_NNN/input/workspace + experiment/workspace + iteration_scores.yaml + heldout/
   - generic-git  : commit-by-commit scanner for any custom git-tracked harness repo
 
@@ -961,8 +962,45 @@ def _modularrsi_status_active_loc(mod_root: Path, cur_files: dict[str, list[str]
     return total
 
 
+def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
+    """Per-round rows of the merged 5-slot ModularRSI library (D2), from <ho_root>/rounds_manifest.json written by
+    runner.run_modularrsi_heldout. Round r = all slots after their r-th reflection; 'final' = all slots' last
+    library. score_test = held-out of that merged library (reused from the previous round when identical)."""
+    man = json.loads((ho_root / "rounds_manifest.json").read_text())
+    rows: list[dict[str, Any]] = []
+    prev_files: dict[str, list[str]] = {}
+    for rm in man.get("rounds") or []:
+        lib = Path(rm["lib_dir"])
+        mod_root = lib / "gen_0" / "modules"
+        born, excl, _ = _load_modularrsi_archive_meta(lib / "archive.json")
+        tot, fls = snapshot_directory(mod_root)
+        add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+        prev_files = fls
+        act_loc, act_src = _modularrsi_active_bundle_loc(mod_root, born_gen_map=born or None, excluded_keys=excl,
+                                                          gen_num=0 if rm["label"] == "r000" else None)
+        slots = rm.get("slots") or {}
+        rows.append({
+            "round": rm["round"], "label": rm["label"] + ("" if not rm.get("reused_from") else f" (={rm['reused_from']})"),
+            **tot, "active_bundle_loc": act_loc, "active_bundle_source": act_src,
+            "status_active_loc": _modularrsi_status_active_loc(mod_root, fls, excl),
+            "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+            "tokens": None, "cost_usd": None,
+            "score_train": None, "score_val": None, "score_test": rm.get("score_test"),
+            "heldout_n_trials": rm.get("heldout_n_trials"), "reused_from": rm.get("reused_from"),
+            "library_sha256": rm.get("sha256"),
+            "slot_gens": {s: v.get("gen") for s, v in slots.items()},
+            "slot_reflections": {s: v.get("reflections_done") for s, v in slots.items()},
+            "archive_sources": sorted({str(v.get("archive_source")) for v in slots.values()}),
+        })
+    return rows
+
+
 def collect_modularrsi(run_dir: Path) -> list[dict[str, Any]]:
-    """Collect per-generation snapshots from ModularRSI reporting library, status=active, and active_bundle scopes."""
+    """Collect per-generation snapshots from ModularRSI reporting library, status=active, and active_bundle scopes.
+
+    A held-out root of the kit (rounds_manifest.json) is collected as the merged per-round library instead."""
+    if (run_dir / "rounds_manifest.json").is_file():
+        return collect_modularrsi_merged(run_dir)
     gdirs = sorted(
         (d for d in run_dir.glob("gen_*") if d.is_dir() and re.match(r"^gen_\d+$", d.name) and (d / "modules").is_dir()),
         key=lambda d: int(d.name.split("_")[1]),

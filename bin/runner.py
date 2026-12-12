@@ -1400,6 +1400,120 @@ def modularrsi_slot_snap_dirs(cfg: dict[str, str], snap_dir: Path) -> list[tuple
     return [(slot, snap_dir.parent / f"{snap_dir.name}__{slot}") for slot in slots]
 
 
+def modularrsi_merged_snap_dir(snap_dir: Path) -> Path:
+    """Snapshot dir of the merged per-round ModularRSI libraries (D2 held-out curve)."""
+    return snap_dir.parent / f"{snap_dir.name}__merged"
+
+
+_MRSI_SEED_ARCHIVE_CODE = """
+import dataclasses, json, sys
+from pathlib import Path
+from harbor.agents.terminus_2_modular.library import build_default_library
+from harbor.agents.terminus_2_modular import archive as A
+lib = build_default_library(modules_root=Path(sys.argv[1]))
+Path(sys.argv[2]).write_text(json.dumps([dataclasses.asdict(e) for e in A.seed_from_library(lib, born_gen='gen_0')], indent=1))
+"""
+
+_MRSI_SMOKE_CODE = """
+import json, sys
+from pathlib import Path
+out = {}
+try:
+    from harbor.agents.terminus_2_modular.library import build_default_library
+    from harbor.agents.terminus_2_modular.self_evo.smoke_tests import run_fast_smoke
+    rep = run_fast_smoke(Path(sys.argv[1]))
+    out = dict(passed=rep.passed, failures=[str(f) for f in rep.all_failures()],
+               implementations=sorted(f'{i.type}/{i.name}' for i in build_default_library(modules_root=Path(sys.argv[1])).list_infos()))
+except Exception as exc:
+    out = dict(passed=False, failures=[f'{type(exc).__name__}: {exc}'])
+Path(sys.argv[2]).write_text(json.dumps(out, indent=1))
+"""
+
+
+def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any], spec: ModelSpec, iters: int,
+                           slot_roots: dict[str, Path], watch_roots: dict[str, Path], py: str, env: dict[str, str]) -> Path:
+    """D2: held-out (30 tasks x HELDOUT_TRIALS) of the merged per-round ModularRSI library, r = 0..iters (+ final).
+
+    Libraries are built by bin/modularrsi_rounds.py build_rounds; a round identical to the previous one reuses its
+    result. Job names carry the library hash, so a re-run reuses finished jobs of identical libraries.
+    Returns the held-out root (input of the 'modularrsi' collector: rounds_manifest.json).
+    """
+    import modularrsi_rounds as mrr  # bin/ is on sys.path (runner.py runs from bin/)
+
+    mr = Path(py).parent.parent.parent
+    out_root = wr / "modularrsi_heldout" / f"{spec.slug}_tb21_m{views['m_train']}_{iters}r"
+    out_root.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    count_untriggered = cfg.get("MODULARRSI_COUNT_UNTRIGGERED", "0").strip() == "1"
+    archive_mode = cfg.get("MODULARRSI_HELDOUT_ARCHIVE", "promotion").strip() or "promotion"
+    if archive_mode not in ("promotion", "reflection"):
+        raise ValueError(f"MODULARRSI_HELDOUT_ARCHIVE must be promotion or reflection, got {archive_mode!r}")
+
+    def seed_archive_fn(modules: Path) -> list[dict[str, Any]]:
+        fp = out_root / f"seed_archive_{stamp}.json"
+        run_cmd([py, "-c", _MRSI_SEED_ARCHIVE_CODE, str(modules), str(fp)], cwd=mr, env=env)
+        return json.loads(fp.read_text())
+
+    rounds = mrr.build_rounds(slot_roots, dict(watch_roots), out_root / f"libs_{stamp}", iters, seed_archive_fn,
+                              count_untriggered=count_untriggered, archive_mode=archive_mode)
+    k_h = views["k_heldout"]
+    expected = views["n_heldout"] * k_h
+    conc = int(cfg.get("CONCURRENCY", "6"))
+    jobs_dir = out_root / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    ho_env = env.copy()
+    ho_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    ho_env.setdefault("HARBOR_MODEL_INFO", mrr.EVALUATE_SH_MODEL_INFO)
+    ho_env["PATH"] = f"{Path(py).parent}{os.pathsep}{ho_env.get('PATH', '')}"
+    by_label: dict[str, dict[str, Any]] = {}
+    n_run = 0
+    for man in rounds:
+        lib = Path(man["lib_dir"])
+        if man["reused_from"]:
+            src = by_label[man["reused_from"]]
+            man.update({k: src.get(k) for k in ("score_test", "heldout_job", "heldout_n_trials", "heldout_n_no_reward",
+                                                "heldout_tokens")})
+            by_label[man["label"]] = man
+            continue
+        smoke_fp = lib / "SMOKE.json"
+        run_cmd([py, "-c", _MRSI_SMOKE_CODE, str(lib / "gen_0" / "modules"), str(smoke_fp)], cwd=mr, env=env, check=False)
+        man["smoke"] = json.loads(smoke_fp.read_text()) if smoke_fp.is_file() else None
+        base = f"{man['label']}_{man['sha256'][:12]}"
+        jname, sc = base, None
+        for n_try in range(1, 100):
+            jname = base if n_try == 1 else f"{base}_try{n_try}"
+            if not (jobs_dir / jname).exists():
+                break
+            sc = score_harbor_trials(jobs_dir / jname)
+            if sc and sc["n_trials"] >= expected:
+                print(f"[modularrsi] held-out {man['label']}: reuse finished job {jobs_dir / jname}")
+                break
+            sc = None
+        if sc is None:
+            cmd = mrr.harbor_heldout_cmd(py, views["heldout_tasks_dir"], env["MODEL"], env["API_BASE"], conc, k_h,
+                                         jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"])
+            run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
+            n_run += 1
+            sc = score_harbor_trials(jobs_dir / jname)
+        man.update({"score_test": sc["avg_pass_rate"] if sc else None, "heldout_job": str(jobs_dir / jname),
+                    "heldout_n_trials": sc["n_trials"] if sc else 0, "heldout_n_no_reward": sc["n_no_reward"] if sc else None,
+                    "heldout_tokens": sc["tokens"] if sc else None})
+        (lib / "MANIFEST.json").write_text(json.dumps(man, indent=1))
+        by_label[man["label"]] = man
+    fp = out_root / "rounds_manifest.json"
+    if fp.is_file():
+        fp.rename(out_root / f"rounds_manifest.prev_{stamp}.json")
+    fp.write_text(json.dumps({
+        "n_rounds": iters, "k_heldout": k_h, "n_heldout_tasks": views["n_heldout"],
+        "count_untriggered": count_untriggered, "archive_mode": archive_mode,
+        "slots": {s: str(r) for s, r in slot_roots.items()}, "watch": {s: str(r) for s, r in watch_roots.items()},
+        "rounds": rounds,
+    }, indent=1) + "\n")
+    print(f"[modularrsi] held-out: {len(rounds)} round point(s), {n_run} harbor job(s) run, "
+          f"{sum(1 for m in rounds if m['reused_from'])} reused (identical to the previous round) -> {fp}")
+    return out_root
+
+
 def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     mr = wr / "repos" / "modularrsi"
@@ -1422,8 +1536,22 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     max_tasks = m_train
     epochs = max(1, math.ceil(iters * reflect_every / max(max_tasks, 1)))
 
+    env = base_api_env(cfg)
+    env["PYTHON_BIN"] = py
+    env["MODEL"] = f"openai/{spec.proposer_model}"
+    env["API_BASE"] = p_base.rstrip("/")
+    env["HARBOR_EVO_API_KEY"] = p_key
+    env["OPENAI_API_KEY"] = p_key
+    env["ENVIRONMENT"] = "docker"
+
+    slot_roots: dict[str, Path] = {}
+    watch_roots: dict[str, Path] = {}
     last_snap: Path | None = None
     for locked_mod, slot_snap_dir in slot_dirs:
+        run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
+        arch_root = wr / "modularrsi_out" / run_name
+        slot_roots[locked_mod] = arch_root
+        watch_roots[locked_mod] = wr / "modularrsi_watch" / run_name
         if skip_done and (slot_snap_dir / "rounds.json").exists():
             print(f"[skip] modularrsi slot {locked_mod} already has snapshot at {slot_snap_dir / 'rounds.json'}")
             last_snap = slot_snap_dir / "rounds.json"
@@ -1433,41 +1561,65 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
             f"[modularrsi] TB2.1 paper setup ({locked_mod}): {max_tasks} tasks x {epochs} epochs x {attempts} attempts = "
             f"{total_trials} Docker trials (reflect_every={reflect_every}, ~{max_tasks * epochs // reflect_every} reflections)"
         )
-        run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
-        arch_root = wr / "modularrsi_out" / run_name
         arch_root.mkdir(parents=True, exist_ok=True)
 
-        env = base_api_env(cfg)
-        env["PYTHON_BIN"] = py
-        env["MODEL"] = f"openai/{spec.proposer_model}"
-        env["API_BASE"] = p_base.rstrip("/")
-        env["HARBOR_EVO_API_KEY"] = p_key
-        env["OPENAI_API_KEY"] = p_key
-        env["ENVIRONMENT"] = "docker"
-        env["SUPPORT_DATASET_DIR"] = str(views["modularrsi_support_dir"])
-        env["SUPPORT_SPLIT"] = "train"
-        env["SANITY_SOURCE"] = "batch"
-        env["HARBOR_SANITY_SOURCE"] = "batch"
-        env["HARBOR_SANITY_TASK_ROOT"] = str(views["modularrsi_support_dir"] / "tasks")
-        env["HARBOR_SANITY_N"] = "2"
-        env["LOCKED_MODULE"] = locked_mod
-        env["PROFILE"] = "train"
-        env["REFLECT_EVERY"] = str(reflect_every)
-        env["TASK_CONCURRENCY"] = str(conc)
-        env["EPOCHS"] = str(epochs)
-        env["MAX_TASKS"] = str(max_tasks)
-        env["ATTEMPTS"] = str(attempts)
-        env["MAX_LANES"] = "2"
-        env["RUN_ID"] = run_name
-        env["ARCHIVE_ROOT"] = str(arch_root)
+        s_env = env.copy()
+        s_env["SUPPORT_DATASET_DIR"] = str(views["modularrsi_support_dir"])
+        s_env["SUPPORT_SPLIT"] = "train"
+        s_env["SANITY_SOURCE"] = "batch"
+        s_env["HARBOR_SANITY_SOURCE"] = "batch"
+        s_env["HARBOR_SANITY_TASK_ROOT"] = str(views["modularrsi_support_dir"] / "tasks")
+        s_env["HARBOR_SANITY_N"] = "2"
+        s_env["LOCKED_MODULE"] = locked_mod
+        s_env["PROFILE"] = "train"
+        s_env["REFLECT_EVERY"] = str(reflect_every)
+        s_env["TASK_CONCURRENCY"] = str(conc)
+        s_env["EPOCHS"] = str(epochs)
+        s_env["MAX_TASKS"] = str(max_tasks)
+        s_env["ATTEMPTS"] = str(attempts)
+        s_env["MAX_LANES"] = "2"
+        s_env["RUN_ID"] = run_name
+        s_env["ARCHIVE_ROOT"] = str(arch_root)
 
+        # Sidecar: copy archive.json at every new reflection record (statuses change in place, no upstream history)
+        watch_roots[locked_mod].mkdir(parents=True, exist_ok=True)
+        with (watch_roots[locked_mod] / "watch.log").open("a") as wlog:
+            watcher = subprocess.Popen(
+                [sys.executable, str(BIN_DIR / "modularrsi_rounds.py"), "watch", "--archive", str(arch_root),
+                 "--out", str(watch_roots[locked_mod]), "--poll", cfg.get("MODULARRSI_WATCH_POLL", "30")],
+                stdout=wlog, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        slot_err: Exception | None = None
         try:
-            run_cmd(["bash", "scripts/evolve.sh"], cwd=mr, env=env, timeout=max_run_seconds(cfg))
+            run_cmd(["bash", "scripts/evolve.sh"], cwd=mr, env=s_env, timeout=max_run_seconds(cfg))
         except Exception as err:
-            _try_collect_partial("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model, spec.proposer_model, err)
+            slot_err = err
+        finally:
+            _stop_pid(watcher)  # its SIGTERM handler takes a last snapshot pass before exiting
+        if slot_err is not None:
+            _try_collect_partial("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model, spec.proposer_model, slot_err)
         last_snap = _collect_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
     assert last_snap is not None
+    if cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1":
+        merged_snap = modularrsi_merged_snap_dir(snap_dir)
+        ho_root = run_modularrsi_heldout(cfg, wr, views, spec, iters, slot_roots, watch_roots, py, env)
+        last_snap = _collect_snapshot("modularrsi", ho_root, f"{spec.slug}_merged_tb21_m{m_train}_{iters}r", merged_snap,
+                                      proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
     return last_snap
+
+
+def _stop_pid(proc: subprocess.Popen[Any]) -> None:
+    """Stop a process this kit started, by its PID only (SIGTERM, then SIGKILL after 60 s)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+    except ProcessLookupError:
+        pass
 
 
 def logged_cost_usd(snap_files: list[Path]) -> tuple[float | None, list[str]]:
@@ -1576,10 +1728,13 @@ def main() -> int:
                 eff_prop, eff_solv, eff_slug = effective_pair_for(fw, spec, cfg)
                 pair_id = f"{fw}__{eff_slug}"
                 snap_dir = wr / "snapshots" / pair_id
-                # ModularRSI with several slots writes one snapshot dir per slot (snapshots/<pair_id>__<slot>/)
+                # ModularRSI with several slots writes one snapshot dir per slot (snapshots/<pair_id>__<slot>/),
+                # plus snapshots/<pair_id>__merged/ for the per-round held-out curve of the merged library (D2)
                 snap_fps = [d / "rounds.json" for _, d in modularrsi_slot_snap_dirs(cfg, snap_dir)] if fw == "modularrsi" else [snap_dir / "rounds.json"]
-                if args.skip_done and all(fp.exists() for fp in snap_fps):
-                    print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in snap_fps)}")
+                done_fps = snap_fps + ([modularrsi_merged_snap_dir(snap_dir) / "rounds.json"]
+                                       if fw == "modularrsi" and cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1" else [])
+                if args.skip_done and all(fp.exists() for fp in done_fps):
+                    print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in done_fps)}")
                     continue
                 if max_cost > 0 and cumulative_cost_usd >= max_cost:
                     print(

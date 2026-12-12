@@ -19,6 +19,7 @@ BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
 import decode_qr  # noqa: E402
 import mh_litellm_proposer  # noqa: E402
+import modularrsi_rounds  # noqa: E402
 import qr_pure  # noqa: E402
 import render_photo_report  # noqa: E402
 import runner  # noqa: E402
@@ -509,6 +510,187 @@ def main() -> int:
         assert mr_r[2]["active_bundle_loc"] == 7 and mr_r[2]["status_active_loc"] == 9 and mr_r[2]["loc_total"] == 13
         assert mr_r[2]["unimported_py_loc"] == 0, f"slot modules falsely flagged as unimported: {mr_r[2]}"
         payloads.append(snapshot_collector.summarize_rounds("modularrsi", "gemini-4-neon_tools_2r", mr_r))
+
+        # 3a. D2 ModularRSI: reflection -> gen timeline, archive snapshots, merged per-round libraries, reuse, held-out
+        mr_seed_src = runner.KIT_DIR / "offline_bundle" / "repos" / "modularrsi" / "src" / "harbor" / "agents" / "terminus_2_modular" / "modules"
+        mr_ign = shutil.ignore_patterns("__pycache__", "*.pyc", ".*")
+
+        def mr_seed_archive(mods: Path) -> list[dict]:
+            # stands in for archive.seed_from_library(build_default_library(gen_0)) (needs the harbor venv)
+            out = []
+            for f in sorted(mods.glob("*/*.py")):
+                if f.stem == "__init__":
+                    continue
+                st = "excluded" if f.stem in ("editor_file_tools", "passthrough") else "active"
+                out.append({"name": f.stem, "type": f.parent.name, "niche": {}, "parent_ids": [], "addresses": "baseline",
+                            "change_type": "baseline", "born_gen": "gen_0", "status": st})
+            return out
+
+        def mr_refl(triggered=True, promoted=None, cand=None, promos=(), during=0, discard=None):
+            # dataclasses.asdict(ReflectionOutcome) as written by online_evo._save_progress (self_evo/state.py:29-56)
+            return {"triggered": triggered, "promoted_gen": promoted, "discard_reason": discard, "editor_n_edits": 0,
+                    "editor_committed": bool(promoted), "parent_mean_reward": 0.4, "sanity_passed": None, "sanity_break_reason": None,
+                    "sanity_per_task": [], "sanity_bundles": {}, "review_passed": bool(promoted), "review_verdict": None,
+                    "review_reason": None, "solver_groups_during_reflection": during, "review_reject_class": "none",
+                    "review_repair_brief": "", "candidate_gen_n": cand, "intent": "", "variant_meta_text": "",
+                    "editor_trajectory_path": None, "files_changed": [], "sanity_activation": None, "gates_passed": bool(promoted),
+                    "promotions": [{"gen": g, "proposal_id": f"p{i}", "lane": "AB"[i % 2], "intent": "", "variant_meta_text": "",
+                                    "files_changed": [], "gates": {}} for i, g in enumerate(promos)]}
+
+        def mr_slot(root: Path, gens_add: list[dict[str, str]], events: list[tuple[int, dict]], n_rec: int,
+                    archives: list[list[dict]], watch: Path | None) -> None:
+            # gen_0 = upstream package modules; gen_k = gen_{k-1} + gens_add[k-1] (staging.py: copy then promote)
+            shutil.copytree(mr_seed_src, root / "gen_0" / "modules", ignore=mr_ign)
+            for k, add in enumerate(gens_add, 1):
+                shutil.copytree(root / f"gen_{k - 1}" / "modules", root / f"gen_{k}" / "modules")
+                for rel, txt in add.items():
+                    (root / f"gen_{k}" / "modules" / rel).write_text(txt)
+            recs = [{"task_idx": i, "task_name": f"t{i}", "gen_used": str(root / "gen_0"), "reward": 0.0, "error": None,
+                     "roll": 0, "bundle_id": None, "k_group_invalid_reason": None, "trial_dir": None,
+                     "summary": {"task_name": f"t{i}", "trial_name": f"t{i}__x", "reward": 0.0, "exception_type": None,
+                                 "exception_message": None, "n_episodes": 3, "n_input_tokens": 1000, "n_output_tokens": 100},
+                     "reflection": None} for i in range(n_rec)]
+            (root / "archive.json").write_text(json.dumps(mr_seed_archive(root / "gen_0" / "modules")))
+            for (anchor, ev), arch in zip(events, archives):
+                recs[anchor]["reflection"] = ev
+                n_end = anchor + 1 + ev["solver_groups_during_reflection"]
+                (root / "archive.json").write_text(json.dumps(arch, indent=1))
+                (root / "progress.json").write_text(json.dumps(recs[:n_end], indent=2))
+                if watch is not None:
+                    modularrsi_rounds.snapshot_new_reflections(root, watch)
+            (root / "progress.json").write_text(json.dumps(recs, indent=2))
+
+        def mr_entry(t, n, born, st="active"):
+            return {"name": n, "type": t, "niche": {}, "parent_ids": [], "addresses": "", "change_type": "add", "born_gen": born, "status": st}
+
+        mr_work = tmp / "mr_d2"
+        seed_arch = mr_seed_archive(mr_seed_src)
+        A1 = seed_arch + [mr_entry("tools", "new_tool", "gen_1"), mr_entry("tool_helper", "h1", "gen_2")]
+        A2 = seed_arch + [mr_entry("tools", "new_tool", "gen_1", "superseded"), mr_entry("tool_helper", "h1", "gen_2")]
+        A4 = A2 + [mr_entry("tools", "new_tool2", "gen_3")]
+        T, TW = mr_work / "out" / "m_tools_tb21_m57_4r", mr_work / "watch" / "m_tools_tb21_m57_4r"
+        mr_slot(T, [{"tools/new_tool.py": "X = 1\n"}, {"tool_helper/h1.py": "H = 1\n"}, {"tools/new_tool2.py": "Y = 2\n"}], [
+            (9, mr_refl(promoted=str(T / "gen_2"), cand=1, promos=[str(T / "gen_1"), str(T / "gen_2")], during=2)),
+            (19, mr_refl(cand=3, discard="review rejected")),
+            (29, mr_refl(triggered=False)),  # all pending trials passed (online_evo.py:2119-2127)
+            (39, mr_refl(promoted=str(T / "gen_3"), cand=3, promos=[str(T / "gen_3")], during=1)),
+        ], 45, [A1, A2, A2, A4], TW)
+        O, OW = mr_work / "out" / "m_observation_tb21_m57_4r", mr_work / "watch" / "m_observation_tb21_m57_4r"
+        B2 = seed_arch + [mr_entry("observation", "obs2", "gen_1")]
+        mr_slot(O, [{"observation/obs2.py": "Z = 3\n"}], [
+            (9, mr_refl(cand=1, discard="sanity")),
+            (19, mr_refl(promoted=str(O / "gen_1"), cand=1, promos=[str(O / "gen_1")])),
+        ], 25, [seed_arch, B2], OW)
+
+        # Sidecar process as started by run_modularrsi; stopped by its PID (SIGTERM -> last pass)
+        w_out = mr_work / "watch_proc"
+        w_proc = subprocess.Popen([sys.executable, str(BIN / "modularrsi_rounds.py"), "watch", "--archive", str(T),
+                                   "--out", str(w_out), "--poll", "0.2"], start_new_session=True)
+        time.sleep(1.0)
+        runner._stop_pid(w_proc)
+        assert w_proc.returncode == 0 and sorted(p.name for p in (w_out / "reflections").iterdir()) == ["r001", "r002", "r003", "r004"]
+        tl = modularrsi_rounds.slot_timeline(T)
+        assert [(r["r"], r["reflection_seq"], r["current_gen"]) for r in tl] == [(1, 1, "gen_2"), (2, 2, "gen_2"), (3, 4, "gen_3")], tl
+        assert tl[0]["n_end"] == 12 and tl[2]["current_gen_promoted_at_seq"] == 4
+        assert [r["current_gen"] for r in modularrsi_rounds.slot_timeline(T, count_untriggered=True)] == ["gen_2", "gen_2", "gen_2", "gen_3"]
+        snap_meta = [json.loads((TW / "reflections" / f"r{i:03d}" / "SNAPSHOT.json").read_text()) for i in (1, 2, 3, 4)]
+        assert [m["exact"] for m in snap_meta] == [True] * 4 and [m["promoted_gen"] for m in snap_meta] == ["gen_2", None, None, "gen_3"]
+        # Watcher that missed reflections: the late copies are marked exact=False
+        late_w = mr_work / "watch_late"
+        modularrsi_rounds.snapshot_new_reflections(T, late_w)
+        assert [json.loads((late_w / "reflections" / f"r{i:03d}" / "SNAPSHOT.json").read_text())["exact"] for i in (1, 2, 3, 4)] == [False, False, False, True]
+
+        slot_roots = {"tools": T, "observation": O}
+        mr_rounds = modularrsi_rounds.build_rounds(slot_roots, {"tools": TW, "observation": OW}, mr_work / "libs_a", 4, mr_seed_archive)
+        assert [m["label"] for m in mr_rounds] == ["r000", "r001", "r002", "r003", "r004"]
+        assert [(m["slots"]["tools"]["gen"], m["slots"]["observation"]["gen"]) for m in mr_rounds] == [
+            ("gen_0", "gen_0"), ("gen_2", "gen_0"), ("gen_2", "gen_1"), ("gen_3", "gen_1"), ("gen_3", "gen_1")]
+        assert [m["reused_from"] for m in mr_rounds] == [None, None, None, None, "r003"], [m["reused_from"] for m in mr_rounds]
+        r2_lib = Path(mr_rounds[2]["lib_dir"])
+        assert (r2_lib / "gen_0" / "modules" / "tools" / "new_tool.py").is_file() and (r2_lib / "gen_0" / "modules" / "tool_helper" / "h1.py").is_file()
+        assert (r2_lib / "gen_0" / "modules" / "observation" / "obs2.py").is_file()
+        assert not (r2_lib / "gen_0" / "modules" / "tools" / "new_tool2.py").exists()
+        r2_arch = {(e["type"], e["name"]): e["status"] for e in json.loads((r2_lib / "archive.json").read_text())}
+        # promotion mode: tools statuses as right after the reflection that promoted gen_2 (seq 1), observation from seq 2
+        assert r2_arch[("tools", "new_tool")] == "active" and r2_arch[("observation", "obs2")] == "active"
+        assert r2_arch[("tools", "editor_file_tools")] == "excluded" and ("tools", "new_tool2") not in r2_arch
+        r0_lib = Path(mr_rounds[0]["lib_dir"])
+        assert modularrsi_rounds.tree_sha256(r0_lib / "gen_0" / "modules") == modularrsi_rounds.tree_sha256(T / "gen_0" / "modules")
+        assert json.loads((r0_lib / "archive.json").read_text()) == sorted(seed_arch, key=lambda e: (e["type"], e["name"]))
+        assert json.loads((Path(mr_rounds[4]["lib_dir"]) / "MANIFEST.json").read_text())["reused_from"] == "r003"
+        # 'final' point when a slot did more reflections than the round count; its round = the largest reflection count
+        mr_rounds_f = modularrsi_rounds.build_rounds(slot_roots, {"tools": TW, "observation": OW}, mr_work / "libs_f", 2, mr_seed_archive)
+        assert [m["label"] for m in mr_rounds_f] == ["r000", "r001", "r002", "final"] and mr_rounds_f[-1]["round"] == 3
+        assert (mr_rounds_f[-1]["slots"]["tools"]["gen"], mr_rounds_f[-1]["slots"]["observation"]["gen"]) == ("gen_3", "gen_1")
+        # archive status change without a promotion (rollback after the discarded reflection 2):
+        # promotion mode -> library unchanged, reused; reflection mode -> a new library
+        only_t = {"tools": T}
+        pm = modularrsi_rounds.build_rounds(only_t, {"tools": TW}, mr_work / "libs_pm", 2, mr_seed_archive)
+        rm_ = modularrsi_rounds.build_rounds(only_t, {"tools": TW}, mr_work / "libs_rm", 2, mr_seed_archive, archive_mode="reflection")
+        assert pm[2]["reused_from"] == "r001" and rm_[2]["reused_from"] is None
+        assert {(e["type"], e["name"]): e["status"] for e in json.loads((Path(rm_[2]["lib_dir"]) / "archive.json").read_text())}[("tools", "new_tool")] == "superseded"
+        # No archive snapshot (sidecar missing) -> slot's final archive.json, labelled inexact
+        nw = modularrsi_rounds.build_rounds(only_t, {"tools": None}, mr_work / "libs_nw", 1, mr_seed_archive)
+        assert nw[1]["slots"]["tools"]["archive_source"] == "final_archive_json_inexact"
+        # A change outside the slot's write scope (editor_file_tools._write_allowed) is a merge conflict
+        V = mr_work / "out" / "m_verification_tb21_m57_4r"
+        mr_slot(V, [{"tools/baseline.py": "BROKEN = 1\n"}], [(9, mr_refl(promoted=str(V / "gen_1"), cand=1, promos=[str(V / "gen_1")]))], 12, [seed_arch], None)
+        try:
+            modularrsi_rounds.build_rounds({"tools": T, "verification": V}, {"tools": TW, "verification": None}, mr_work / "libs_c", 1, mr_seed_archive)
+            raise AssertionError("expected MergeConflict")
+        except modularrsi_rounds.MergeConflict as exc:
+            assert "verification" in str(exc)
+        # harbor command = upstream evaluate.sh arguments with -p <held-out dir>, k=3
+        hcmd = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r001_x", Path("/lib/gen_0/modules"))
+        assert hcmd[hcmd.index("-p") + 1] == "/h" and hcmd[hcmd.index("-k") + 1] == "3" and "-d" not in hcmd
+        assert {"composer_scope=all", "composer_name=llm_dynamic", "locked_module_type=tools", "max_turns=200", "temperature=0",
+                "modules_root=/lib/gen_0/modules", "api_base=http://gw"} <= set(hcmd[i + 1] for i, a in enumerate(hcmd) if a == "--ak")
+
+        # Held-out driver with run_cmd replaced (no venv, no Docker): runs harbor only for non-reused rounds,
+        # reuses finished jobs of identical libraries on a re-run, and the collector reads the manifest
+        harbor_calls: list[str] = []
+        real_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if cmd[1] == "-c" and "seed_from_library" in cmd[2]:
+                Path(cmd[4]).write_text(json.dumps(mr_seed_archive(Path(cmd[3]))))
+            elif cmd[1] == "-c" and "run_fast_smoke" in cmd[2]:
+                Path(cmd[4]).write_text(json.dumps({"passed": True, "failures": []}))
+            elif "harbor.cli.main" in cmd:
+                jd = Path(cmd[cmd.index("-o") + 1]) / cmd[cmd.index("--job-name") + 1]
+                harbor_calls.append(jd.name)
+                mroot = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("modules_root=")))
+                good = (mroot / "tools" / "new_tool2.py").is_file()
+                for ti in range(30):
+                    for a in range(3):
+                        td = jd / f"h{ti}__{a}"
+                        td.mkdir(parents=True)
+                        (td / "result.json").write_text(json.dumps({"task_name": f"h{ti}", "verifier_result": {"rewards": {
+                            "reward": 1.0 if (ti < 15 and good) or ti < 3 else 0.0}}, "agent_result": {"n_input_tokens": 10, "n_output_tokens": 1}}))
+            return (0, "") if capture_output else 0
+
+        runner.run_cmd = fake_run_cmd
+        try:
+            ho_views = {"k_heldout": 3, "n_heldout": 30, "m_train": 57, "heldout_tasks_dir": mr_work / "heldout_tasks"}
+            ho_spec = runner.ModelSpec(raw="m", slug="m", proposer_model="m", proposer_provider="custom", solver_model="m", solver_provider="custom")
+            ho_env = {"MODEL": "openai/m", "API_BASE": "http://gw", "PATH": os.environ.get("PATH", "")}
+            ho_root = runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},
+                                                    str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            assert harbor_calls == [f"r00{i}_{mr_rounds[i]['sha256'][:12]}" for i in range(4)], harbor_calls
+            ho_man = json.loads((ho_root / "rounds_manifest.json").read_text())
+            assert [m["score_test"] for m in ho_man["rounds"]] == [0.1, 0.1, 0.1, 0.5, 0.5] and ho_man["rounds"][4]["reused_from"] == "r003"
+            assert ho_man["rounds"][3]["heldout_n_trials"] == 90 and ho_man["rounds"][1]["smoke"] == {"passed": True, "failures": []}
+            harbor_calls.clear()
+            time.sleep(1.1)  # new libs_<timestamp> dir
+            runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},
+                                          str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            assert harbor_calls == [], f"finished jobs of identical libraries must be reused: {harbor_calls}"
+        finally:
+            runner.run_cmd = real_run_cmd
+        mr_m_rows = snapshot_collector.collect_modularrsi(ho_root)
+        assert [r["round"] for r in mr_m_rows] == [0, 1, 2, 3, 4] and [r["score_test"] for r in mr_m_rows] == [0.1, 0.1, 0.1, 0.5, 0.5]
+        assert mr_m_rows[2]["slot_gens"] == {"tools": "gen_2", "observation": "gen_1"} and mr_m_rows[4]["reused_from"] == "r003"
+        assert mr_m_rows[3]["added"] == 1 and mr_m_rows[2]["archive_sources"] == ["snapshot"]
 
         # 3b. Cross-file unimported_py_loc edge cases (KC-6)
         cf_files = {
