@@ -383,8 +383,11 @@ def ensure_venv(venv_dir: Path) -> Path:
     if not (venv_dir / "bin" / "pip").exists():
         uv = shutil.which("uv")
         if not uv:
-            rc_note = f"rc={venv_rc}" if venv_rc is not None else "not run again: the venv dir already has bin/python"
-            raise RuntimeError(f"`{sys.executable} -m venv {venv_dir}` ({rc_note}) gave no pip, and `uv` is not installed. "
+            if venv_rc is None:  # dir left by an earlier failed attempt: run venv again (no --clear) to get its rc
+                venv_rc = run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False)
+            if (venv_dir / "bin" / "pip").exists():
+                return py
+            raise RuntimeError(f"`{sys.executable} -m venv {venv_dir}` (rc={venv_rc}) gave no pip, and `uv` is not installed. "
                                "Fix one of: install the python3-venv package (Debian/Ubuntu: sudo apt install python3-venv), "
                                "or install uv (https://docs.astral.sh/uv/); then run the download again.")
         print(f"[venv] `python -m venv` gave no pip (python3-venv missing?); using `uv venv --seed` for {venv_dir}")
