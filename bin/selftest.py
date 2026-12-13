@@ -361,6 +361,31 @@ def main() -> int:
         cj2 = copy.deepcopy(pr_d_up)
         runner.apply_pluginrsi_d1(cj2, {**_pr_params(57), "proposer_chat_json_mode": None})
         assert "chat_json_mode" not in cj2["proposer"]["agent"]
+        # PluginRSI solver output cap: 32768 for a claude-* solver (8192 truncated a long tool call, smoke 6), else
+        # upstream; the per-request timeout grows with it and never drops below upstream's
+        assert _yv("max_output_tokens") == "8192" and _yv("timeout_seconds") == "180.0"
+        assert runner.pluginrsi_solver_max_output_tokens({}, "claude-haiku-5-5") == 32768
+        assert runner.pluginrsi_solver_max_output_tokens({}, "openai/claude-sonnet-5-5") == 32768
+        assert runner.pluginrsi_solver_max_output_tokens({}, "deepseek-v4-flash") is None
+        assert runner.pluginrsi_solver_max_output_tokens({"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS": "upstream"}, "claude-haiku-5-5") is None
+        assert runner.pluginrsi_solver_max_output_tokens({"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS": "65536"}, "m") == 65536
+        for bad in ("0", "-5", "big"):
+            try:
+                runner.pluginrsi_solver_max_output_tokens({"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS": bad}, "m")
+                raise AssertionError(f"bad PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS {bad!r} must be refused")
+            except ValueError:
+                pass
+        so_up = copy.deepcopy(pr_d_up)
+        so_up["solver"].update(max_output_tokens=int(_yv("max_output_tokens")), timeout_seconds=float(_yv("timeout_seconds")))
+        so_up["proposer"]["agent"]["max_output_tokens"] = 16384
+        for n, want_t in ((32768, 360.0), (65536, 720.0), (4096, 180.0)):
+            so = copy.deepcopy(so_up)
+            runner.apply_pluginrsi_d1(so, {**_pr_params(57), "solver_max_output_tokens": n})
+            assert so["solver"]["max_output_tokens"] == n and so["solver"]["timeout_seconds"] == want_t, (n, so["solver"])
+            assert so["proposer"]["agent"]["max_output_tokens"] == 16384
+        so0 = copy.deepcopy(so_up)
+        runner.apply_pluginrsi_d1(so0, {**_pr_params(57), "solver_max_output_tokens": None})
+        assert so0["solver"] == {**so_up["solver"], "model": "m"}
         # per-trial compose project: the adapter (loaded with a stub harbor) and runner.pluginrsi_compose_project
         # give the same project name; cleanup removes only containers of this run's attempts
         import importlib.util, types

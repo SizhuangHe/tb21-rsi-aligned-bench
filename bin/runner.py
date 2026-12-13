@@ -1397,6 +1397,26 @@ def pluginrsi_chat_json_mode(cfg: dict[str, str], proposer_model: str) -> str | 
     raise ValueError(f"PLUGINRSI_CHAT_JSON_MODE must be auto, native or prompt, got {raw!r}")
 
 
+PLUGINRSI_CLAUDE_SOLVER_MAX_OUTPUT_TOKENS = 32768
+PLUGINRSI_SECONDS_PER_32K_TOKENS = 360.0
+
+
+def pluginrsi_solver_max_output_tokens(cfg: dict[str, str], solver_model: str) -> int | None:
+    """PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS -> upstream solver.max_output_tokens (8192). Smoke 6: a Haiku 5.5 solver on
+    adaptive-rejection-sampler wrote one tool call longer than 8192 tokens; the endpoint returned finish_reason length
+    with no text and no tool call, all 4 attempts alike, so every attempt ended as infra_error and held-out was
+    invalid. User decision 2026-12-12: raise it for Claude. auto (default) = 32768 for a claude-* solver, else
+    upstream's value (None = unchanged); upstream = unchanged; an integer forces it."""
+    raw = (cfg.get("PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return PLUGINRSI_CLAUDE_SOLVER_MAX_OUTPUT_TOKENS if strip_provider_prefix(solver_model).lower().startswith("claude-") else None
+    if raw == "upstream":
+        return None
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    raise ValueError(f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS must be auto, upstream or a positive integer, got {raw!r}")
+
+
 def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     """Apply the kit's overrides to the upstream configs/terminal_bench.yaml dict, in place (decision D1, 2026-12-12).
 
@@ -1449,6 +1469,14 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     d["proposer"]["agent"]["model"] = p["proposer_model"]
     if p.get("proposer_chat_json_mode"):
         d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
+    # Solver output cap (pluginrsi_solver_max_output_tokens). solver.timeout_seconds is the per-request HTTP timeout
+    # (model_transports.py); it grows with the cap at 360 s per 32768 tokens (upstream proposer: 16384 tokens /
+    # 360 s; Haiku 5.5 measured ~205 tokens/s), never below upstream's 180 s.
+    if p.get("solver_max_output_tokens"):
+        so = d["solver"]
+        so["max_output_tokens"] = int(p["solver_max_output_tokens"])
+        so["timeout_seconds"] = max(float(so.get("timeout_seconds") or 0),
+                                    PLUGINRSI_SECONDS_PER_32K_TOKENS * so["max_output_tokens"] / 32768)
     planned = pluginrsi_planned_rollouts(d, p["n_train_rows"], p["n_heldout_rows"])
     se["max_task_rollouts"] = planned * (1 + int(ev.get("infra_retry_attempts") or 0))
     return planned
@@ -1497,9 +1525,13 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         "heldout_jsonl": str(views["pluginrsi_heldout_jsonl"]), "concurrency": conc,
         "solver_model": spec.solver_model, "proposer_model": spec.proposer_model, "worker_python": py,
         "proposer_chat_json_mode": pluginrsi_chat_json_mode(cfg, spec.proposer_model),
+        "solver_max_output_tokens": pluginrsi_solver_max_output_tokens(cfg, spec.solver_model),
     }
     if d1_params["proposer_chat_json_mode"]:
         print(f"[pluginrsi] proposer chat_json_mode: {d1_params['proposer_chat_json_mode']} (PLUGINRSI_CHAT_JSON_MODE)")
+    if d1_params["solver_max_output_tokens"]:
+        print(f"[pluginrsi] solver max_output_tokens: {d1_params['solver_max_output_tokens']} (upstream 8192; "
+              f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS), per-request timeout scaled with it")
     patch_code = f"""
 import json, sys
 import yaml

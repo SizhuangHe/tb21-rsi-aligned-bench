@@ -69,6 +69,7 @@
    - AHE 的 proposer temperature：evolve agent 发 0.7，ADB 调试 agent 发 0.4。`AHE_EVOLVE_DROP_SAMPLING=auto`（默认）在 proposer 是 `claude-*` 时两项都去掉。设 `1` 或 `0` 可以覆盖。
    - AHE 的 effort：`AHE_API_TYPE=openai_chat_completion`（默认）时，`SOLVER_EFFORT` / `EVOLVE_EFFORT` 以 `reasoning_effort` 发出（Chat Completions 没有 `reasoning` 参数）；`openai_responses` 时按上游的 `reasoning: {effort}` 发。
    - PluginRSI 的 JSON 模式：上游 proposer 要求 `response_format: json_object`，Anthropic 的 OpenAI 兼容端点不接受。`PLUGINRSI_CHAT_JSON_MODE=auto`（默认）在 proposer 是 `claude-*` 时用上游的 `chat_json_mode: prompt`。设 `native` 或 `prompt` 可以覆盖。
+   - PluginRSI 的 solver 输出上限：上游每次 solver 调用最多输出 8192 token。Claude solver 有时一次工具调用就超过这个长度，端点于是既不返回文字也不返回工具调用，这次 attempt 记为 infra error。`PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS=auto`（默认）在 solver 是 `claude-*` 时用 32768，其他模型保持上游的 8192；设 `upstream` 或一个数字可以覆盖。单次请求超时随之放宽（每 32768 token 360 秒，不低于上游的 180 秒）。
    - AHE 的目标通过率：搜索通过率达到上游的 0.95 后，AHE 不做 evolve 就结束。`AHE_TARGET_PASS_RATE`（空 = 上游值）可以改；冒烟测试的几道题都做对时设 1.01，让 evolve 照常运行。
    - 没改的：AHE 的 evolve agent（`evolve_agent.yaml`，0.7）、agent debugger（0.4）、explore agent（0.2）和上下文压缩时的总结调用（0）也给 proposer 模型发 temperature，上游没有开关。Meta-Harness 的 proposer、ModularRSI 的 editor 和 composer、PluginRSI 都不发 temperature。
 5. **held-out 的标记**：
