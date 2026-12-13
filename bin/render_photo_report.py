@@ -50,24 +50,6 @@ def build_rounds_csv(runs: list[dict[str, Any]]) -> tuple[str, int]:
     return buf.getvalue(), n
 
 
-def display_csv(csv_text: str) -> str:
-    """CSV text for the HTML page: short header c01..c24, and '-' for every empty cell.
-
-    OCR drops runs of empty cells (',,,'), so a visible token keeps the columns in place.
-    rounds.csv on disk is not changed.
-    """
-    rows = list(csv.reader(io.StringIO(csv_text, newline="")))
-    out = [[f"c{i + 1:02d}" for i in range(len(CSV_HEADER))]]
-    out += [[c if c != "" else "-" for c in row] for row in rows[1:]]
-    buf = io.StringIO(newline="")
-    csv.writer(buf, lineterminator="\n").writerows(out)
-    return buf.getvalue()
-
-
-def column_legend() -> str:
-    return "  ".join(f"c{i + 1:02d}={name}" for i, name in enumerate(CSV_HEADER))
-
-
 def fmt_score(r: dict[str, Any]) -> str:
     for tag, k in (("te:", "score_test"), ("va:", "score_val"), ("tr:", "score_train")):
         v = r.get(k)
@@ -245,7 +227,6 @@ def render_photo_html(runs: list[dict[str, Any]], scorecard_txt: str, csv_text: 
   .hint {{ background:#f5f5f5; border-left:4px solid #111; padding:10px 14px; margin:12px 0 18px 0; font-size:13px; }}
   pre.card {{ background:#fafafa; border:1px solid #bbb; padding:14px; font-size:13px; line-height:1.35; overflow-x:auto; }}
   pre.csv {{ background:#fff; border:1px solid #bbb; padding:14px; font-family:Menlo, monospace; font-size:12px; line-height:1.4; white-space:pre; overflow:visible; display:inline-block; }}
-  .legend {{ font-size:12px; line-height:1.5; margin:6px 0; }}
 </style>
 </head>
 <body>
@@ -254,13 +235,11 @@ def render_photo_html(runs: list[dict[str, Any]], scorecard_txt: str, csv_text: 
     <b>How to send results back by phone:</b>
     1) Photograph the chart and the scorecard once.
     2) Zoom out (Cmd or Ctrl and minus) until the widest CSV line fits on the screen, then photograph the CSV section from top to bottom. Every line must appear complete in at least one photo. Overlapping photos are fine.
-    3) In the CSV, "-" means an empty cell. The header shows c01 to c24; the names are listed above it.
   </div>
   <div>{svg_chart}</div>
   <pre class="card">{html.escape(scorecard_txt)}</pre>
   <h2>rounds.csv ({n_rows} rows)</h2>
-  <div class="legend">{html.escape(column_legend())}</div>
-  <pre class="csv">{html.escape(display_csv(csv_text))}</pre>
+  <pre class="csv">{html.escape(csv_text)}</pre>
 </body>
 </html>
 """

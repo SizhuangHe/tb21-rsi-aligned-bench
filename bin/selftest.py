@@ -1629,14 +1629,8 @@ def main() -> int:
         html_out = (rep_dir / "PHOTO_SUMMARY.html").read_text()
         assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out
         assert f"rounds.csv ({n_src} rows)" in html_out
-        shown_csv = render_photo_report.display_csv(csv_text)
-        assert f'<pre class="csv">{html.escape(shown_csv)}</pre>' in html_out
-        shown_rows = list(csv.reader(io.StringIO(shown_csv, newline="")))
-        assert shown_rows[0] == [f"c{i + 1:02d}" for i in range(len(header))], shown_rows[0]
-        assert [[c if c != "-" else "" for c in r] for r in shown_rows[1:]] == csv_rows[1:], "display CSV does not map back to rounds.csv"
-        assert all("," not in ln.replace(",", "", 0) or ",," not in ln for ln in shown_csv.splitlines()), "empty cell not shown as '-'"
-        assert any(c == "-" for r in shown_rows[1:] for c in r), "fixture has empty cells but none shown as '-'"
-        assert render_photo_report.column_legend() in html.unescape(html_out) and "Zoom out" in html_out
+        assert f'<pre class="csv">{html.escape(csv_text)}</pre>' in html_out  # the page shows rounds.csv as is
+        assert "Zoom out" in html_out
         assert "N/A" in sc  # unmeasured metrics display N/A instead of fabricated 0
 
         print(

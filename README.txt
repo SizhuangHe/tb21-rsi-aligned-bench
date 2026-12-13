@@ -102,4 +102,4 @@
    ```
 3. **手机拍屏幕回传给 Sizhuang**：
    - 打开 `work/report/PHOTO_SUMMARY.html`：先拍一次趋势图和汇总表，再把浏览器缩小（Cmd 或 Ctrl 加减号），直到最宽的一行 CSV 能整行显示在屏幕上，然后从上到下拍 **`rounds.csv`** 这一节，保证每一行都至少在一张照片里完整出现；照片可以互相重叠。
-   - 页面上的 CSV 用 `-` 表示空格子，表头显示为 c01 到 c24，列名写在表头上方。数字由 Sizhuang 从照片里读回。`rounds.csv` 是 24 列，最后 3 列是累计搜索计算量；同一份文件也在 `work/report/rounds.csv`。
+   - 数字由 Sizhuang 从照片里读回。`rounds.csv` 是 24 列，最后 3 列是累计搜索计算量；同一份文件也在 `work/report/rounds.csv`。

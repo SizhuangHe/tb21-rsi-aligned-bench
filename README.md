@@ -98,4 +98,4 @@ Without GitHub access, carry in a git bundle file instead of cloning from GitHub
 ## Notes
 
 - Keep this repo private. The TB2.1 tasks carry the benchmark canary string and private test archives. Each source under `offline_bundle/repos/` keeps its own license files (ModularRSI: Apache 2.0 for the Harbor base, CC BY-NC 4.0 for its own parts, see `LICENSE-MODULARRSI.md`).
-- Results come back as phone photos of `work/report/PHOTO_SUMMARY.html` (chart, scorecard and the full `rounds.csv` as text). On the page, empty CSV cells show as `-` and the header shows `c01`..`c24` (names listed above it). Zoom out until the widest CSV line fits on screen before taking photos. The numbers are read back from the photos.
+- Results come back as phone photos of `work/report/PHOTO_SUMMARY.html` (chart, scorecard and the full `rounds.csv` as text). Zoom out until the widest CSV line fits on screen before taking photos. The numbers are read back from the photos.
