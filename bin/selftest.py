@@ -1,53 +1,27 @@
 #!/usr/bin/env python3
-"""Zero-API offline self-test using REAL upstream file layouts, schemas, killpg timeout, CSV header check, and Vision QR roundtrip."""
+"""Zero-API offline self-test using REAL upstream file layouts, schemas, killpg timeout, and rounds.csv / PHOTO_SUMMARY.html checks."""
 from __future__ import annotations
 
 import copy
 import csv
+import html
+import io
 import json
 import os
-import platform
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
-import zlib
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
-import decode_qr  # noqa: E402
 import mh_litellm_proposer  # noqa: E402
 import modularrsi_rounds  # noqa: E402
-import qr_pure  # noqa: E402
 import render_photo_report  # noqa: E402
 import runner  # noqa: E402
 import snapshot_collector  # noqa: E402
-
-
-def _write_qr_png(matrix: list[list[bool]], out_path: Path, scale: int = 6, quiet: int = 4) -> None:
-    """Pure-stdlib 8-bit grayscale PNG writer for real macOS Vision barcode decoding test."""
-    n = len(matrix)
-    dim = (n + 2 * quiet) * scale
-    rows = []
-    for y in range(dim):
-        my = y // scale - quiet
-        row = bytearray([0])  # filter type 0
-        for x in range(dim):
-            mx = x // scale - quiet
-            dark = (0 <= my < n and 0 <= mx < n and matrix[my][mx])
-            row.append(0 if dark else 255)
-        rows.append(bytes(row))
-    raw = b"".join(rows)
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 0, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-    out_path.write_bytes(png)
 
 
 def main() -> int:
@@ -1608,58 +1582,66 @@ def main() -> int:
                 vals = [r.get(key) for r in pl["rounds"] if r.get(key) is not None]
                 assert vals == sorted(vals), (pl["run_name"], key, vals)
 
-        # 12. Render SCORECARD + HTML + QR roundtrip + STRICT 21-col CSV alignment check (KC-1) + macOS Vision PNG roundtrip (KC-13)
+        # 12. Render report from the payload; check rounds.csv cell by cell against the source rounds and the HTML CSV section
         payload = {"runs": payloads}
-        chunks = render_photo_report.pack_qr_chunks(payload)
-        assert len(chunks) >= 1
-
-        png_paths: list[Path] = []
-        decoded_chunk_strs: list[str] = []
-        for idx, ch in enumerate(chunks, 1):
-            q = qr_pure.QRCode(ch)
-            recovered = qr_pure.decode_matrix(q.matrix).decode("utf-8")
-            assert recovered == ch, "QR matrix roundtrip mismatch"
-            decoded_chunk_strs.append(recovered)
-            png_fp = tmp / f"qr_{idx}.png"
-            _write_qr_png(q.matrix, png_fp)
-            png_paths.append(png_fp)
-
-        vision_note = "matrix-only"
-        if platform.system() == "Darwin" and shutil.which("swift"):
-            vision_strs = decode_qr.decode_images_vision(png_paths)
-            assert set(vision_strs) == set(chunks), f"macOS Vision QR mismatch: got {len(vision_strs)} vs {len(chunks)}"
-            decoded_chunk_strs = vision_strs
-            vision_note = f"macOS-Vision-PNG ({len(png_paths)} PNGs)"
-
-        reassembled = decode_qr.reassemble_chunks(decoded_chunk_strs)
-        assert len(reassembled["runs"]) == len(payloads)
-
-        dec_out = tmp / "decoded_out"
-        decode_qr.write_decoded(reassembled, dec_out)
-        with (dec_out / "decoded_rounds.csv").open() as f:
-            csv_rows = list(csv.reader(f))
+        rep_dir = tmp / "report_out"
+        src_files = []
+        for i, pl in enumerate(payloads):
+            fp = tmp / f"report_src_{i}.json"
+            fp.write_text(json.dumps(pl))
+            src_files.append(str(fp))
+        rc = subprocess.run([sys.executable, str(BIN / "render_photo_report.py"), *src_files, "--out-dir", str(rep_dir)],
+                            capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stderr
+        csv_text = (rep_dir / "rounds.csv").read_text()
+        csv_rows = list(csv.reader(io.StringIO(csv_text, newline="")))
         header = csv_rows[0]
-        assert len(header) == 24, f"expected 24 CSV headers, got {len(header)}: {header}"
-        assert header[:6] == ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added"]
-        assert header[-6:] == ["score_train", "score_val", "score_test", "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"]
-        for row in csv_rows[1:]:
-            assert len(row) == len(header), f"CSV header/row column mismatch: {len(row)} != {len(header)}: {row}"
-        # Verify ModularRSI gen_2 row values line up cleanly with exact CSV columns
+        expect_header = ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added", "removed", "edited",
+                         "tools", "skills", "hooks_or_mw", "prompt_chars", "non_code_loc", "test_loc", "unimported_py_loc",
+                         "branch_count", "tokens", "cost_usd", "score_train", "score_val", "score_test",
+                         "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"]
+        assert header == expect_header, header
+        n_src = sum(len(pl["rounds"]) for pl in payloads)
+        assert len(csv_rows) - 1 == n_src, (len(csv_rows) - 1, n_src)
+        defaults = {"round": 0, "added": 0, "removed": 0, "edited": 0}
+        k = 1
+        for pl in payloads:
+            for r in pl["rounds"]:
+                row = csv_rows[k]
+                k += 1
+                assert len(row) == 24, row
+                assert row[0] == str(pl["framework"]) and row[1] == str(pl["run_name"]), row
+                for col, cell in zip(expect_header[2:], row[2:]):
+                    v = r.get(col, defaults.get(col))
+                    if col == "active_bundle_loc" and v is None:
+                        v = r.get("loc_total")
+                    assert cell == ("" if v is None else str(v)), (pl["run_name"], r.get("round"), col, cell, v)
+        # ModularRSI gen_2 row values line up with the exact CSV columns
         mr_csv = [r for r in csv_rows[1:] if r[0] == "modularrsi" and r[2] == "2"][0]
         assert mr_csv[3] == "13" and mr_csv[4] == "7" and mr_csv[16] == "4700" and mr_csv[18] == "0.75", f"CSV column alignment error: {mr_csv}"
 
-        # R4: a row without a harness keeps empty size / diff cells after the QR round trip (not 0)
+        # R4: a row without a harness keeps empty size / diff cells in rounds.csv (not 0)
         err_csv = [r for r in csv_rows[1:] if r[1] == "m_merged_err" and r[2] == "2"][0]
         assert err_csv[3:8] == ["", "", "", "", ""] and err_csv[-3:] != ["", "", ""], err_csv
         sc = render_photo_report.render_scorecard_txt(payloads)
         assert any(ln.startswith("  2    N/A   N/A   N/A   N/A    N/A") for ln in sc.splitlines()), sc
-        html_out = render_photo_report.render_photo_html(payloads, sc, chunks)
-        assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out and "PHOTO 1 OF" in html_out
+        assert (rep_dir / "SCORECARD.txt").read_text() == sc
+        html_out = (rep_dir / "PHOTO_SUMMARY.html").read_text()
+        assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out
+        assert f"rounds.csv ({n_src} rows)" in html_out
+        shown_csv = render_photo_report.display_csv(csv_text)
+        assert f'<pre class="csv">{html.escape(shown_csv)}</pre>' in html_out
+        shown_rows = list(csv.reader(io.StringIO(shown_csv, newline="")))
+        assert shown_rows[0] == [f"c{i + 1:02d}" for i in range(len(header))], shown_rows[0]
+        assert [[c if c != "-" else "" for c in r] for r in shown_rows[1:]] == csv_rows[1:], "display CSV does not map back to rounds.csv"
+        assert all("," not in ln.replace(",", "", 0) or ",," not in ln for ln in shown_csv.splitlines()), "empty cell not shown as '-'"
+        assert any(c == "-" for r in shown_rows[1:] for c in r), "fixture has empty cells but none shown as '-'"
+        assert render_photo_report.column_legend() in html.unescape(html_out) and "Zoom out" in html_out
         assert "N/A" in sc  # unmeasured metrics display N/A instead of fabricated 0
 
         print(
             f"[selftest] PASS: v5 real-schema fixtures ({len(payloads)} runs, killpg timeout, custom GW, "
-            f"+++ /dev/null deletions, 24-col CSV aligned, {vision_note}, {len(chunks)} QR card(s))"
+            f"+++ /dev/null deletions, 24-col CSV aligned, rounds.csv {n_src} rows)"
         )
     return 0
 

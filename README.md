@@ -63,13 +63,13 @@ The upstream sources and the TB2.1 tasks are in this repo, so `download` does no
 
 - Meta-Harness, ModularRSI and AHE use one scoring function: a held-out trial with no `result.json` counts as 0.
 - PluginRSI keeps its upstream rule (`selection.py` `apply_quality_policy`): the mean is over usable rows only (status `completed` or `solver_limit`). Other rows are left out, not counted as 0. The mean is None when too few rows are usable.
-- Each row of `rounds.json` has `heldout_n_missing` (trials counted as 0 because they have no result; PluginRSI: held-out rows it left out of its own mean) and `heldout_error`, where known. They are not in the CSV or the QR cards.
+- Each row of `rounds.json` has `heldout_n_missing` (trials counted as 0 because they have no result; PluginRSI: held-out rows it left out of its own mean) and `heldout_error`, where known. They are not in the CSV.
 - A held-out job with no trial results at all keeps score None (not 0), and `heldout_error` is `no trial results`.
 
 ## Layout
 
 ```
-bin/                    runner, collectors, litellm proposer, QR report, selftest
+bin/                    runner, collectors, litellm proposer, photo report, selftest
 rsi_kit.sh, START.sh    entry points
 config.env.example      settings (START.sh writes config.env; it is git-ignored)
 tb21_split.json         57/30 split with task digests
@@ -98,4 +98,4 @@ Without GitHub access, carry in a git bundle file instead of cloning from GitHub
 ## Notes
 
 - Keep this repo private. The TB2.1 tasks carry the benchmark canary string and private test archives. Each source under `offline_bundle/repos/` keeps its own license files (ModularRSI: Apache 2.0 for the Harbor base, CC BY-NC 4.0 for its own parts, see `LICENSE-MODULARRSI.md`).
-- Results come back as phone photos of `work/report/PHOTO_SUMMARY.html` (QR cards); decode with `bin/decode_qr.py`.
+- Results come back as phone photos of `work/report/PHOTO_SUMMARY.html` (chart, scorecard and the full `rounds.csv` as text). On the page, empty CSV cells show as `-` and the header shows `c01`..`c24` (names listed above it). Zoom out until the widest CSV line fits on screen before taking photos. The numbers are read back from the photos.

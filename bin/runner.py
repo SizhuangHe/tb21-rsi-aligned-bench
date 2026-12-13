@@ -2183,7 +2183,7 @@ RUNNERS = {
 }
 
 
-def build_combined_report(cfg: dict[str, str], print_qr: bool = False) -> int:
+def build_combined_report(cfg: dict[str, str]) -> int:
     wr = work_root(cfg)
     snap_files = sorted(wr.glob("snapshots/*/rounds.json"))
     if not snap_files:
@@ -2194,14 +2194,12 @@ def build_combined_report(cfg: dict[str, str], print_qr: bool = False) -> int:
         *[str(p) for p in snap_files],
         "--out-dir", str(wr / "report"),
     ]
-    if print_qr:
-        cmd.append("--print-qr")
     return run_cmd(cmd)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Mai RSI Bloat Kit runner (4 core Agent-Harness RSI frameworks x multi-model sweep)")
-    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "qr"])
+    ap.add_argument("action", choices=["list", "check", "download", "run", "report"])
     ap.add_argument("frameworks", nargs="*", help=f"Optional framework subset: {', '.join(ALL_FRAMEWORKS)}")
     ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
@@ -2329,12 +2327,10 @@ def main() -> int:
         for pid, st in status.items():
             c_s = f" | ${st['logged_cost_usd']:.2f}" if isinstance(st.get("logged_cost_usd"), (int, float)) else ""
             print(f"  {pid:42s}: {st['status']:6s} ({st.get('elapsed_s', 0)}s{c_s})" + (f" -> {st.get('error', '')[:70]}" if st['status'] != 'ok' else ""))
-        return build_combined_report(cfg, print_qr=False)
+        return build_combined_report(cfg)
 
     if args.action == "report":
-        return build_combined_report(cfg, print_qr=False)
-    if args.action == "qr":
-        return build_combined_report(cfg, print_qr=True)
+        return build_combined_report(cfg)
     return 0
 
 

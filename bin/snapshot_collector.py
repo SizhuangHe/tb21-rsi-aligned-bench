@@ -1009,7 +1009,7 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
             # No arbitrary index-sampling fallback: skip iteration if no valid candidate was recorded
             if not best_cid and rounds and any((idir / fn).is_file() for fn in ("harness_recomposition.json", "plugin_mutation.json")):
                 # Iteration ran but proposed no usable recomposition candidate (partial run, slot dir missing):
-                # keep the row so CSV/QR columns stay stable, with no candidate and no score of any other round.
+                # keep the row so CSV columns stay stable, with no candidate and no score of any other round.
                 # F4: no harness of its own -> size / LOC / diff None (not the previous row's values); same as R4.
                 rounds.append({
                     **no_harness_fields(),

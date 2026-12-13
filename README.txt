@@ -1,6 +1,6 @@
 # Mai RSI Bloat Kit v5 — Agent-Harness 长程逐轮膨胀观测包（20 轮版）
 
-给 Mai 使用的实验工具包：用自己的 **Gemini 4 + Claude 5** API Key（或内部 OpenAI/Anthropic 兼容网关），围绕 **演化 Agent Harness 的 4 个核心开源框架**做长程运行，按轮采集代码体积、增删行数、得分与日志内的 token/费用字段，并生成**适合手机拍屏幕的汇总页与 CRC32 校验二维码卡片**。
+给 Mai 使用的实验工具包：用自己的 **Gemini 4 + Claude 5** API Key（或内部 OpenAI/Anthropic 兼容网关），围绕 **演化 Agent Harness 的 4 个核心开源框架**做长程运行，按轮采集代码体积、增删行数、得分与日志内的 token/费用字段，并生成**适合手机拍屏幕的汇总页（趋势图、汇总表和完整 CSV 文本）**。
 
 ## 一、核心 4 大 Agent Harness 框架（默认向导直接配置）
 
@@ -75,7 +75,7 @@
 5. **held-out 的标记**：
    - Meta-Harness、ModularRSI、AHE 用同一个打分函数：没有 `result.json` 的 held-out 试验记 0 分。
    - PluginRSI 保持上游规则（`selection.py` 的 `apply_quality_policy`）：只对可用的行（状态 `completed` 或 `solver_limit`）取均值，其他行不计入，不是记 0；可用的行太少时均值是 None。
-   - `rounds.json` 每行有 `heldout_n_missing`（因没有结果记 0 的试验数；PluginRSI 是它自己从均值里排除的 held-out 行数）和 `heldout_error`（已知时填）。这两项不进 CSV 和二维码。
+   - `rounds.json` 每行有 `heldout_n_missing`（因没有结果记 0 的试验数；PluginRSI 是它自己从均值里排除的 held-out 行数）和 `heldout_error`（已知时填）。这两项不进 CSV。
    - 一个 held-out job 一个试验结果都没有时，分数是 None（不是 0），`heldout_error` 写 `no trial results`。
 
 ## 三、三步上手（建议在 `tmux` 中跑）
@@ -101,9 +101,5 @@
    ./rsi_kit.sh scan <framework> <run_dir> [name]
    ```
 3. **手机拍屏幕回传给 Sizhuang**：
-   - 打开 `work/report/PHOTO_SUMMARY.html`，拍摄趋势图与汇总表，再逐张拍清 **`PHOTO N OF M`** 二维码卡（按运行组数与压缩率通常约 **4–21 张**；也可按单个框架分批生成以减少单次拍摄张数）。
-   - Sizhuang 在 Mac mini 上运行：
-     ```bash
-     python3 ~/Code/rsi-baselines/mai-rsi-bloat-kit/bin/decode_qr.py photo*.jpg --out-dir decoded_mai
-     ```
-     通过 macOS Vision 解码并校验 CRC32，还原 `decoded.json` 与表头严格对齐的 24 列 `decoded_rounds.csv`（最后 3 列是累计搜索计算量）。
+   - 打开 `work/report/PHOTO_SUMMARY.html`：先拍一次趋势图和汇总表，再把浏览器缩小（Cmd 或 Ctrl 加减号），直到最宽的一行 CSV 能整行显示在屏幕上，然后从上到下拍 **`rounds.csv`** 这一节，保证每一行都至少在一张照片里完整出现；照片可以互相重叠。
+   - 页面上的 CSV 用 `-` 表示空格子，表头显示为 c01 到 c24，列名写在表头上方。数字由 Sizhuang 从照片里读回。`rounds.csv` 是 24 列，最后 3 列是累计搜索计算量；同一份文件也在 `work/report/rounds.csv`。
