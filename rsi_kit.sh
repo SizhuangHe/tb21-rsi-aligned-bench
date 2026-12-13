@@ -6,7 +6,7 @@ CMD="${1:-help}"
 shift || true
 
 case "$CMD" in
-  list|check|download|run|report|qr)
+  list|check|download|run|report)
     exec python3 "$KIT_DIR/bin/runner.py" "$CMD" "$@"
     ;;
   scan)
@@ -33,15 +33,14 @@ Usage:
   ./START.sh                                       Interactive setup wizard (API keys + Core preset)
   ./rsi_kit.sh list                                List the 4 Core Agent-Harness frameworks
   ./rsi_kit.sh check                               Check tools + auto-discover live Gemini 4 / Claude 5 model IDs
-  ./rsi_kit.sh selftest                            Zero-API offline test (4 core + generic-git + killpg + Vision QR)
+  ./rsi_kit.sh selftest                            Zero-API offline test (4 core + generic-git + killpg + rounds.csv)
   ./rsi_kit.sh download [frameworks...]            Clone & setup selected frameworks (offline_bundle/ supported)
   ./rsi_kit.sh run [options] [frameworks...]       Run (framework x model) sweep + snapshot + report
       --models <csv>                               Override MODELS, e.g. gemini-4-neon,claude-sonnet-5-5,claude-opus-5-5
       --iters <N>                                  Override rounds per run
       --skip-done                                  Resume: skip (framework, model) pairs with existing rounds.json
   ./rsi_kit.sh scan <fw> <dir> [name]              Scan any existing run dir (or generic-git repo)
-  ./rsi_kit.sh report                              Print phone-photo SCORECARD + regenerate PHOTO_SUMMARY.html
-  ./rsi_kit.sh qr                                  Print terminal QR cards (PHOTO N OF M)
+  ./rsi_kit.sh report                              Print phone-photo SCORECARD + write rounds.csv + PHOTO_SUMMARY.html
 
 Core Agent-Harness Frameworks (Native Terminal-Bench 2.1 / Harbor):
   meta-harness, pluginrsi, modularrsi, ahe
@@ -49,7 +48,8 @@ Core Agent-Harness Frameworks (Native Terminal-Bench 2.1 / Harbor):
 
 Outputs for phone photos:
   work/report/SCORECARD.txt                        Compact <=80-col summary table (LOC, Active Bundle, UnimpPy, Cost)
-  work/report/PHOTO_SUMMARY.html                   Open in browser: SVG curves + table + lossless RSIB1 QR cards
+  work/report/rounds.csv                           One row per round (all columns, exact values)
+  work/report/PHOTO_SUMMARY.html                   Open in browser: SVG curves + table + the whole CSV as text
 EOF
     ;;
   *)

@@ -1,6 +1,8 @@
 #!/bin/bash
 # Copy of ahe-run/install_nexau_local.sh.j2 plus "ag-ui-protocol<1" (1.0.0 breaks nexau@28511d9 import)
-# and "greenlet>=3.0.0" (sqlalchemy 2.1 no longer pulls it; `from nexau import Agent` needs it).
+# and "greenlet>=3.0.0" (sqlalchemy 2.1 no longer pulls it; `from nexau import Agent` needs it),
+# "openai<3" "anthropic<1" (openai>=3 / anthropic>=1 use httpx2 and reject the httpx.Timeout that nexau@28511d9
+# passes to the client, nexau/archs/llm/llm_config.py:230; nexau's uv.lock has openai 2.14.0 / anthropic 0.84.0).
 # ahe-run original header: same pins as ahe/agents/install_nexau.sh.j2. Only difference: apt and the uv
 # bootstrap are skipped when the tools already exist, and the installs retry.
 set -euo pipefail
@@ -35,6 +37,6 @@ for i in 1 2 3; do
   uv pip install \
     git+https://github.com/Curry09/NexAU-harbor.git@981704263b98560071b1f7219d20dfdc64b98dba \
     git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32 \
-    "ag-ui-protocol<1" "greenlet>=3.0.0" && break || sleep 10
+    "ag-ui-protocol<1" "greenlet>=3.0.0" "openai<3" "anthropic<1" && break || sleep 10
 done
 test -x "$NEXAU_VENV/bin/nexau-harbor"

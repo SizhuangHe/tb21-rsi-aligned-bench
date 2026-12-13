@@ -1,51 +1,27 @@
 #!/usr/bin/env python3
-"""Zero-API offline self-test using REAL upstream file layouts, schemas, killpg timeout, CSV header check, and Vision QR roundtrip."""
+"""Zero-API offline self-test using REAL upstream file layouts, schemas, killpg timeout, and rounds.csv / PHOTO_SUMMARY.html checks."""
 from __future__ import annotations
 
+import copy
 import csv
+import html
+import io
 import json
 import os
-import platform
 import shutil
-import struct
 import subprocess
 import sys
 import tempfile
 import time
-import zlib
 from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
-import decode_qr  # noqa: E402
 import mh_litellm_proposer  # noqa: E402
-import qr_pure  # noqa: E402
+import modularrsi_rounds  # noqa: E402
 import render_photo_report  # noqa: E402
 import runner  # noqa: E402
 import snapshot_collector  # noqa: E402
-
-
-def _write_qr_png(matrix: list[list[bool]], out_path: Path, scale: int = 6, quiet: int = 4) -> None:
-    """Pure-stdlib 8-bit grayscale PNG writer for real macOS Vision barcode decoding test."""
-    n = len(matrix)
-    dim = (n + 2 * quiet) * scale
-    rows = []
-    for y in range(dim):
-        my = y // scale - quiet
-        row = bytearray([0])  # filter type 0
-        for x in range(dim):
-            mx = x // scale - quiet
-            dark = (0 <= my < n and 0 <= mx < n and matrix[my][mx])
-            row.append(0 if dark else 255)
-        rows.append(bytes(row))
-    raw = b"".join(rows)
-
-    def chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
-
-    ihdr = struct.pack(">IIBBBBB", dim, dim, 8, 0, 0, 0, 0)
-    png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b"")
-    out_path.write_bytes(png)
 
 
 def main() -> int:
@@ -118,16 +94,371 @@ def main() -> int:
         split_data = json.loads(runner.DEFAULT_SPLIT_PATH.read_text())
         for tid in split_data["train"] + split_data["heldout"]:
             (tb_mock / tid).mkdir(parents=True)
-            (tb_mock / tid / "task.toml").write_text("[task]\nname = 'mock'\n")
+            (tb_mock / tid / "task.toml").write_text(
+                f'schema_version = "1.1"\n[task]\nname = "terminal-bench/{tid}"\n[[task.authors]]\nname = "a"\n'
+                f'[metadata]\ndifficulty = "easy"\n[verifier]\ntimeout_sec = 900.0\n')
+            (tb_mock / tid / "instruction.md").write_text("do it\n")
         views = runner.build_aligned_tb21_views(tmp / "work_align", tb_mock, m_tasks=57, k_search=2, k_heldout=3)
         assert views["m_train"] == 57 and views["n_heldout"] == 30
-        assert views["pluginrsi_train_rows"] == 114 and views["pluginrsi_heldout_rows"] == 90
+        # D1: PluginRSI train rows = 57 tasks once each (k_search=2 applies to the other methods only); held-out 30 x 3
+        assert views["pluginrsi_train_rows"] == 57 and views["pluginrsi_heldout_rows"] == 90
+        pr_tr_ids = [json.loads(l)["id"] for l in views["pluginrsi_train_jsonl"].read_text().splitlines() if l.strip()]
+        pr_ho_ids = [json.loads(l)["id"] for l in views["pluginrsi_heldout_jsonl"].read_text().splitlines() if l.strip()]
+        assert pr_tr_ids == views["train_ids"], "PluginRSI train rows must be the plain train ids, in split order"
+        assert len(set(pr_ho_ids)) == 90 and pr_ho_ids[:3] == [f"{views['heldout_ids'][0]}__r{k}" for k in (1, 2, 3)]
+        assert views["k_search"] == 2 and json.loads(views["manifest"].read_text())["pluginrsi_train_k"] == 1
+        # ensure_venv: a venv left without pip (python3-venv missing) is repaired with `uv venv --seed`
+        bad_venv = tmp / "venv_no_pip"
+        (bad_venv / "bin").mkdir(parents=True)
+        (bad_venv / "bin" / "python").write_text("")
+        calls: list[list[str]] = []
+        def _fake_run(cmd, *a, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["/fake/uv", "venv"]:
+                (bad_venv / "bin" / "pip").write_text("")
+            return 0
+        real_run, real_which = runner.run_cmd, runner.shutil.which
+        try:
+            runner.run_cmd = _fake_run
+            runner.shutil.which = lambda name: "/fake/uv" if name == "uv" else real_which(name)
+            assert runner.ensure_venv(bad_venv) == bad_venv / "bin" / "python"
+            assert calls == [["/fake/uv", "venv", "--seed", "--allow-existing", "--python", sys.executable, str(bad_venv)]]
+            calls.clear()
+            assert runner.ensure_venv(bad_venv) == bad_venv / "bin" / "python" and calls == []  # healthy venv: no call
+            runner.shutil.which = lambda name: None if name == "uv" else real_which(name)
+            no_uv = tmp / "venv_no_pip_no_uv"
+            (no_uv / "bin").mkdir(parents=True)
+            (no_uv / "bin" / "python").write_text("")
+            try:
+                runner.ensure_venv(no_uv)
+                raise AssertionError("ensure_venv must fail when pip is missing and uv is absent")
+            except RuntimeError as e:
+                assert "python3-venv" in str(e)
+                # V1: venv dir left by an earlier attempt: venv runs again, so the error still has its rc
+                assert "rc=0" in str(e) and calls[-1] == [sys.executable, "-m", "venv", str(no_uv)], (str(e), calls)
+            # V1: `python -m venv` fails (rc 1) and uv is missing: the error gives the rc and both fixes
+            runner.run_cmd = lambda cmd, *a, **kw: 1
+            try:
+                runner.ensure_venv(tmp / "venv_rc_fail")
+                raise AssertionError("ensure_venv must fail when venv fails and uv is absent")
+            except RuntimeError as e:
+                assert "rc=1" in str(e) and "python3-venv" in str(e) and "install uv" in str(e), str(e)
+        finally:
+            runner.run_cmd, runner.shutil.which = real_run, real_which
+
+        # ALIGNED_HELDOUT_TASKS (smoke only): first H held-out ids for every method; own view dir; 0 = all 30
+        v_h = runner._resolve_tb21_views({"TB21_TASKS_DIR": str(tb_mock), "ALIGNED_TRAIN_TASKS": "2",
+                                          "TRIALS_PER_TASK": "1", "HELDOUT_TRIALS": "2",
+                                          "ALIGNED_HELDOUT_TASKS": "3"}, tmp / "work_align_h")
+        assert v_h["heldout_ids"] == split_data["heldout"][:3] and v_h["n_heldout"] == 3
+        assert v_h["pluginrsi_heldout_rows"] == 6 and v_h["view_root"].name.endswith("_h3")
+        assert sorted(p.name for p in v_h["heldout_tasks_dir"].iterdir()) == sorted(split_data["heldout"][:3])
+        assert runner._resolve_tb21_views({"TB21_TASKS_DIR": str(tb_mock), "ALIGNED_HELDOUT_TASKS": "0"},
+                                          tmp / "work_align_h0")["n_heldout"] == 30
+        ahe_run = tmp / "ahe_stage_run"
+        ahe_run.mkdir()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, v_h["heldout_ids"])
+        assert sorted(p.name for p in (ahe_run / "tasks-heldout").iterdir()) == sorted(v_h["heldout_ids"])
+        assert (ahe_run / "tasks-heldout" / v_h["heldout_ids"][0]).resolve() == (tb_mock / v_h["heldout_ids"][0]).resolve()
+        # R6: setting changed -> tasks-heldout and heldout/ moved aside with the same N; the full 30-id list is not
+        # pre-created (upstream posteval links split.json's held-out ids itself)
+        (ahe_run / "heldout" / "final").mkdir(parents=True)
+        (ahe_run / "heldout" / "final" / "done.json").write_text("{}")
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])
+        assert not (ahe_run / "tasks-heldout").exists() and not (ahe_run / "heldout").exists()
+        assert (ahe_run / "tasks-heldout.prev1").is_dir() and (ahe_run / "heldout.prev1" / "final" / "done.json").is_file()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])  # full run again: nothing to do
+        assert not (ahe_run / "tasks-heldout").exists() and not (ahe_run / "tasks-heldout.prev2").exists()
+        # full-run dir that upstream posteval created (30 ids) is kept as is; a smoke setting afterwards moves it to prev2
+        (ahe_run / "tasks-heldout").mkdir()
+        for tid in split_data["heldout"]:
+            (ahe_run / "tasks-heldout" / tid).symlink_to(tb_mock / tid)
+        (ahe_run / "heldout" / "final").mkdir(parents=True)
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, split_data["heldout"])
+        assert len(list((ahe_run / "tasks-heldout").iterdir())) == 30 and (ahe_run / "heldout" / "final").is_dir()
+        runner.ahe_stage_heldout_dir(ahe_run, tb_mock, v_h["heldout_ids"])
+        assert sorted(p.name for p in (ahe_run / "tasks-heldout").iterdir()) == sorted(v_h["heldout_ids"])
+        assert (ahe_run / "tasks-heldout.prev2").is_dir() and (ahe_run / "heldout.prev2" / "final").is_dir()
+
+        # R2: after a kit timeout, loop_exit.json is written only when loop.pid's process is gone (posteval needs it)
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        ahe_k = tmp / "ahe_killed_run"
+        ahe_k.mkdir()
+        (ahe_k / "loop.pid").write_text(str(os.getpid()))  # alive -> never written
+        assert runner.ahe_mark_killed_loop(ahe_k) is False and not (ahe_k / "loop_exit.json").exists()
+        (ahe_k / "loop.pid").write_text(str(dead.pid))
+        assert runner.ahe_mark_killed_loop(ahe_k) is True
+        lx = json.loads((ahe_k / "loop_exit.json").read_text())
+        assert {k: lx[k] for k in ("status", "pid", "start_iteration", "killed_by")} == {
+            "status": "killed", "pid": dead.pid, "start_iteration": 1, "killed_by": "rsi_kit MAX_RUN_SECONDS"}, lx
+        import datetime as _dt
+        assert _dt.datetime.fromisoformat(lx["finished"]).tzinfo is not None and "." not in lx["finished"]
+        assert runner.ahe_mark_killed_loop(ahe_k) is False  # existing file is kept
+        # run_ahe: search timed out -> loop_exit.json exists before posteval; a search error without timeout -> not written
+        ahe_e2e_evo = tmp / "ahe_e2e_evo"
+        ahe_e2e_evo.mkdir()
+        (ahe_e2e_evo / "ahe_evo.py").write_text("")
+        ahe_e2e_wr = tmp / "ahe_e2e_wr"
+        ahe_e2e_views = {"m_train": 57, "k_search": 1, "k_heldout": 2, "n_heldout": 30, "heldout_ids": split_data["heldout"],
+                         "train_ids": split_data["train"]}
+        ahe_seen: dict[str, object] = {}
+
+        def ahe_e2e_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if cmd[1] == "-c":  # ahe_apply_proposer_sampling
+                ahe_seen["proposer_sampling"] = list(cmd[3:])
+                return (0, "") if capture_output else 0
+            rd = Path(cmd[cmd.index("--run-dir") + 1])
+            if cmd[2] == "prepare":
+                ahe_seen["prepare_argv"] = list(cmd)
+                rd.mkdir(parents=True, exist_ok=True)
+                (rd / "run.json").write_text(json.dumps({"heldout_k": 2}))
+            elif cmd[2] == "run":
+                (rd / "loop.pid").write_text(str(dead.pid))
+                raise RuntimeError(ahe_seen["search_err"])
+            elif cmd[2] == "posteval":
+                ahe_seen["loop_exit_at_posteval"] = (rd / "loop_exit.json").exists()
+            return (0, "") if capture_output else 0
+
+        def ahe_e2e_partial(framework, run_dir, run_name, out_dir, proposer_model, solver_model, err, extra_args=None):
+            raise runner.PartialRunError(str(err), snapshot_path=None, timed_out="timed out" in str(err).lower())
+        ahe_e2e_cfg = {"WORK_ROOT": str(ahe_e2e_wr), "AHE_EVO_RUN_DIR": str(ahe_e2e_evo), "TB21_TASKS_DIR": str(tb_mock),
+                       "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
+        ahe_e2e_spec = runner.parse_model_specs(ahe_e2e_cfg, "claude-haiku-5-5")[0]
+
+        def run_ahe_e2e(search_err: str, cfg_e2e: dict | None = None) -> None:
+            ahe_seen.clear()
+            ahe_seen["search_err"] = search_err
+            saved_a = (runner.run_cmd, runner._try_collect_partial, runner._resolve_tb21_views, runner.shutil.which)
+            runner.run_cmd, runner._try_collect_partial = ahe_e2e_run_cmd, ahe_e2e_partial
+            runner._resolve_tb21_views, runner.shutil.which = (lambda cfg, wr: ahe_e2e_views), (lambda *a, **k: "/usr/bin/x")
+            try:
+                runner.run_ahe(cfg_e2e or ahe_e2e_cfg, 1, ahe_e2e_spec, tmp / "ahe_e2e_snap")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError:
+                pass
+            finally:
+                runner.run_cmd, runner._try_collect_partial, runner._resolve_tb21_views, runner.shutil.which = saved_a
+        run_ahe_e2e("Command failed (rc=1): ahe_evo.py run")
+        assert ahe_seen.get("loop_exit_at_posteval") is False, ahe_seen
+        assert "--drop-sampling" in ahe_seen["prepare_argv"], ahe_seen  # S3: claude-haiku-5-5 solver
+        assert "--target-pass-rate" not in ahe_seen["prepare_argv"]  # AHE_TARGET_PASS_RATE unset: upstream default
+        ps = ahe_seen["proposer_sampling"]  # claude-haiku-5-5 proposer: drop; no staged adb_src in this mock
+        assert ps[0].endswith("claude-haiku-5-5_tb21_m57_1r/config.yaml") and ps[1:] == ["", "1"], ps
+        run_ahe_e2e("Command timed out after 5s: ahe_evo.py run")
+        assert ahe_seen.get("loop_exit_at_posteval") is True, ahe_seen
+        run_ahe_e2e("Command failed (rc=1): ahe_evo.py run",
+                    {**ahe_e2e_cfg, "WORK_ROOT": str(tmp / "ahe_e2e_wr_tpr"), "AHE_TARGET_PASS_RATE": "1.01"})
+        pa = ahe_seen["prepare_argv"]
+        assert pa[pa.index("--target-pass-rate") + 1] == "1.01", pa
+
+        # D1: generated PluginRSI config = upstream configs/terminal_bench.yaml search settings + iterations 20
+        up_yaml = (runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "configs" / "terminal_bench.yaml").read_text()
+        def _yv(key: str) -> str:
+            import re as _re
+            return _re.search(rf"^\s*{key}:\s*(\S+)\s*$", up_yaml, _re.M).group(1)
+        pr_d = {
+            "experiment": {"name": "terminal_bench", "env_files": [".env"], "expected_feedback_tasks": 59,
+                           "expected_selection_tasks": 59, "expected_heldout_tasks": 30},
+            "search": {k: int(_yv(k)) for k in ("local_failure_tasks", "recomposition_offspring", "iterations",
+                                               "offspring_per_phase", "feedback_batch_size", "max_task_rollouts")},
+            "evaluation": {"concurrency": 128, "parallel_heldout": _yv("parallel_heldout") == "true",
+                           "infra_retry_attempts": int(_yv("infra_retry_attempts")), "benchmark_options": {"environment": {"type": ""}}},
+            "solver": {"model": "", "reasoning_effort": "none"},
+            "proposer": {"concurrency": 20, "agent": {"model": "", "reasoning_effort": "xhigh"}},
+        }
+        assert runner.pluginrsi_planned_rollouts(pr_d, 59, 30) == 3824  # upstream yaml as shipped (15 iterations)
+        pr_d_up = copy.deepcopy(pr_d)
+        planned = runner.apply_pluginrsi_d1(pr_d, {
+            "name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": views["pluginrsi_train_rows"],
+            "n_heldout_rows": views["pluginrsi_heldout_rows"], "iters": 20, "train_jsonl": "tr.jsonl",
+            "heldout_jsonl": "ho.jsonl", "concurrency": 6, "solver_model": "m", "proposer_model": "m"})
+        assert planned == 57 + 20 * (8 * 20 + 1 * 57) + (1 + 20 * 1) * 90 == 6287, planned
+        assert pr_d["search"] == {"local_failure_tasks": 10, "recomposition_offspring": 1, "iterations": 20,
+                                  "offspring_per_phase": 8, "feedback_batch_size": 20, "max_task_rollouts": 2 * 6287}, pr_d["search"]
+        assert pr_d["evaluation"]["parallel_heldout"] is True and pr_d["evaluation"]["concurrency"] == 6
+        assert pr_d["proposer"] == {"concurrency": 20, "agent": {"model": "m", "reasoning_effort": "xhigh"}}
+        assert pr_d["experiment"]["expected_feedback_tasks"] == pr_d["experiment"]["expected_selection_tasks"] == 57
+        assert pr_d["experiment"]["expected_heldout_tasks"] == 90
+        # S2: M < feedback_batch_size (smoke) -> batch = M, local_failure_tasks = min(10, M - 1); M >= 20 unchanged
+        def _pr_params(n: int) -> dict:
+            return {"name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": n, "n_heldout_rows": 6, "iters": 2,
+                    "train_jsonl": "tr.jsonl", "heldout_jsonl": "ho.jsonl", "concurrency": 6, "solver_model": "m", "proposer_model": "m"}
+        pr_5 = copy.deepcopy(pr_d_up)
+        planned_5 = runner.apply_pluginrsi_d1(pr_5, _pr_params(5))
+        assert (pr_5["search"]["feedback_batch_size"], pr_5["search"]["local_failure_tasks"]) == (5, 4), pr_5["search"]
+        assert planned_5 == 5 + 2 * (8 * 5 + 1 * 5) + (1 + 2 * 1) * 6 and pr_5["search"]["max_task_rollouts"] == 2 * planned_5
+        pr_2 = copy.deepcopy(pr_d_up)
+        runner.apply_pluginrsi_d1(pr_2, _pr_params(2))
+        assert (pr_2["search"]["feedback_batch_size"], pr_2["search"]["local_failure_tasks"]) == (2, 1)
+        try:
+            runner.apply_pluginrsi_d1(copy.deepcopy(pr_d_up), _pr_params(1))
+            raise AssertionError("PluginRSI with 1 train task must be refused")
+        except ValueError as exc:
+            assert "at least 2 train tasks" in str(exc)
+        for n_rows in (20, 57):
+            got, ref = copy.deepcopy(pr_d_up), copy.deepcopy(pr_d_up)
+            runner.apply_pluginrsi_d1(got, _pr_params(n_rows))
+            # reference = the D1 overrides only (no S2 change), written out by hand
+            ref["experiment"].update(name="mai_x", env_files=["/tmp/x.env"], expected_feedback_tasks=n_rows,
+                                     expected_selection_tasks=n_rows, expected_heldout_tasks=6)
+            ref["search"]["iterations"] = 2
+            ref["evaluation"].update(feedback_tasks="tr.jsonl", selection_tasks="tr.jsonl", heldout_tasks="ho.jsonl", concurrency=6)
+            ref["evaluation"]["benchmark_options"]["environment"] = {"import_path": runner.PLUGINRSI_DOCKER_ENV}
+            ref["evaluation"]["benchmark_options"]["module_paths"] = [str(runner.PLUGINRSI_HARBOR_DIR)]
+            ref["solver"]["model"], ref["proposer"]["agent"]["model"] = "m", "m"
+            ref["search"]["max_task_rollouts"] = 2 * (n_rows + 2 * (8 * 20 + n_rows) + 3 * 6)
+            assert json.dumps(got) == json.dumps(ref), (n_rows, got["search"])
+        # upstream ships worker_python '' -> the kit fills in the PluginRSI venv python (path kept unresolved);
+        # a non-empty upstream value is kept
+        assert _yv("worker_python") == "''"
+        wp = copy.deepcopy(pr_d_up); wp["evaluation"]["benchmark_options"]["worker_python"] = ""
+        runner.apply_pluginrsi_d1(wp, {**_pr_params(57), "worker_python": "/w/repos/pluginrsi/.venv/bin/python"})
+        assert wp["evaluation"]["benchmark_options"]["worker_python"] == "/w/repos/pluginrsi/.venv/bin/python"
+        wp2 = copy.deepcopy(pr_d_up); wp2["evaluation"]["benchmark_options"]["worker_python"] = "/opt/py"
+        runner.apply_pluginrsi_d1(wp2, {**_pr_params(57), "worker_python": "/w/x"})
+        assert wp2["evaluation"]["benchmark_options"]["worker_python"] == "/opt/py"
+        assert '"-e", ".[harbor]"' in Path(runner.__file__).read_text()
+        # PluginRSI proposer JSON mode: prompt for a claude-* proposer (endpoint rejects json_object), else upstream
+        assert runner.pluginrsi_chat_json_mode({}, "claude-haiku-5-5") == "prompt"
+        assert runner.pluginrsi_chat_json_mode({}, "openai/claude-opus-5-5") == "prompt"
+        assert runner.pluginrsi_chat_json_mode({}, "deepseek-v4-flash") is None
+        assert runner.pluginrsi_chat_json_mode({"PLUGINRSI_CHAT_JSON_MODE": "native"}, "claude-haiku-5-5") == "native"
+        try:
+            runner.pluginrsi_chat_json_mode({"PLUGINRSI_CHAT_JSON_MODE": "json"}, "m")
+            raise AssertionError("bad PLUGINRSI_CHAT_JSON_MODE must be refused")
+        except ValueError:
+            pass
+        cj = copy.deepcopy(pr_d_up)
+        runner.apply_pluginrsi_d1(cj, {**_pr_params(57), "proposer_chat_json_mode": "prompt"})
+        assert cj["proposer"]["agent"]["chat_json_mode"] == "prompt" and "chat_json_mode" not in cj["solver"]
+        cj2 = copy.deepcopy(pr_d_up)
+        runner.apply_pluginrsi_d1(cj2, {**_pr_params(57), "proposer_chat_json_mode": None})
+        assert "chat_json_mode" not in cj2["proposer"]["agent"]
+        # PluginRSI solver output cap: 32768 for a claude-* solver (8192 truncated a long tool call, smoke 6), else
+        # upstream; the per-request timeout grows with it and never drops below upstream's
+        assert _yv("max_output_tokens") == "8192" and _yv("timeout_seconds") == "180.0"
+        assert runner.pluginrsi_solver_max_output_tokens({}, "claude-haiku-5-5") == 32768
+        assert runner.pluginrsi_solver_max_output_tokens({}, "openai/claude-sonnet-5-5") == 32768
+        assert runner.pluginrsi_solver_max_output_tokens({}, "deepseek-v4-flash") is None
+        assert runner.pluginrsi_solver_max_output_tokens({"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS": "upstream"}, "claude-haiku-5-5") is None
+        assert runner.pluginrsi_solver_max_output_tokens({"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS": "65536"}, "m") == 65536
+        for bad in ("0", "-5", "big"):
+            try:
+                runner.pluginrsi_solver_max_output_tokens({"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS": bad}, "m")
+                raise AssertionError(f"bad PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS {bad!r} must be refused")
+            except ValueError:
+                pass
+        so_up = copy.deepcopy(pr_d_up)
+        so_up["solver"].update(max_output_tokens=int(_yv("max_output_tokens")), timeout_seconds=float(_yv("timeout_seconds")))
+        so_up["proposer"]["agent"]["max_output_tokens"] = 16384
+        for n, want_t in ((32768, 360.0), (65536, 720.0), (4096, 180.0)):
+            so = copy.deepcopy(so_up)
+            runner.apply_pluginrsi_d1(so, {**_pr_params(57), "solver_max_output_tokens": n})
+            assert so["solver"]["max_output_tokens"] == n and so["solver"]["timeout_seconds"] == want_t, (n, so["solver"])
+            assert so["proposer"]["agent"]["max_output_tokens"] == 16384
+        so0 = copy.deepcopy(so_up)
+        runner.apply_pluginrsi_d1(so0, {**_pr_params(57), "solver_max_output_tokens": None})
+        assert so0["solver"] == {**so_up["solver"], "model": "m"}
+        # per-trial compose project: the adapter (loaded with a stub harbor) and runner.pluginrsi_compose_project
+        # give the same project name; cleanup removes only containers of this run's attempts
+        import importlib.util, types
+        env_mod, env_cls = runner.PLUGINRSI_DOCKER_ENV.split(":")
+        stub_names = ("harbor", "harbor.environments", "harbor.environments.docker", "harbor.environments.docker.docker")
+        saved_mods = {n: sys.modules.get(n) for n in stub_names}
+        class _StubDockerEnv:
+            def __init__(self, *a, session_id, trial_paths, **kw):
+                self.session_id = session_id
+        for n in stub_names:
+            sys.modules[n] = types.ModuleType(n)
+        sys.modules["harbor.environments.docker.docker"].DockerEnvironment = _StubDockerEnv
+        try:
+            spec_ad = importlib.util.spec_from_file_location(env_mod, runner.PLUGINRSI_HARBOR_DIR / f"{env_mod}.py")
+            ad = importlib.util.module_from_spec(spec_ad); spec_ad.loader.exec_module(ad)
+            t_dirs = [tmp / "prsi_cleanup" / "run" / "evaluations" / e / "tasks" / "t1" / a / "harbor" / "trial"
+                      for e, a in (("e000000", "attempt_1"), ("e000000", "attempt_2"), ("e000001", "attempt_1"))]
+            for t_dir in t_dirs:
+                t_dir.mkdir(parents=True)
+            names = [getattr(ad, env_cls)(session_id="trial__env", trial_paths=types.SimpleNamespace(trial_dir=t)).session_id
+                     for t in t_dirs]
+            assert names == [runner.pluginrsi_compose_project(t) for t in t_dirs] and len(set(names)) == 3, names
+        finally:
+            for n, m in saved_mods.items():
+                if m is None:
+                    sys.modules.pop(n, None)
+                else:
+                    sys.modules[n] = m
+        seen_cmds: list[list[str]] = []
+        def _docker_fake(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            seen_cmds.append(list(cmd))
+            if cmd[:2] == ["docker", "ps"]:
+                return 0, f"c1 {names[0]}\nc2 {names[0]}\nc3 trial__env-000000000000\nc4 other__env\n"
+            return (0, "") if capture_output else 0
+        real_run, real_which = runner.run_cmd, runner.shutil.which
+        runner.run_cmd, runner.shutil.which = _docker_fake, (lambda name: "/usr/bin/docker")
+        try:
+            assert runner.pluginrsi_cleanup_compose_projects([tmp / "prsi_cleanup" / "run" / "evaluations"]) == 2
+            assert ["docker", "rm", "-f", "c1", "c2"] in seen_cmds and ["docker", "network", "rm", f"{names[0]}_default"] in seen_cmds
+            assert not any("c3" in c or "c4" in c for c in seen_cmds), seen_cmds
+            seen_cmds.clear()
+            assert runner.pluginrsi_cleanup_compose_projects([tmp / "prsi_cleanup_none"]) == 0 and not seen_cmds
+        finally:
+            runner.run_cmd, runner.shutil.which = real_run, real_which
+        # ALIGNED_TRAIN_IDS (smoke): exactly the picked train ids, split order, own view dir; non-train ids refused
+        tr_all = split_data["train"]
+        assert runner.aligned_train_pick({"ALIGNED_TRAIN_IDS": f" {tr_all[6]}, {tr_all[4]},{tr_all[6]} "}) == (tr_all[6], tr_all[4])
+        assert runner.aligned_train_pick({}) == ()
+        pv = runner.build_aligned_tb21_views(tmp / "work_pick", tb_mock, m_tasks=2, k_search=1, k_heldout=1, h_tasks=2,
+                                             train_pick=(tr_all[6], tr_all[4]))
+        assert pv["train_ids"] == [tr_all[4], tr_all[6]] and pv["m_train"] == 2 and pv["n_heldout"] == 2
+        assert sorted(q.name for q in pv["train_tasks_dir"].iterdir()) == sorted([tr_all[4], tr_all[6]])
+        assert [r["name"] for r in json.loads((pv["modularrsi_support_dir"] / "manifest.json").read_text())["tasks"]] == [tr_all[4], tr_all[6]]
+        first2 = runner.build_aligned_tb21_views(tmp / "work_pick", tb_mock, m_tasks=2, k_search=1, k_heldout=1, h_tasks=2)
+        assert first2["view_root"] != pv["view_root"] and first2["train_ids"] == tr_all[:2]
+        for bad_pick in ((split_data["heldout"][0],), ("no-such-task",)):
+            try:
+                runner.build_aligned_tb21_views(tmp / "work_pick", tb_mock, m_tasks=2, train_pick=bad_pick)
+                raise AssertionError(f"ALIGNED_TRAIN_IDS {bad_pick} must be refused")
+            except ValueError as exc:
+                assert "not train" in str(exc)
         assert not (set(views["train_ids"]) & set(views["heldout_ids"]))
         assert sorted(p.name for p in views["train_tasks_dir"].iterdir()) == sorted(views["train_ids"])
         assert sorted(p.name for p in views["heldout_tasks_dir"].iterdir()) == sorted(views["heldout_ids"])
         pr_tr_base = [json.loads(l)["id"].split("__r", 1)[0] for l in views["pluginrsi_train_jsonl"].read_text().splitlines() if l.strip()]
         mrsi_tr_ids = [r["name"] for r in json.loads((views["modularrsi_support_dir"] / "manifest.json").read_text())["tasks"]]
         assert sorted(set(pr_tr_base)) == sorted(views["train_ids"]) and views["train_ids"] == mrsi_tr_ids, "aligned TB2.1 train task IDs diverged across frameworks!"
+        # ModularRSI support tasks: real copies whose task.toml has no [task] table, so harbor names each task after
+        # its directory (bare id, matching the manifest); the source task.toml keeps "terminal-bench/<id>"
+        import tomllib
+        for tid in mrsi_tr_ids:
+            mt = views["modularrsi_support_dir"] / "tasks" / tid
+            src_toml = tomllib.loads((views["train_tasks_dir"] / tid / "task.toml").read_text())
+            assert mt.is_dir() and not mt.is_symlink() and not (mt / "task.toml").is_symlink()
+            assert src_toml["task"]["name"] == f"terminal-bench/{tid}"
+            got_toml = tomllib.loads((mt / "task.toml").read_text())
+            assert "task" not in got_toml and got_toml == {k: v for k, v in src_toml.items() if k != "task"}, tid
+            assert sorted(q.name for q in mt.iterdir()) == sorted(q.name for q in (views["train_tasks_dir"] / tid).iterdir())
+        for tdir in sorted((runner.KIT_DIR / "offline_bundle" / "tb21-tasks").iterdir()):  # every TB2.1 task strips cleanly
+            if (tdir / "task.toml").is_file():
+                orig = (tdir / "task.toml").read_text()
+                assert tomllib.loads(runner.strip_task_package_section(orig)) == {k: v for k, v in tomllib.loads(orig).items() if k != "task"}, tdir.name
+
+        # T1: dead terminal-bench git pin dropped from a copy of the real upstream pyproject.toml; the empty
+        # [tool.uv.sources] table left behind is still valid TOML
+        import tomllib
+        mh_pp_up = runner.KIT_DIR / "offline_bundle" / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2" / "pyproject.toml"
+        mh_pp = tmp / "mh_pyproject" / "pyproject.toml"
+        mh_pp.parent.mkdir()
+        shutil.copy2(mh_pp_up, mh_pp)
+        assert runner.MH_DEAD_TB_PIN in mh_pp.read_text()
+        runner._mh_drop_dead_tb_pin(mh_pp)
+        mh_pp_toml = tomllib.loads(mh_pp.read_text())
+        assert runner.MH_DEAD_TB_PIN not in mh_pp.read_text() and mh_pp_toml["tool"]["uv"]["sources"] == {}, mh_pp_toml
+        assert "terminal-bench==0.2.18" in mh_pp_toml["project"]["dependencies"]
+        assert tomllib.loads(mh_pp_up.read_text())["tool"]["uv"]["sources"]["terminal-bench"]["rev"] == runner.MH_DEAD_TB_PIN
+        before_txt = mh_pp.read_text()
+        runner._mh_drop_dead_tb_pin(mh_pp)
+        assert mh_pp.read_text() == before_txt  # idempotent
 
         mh_tb_patch_dir = tmp / "mh_tb_patch"
         (mh_tb_patch_dir / "scripts").mkdir(parents=True)
@@ -144,6 +475,117 @@ def main() -> int:
         assert "HARBOR_TASKS_DIR" in (mh_tb_patch_dir / "scripts" / "run_eval.sh").read_text()
         mh_patched_src = (mh_tb_patch_dir / "meta_harness.py").read_text()
         assert "HARBOR_MODEL" in mh_patched_src and "mh_litellm_proposer.run" in mh_patched_src
+        # S3: Meta-Harness solver temperature. The real upstream run_eval.sh, patched, run with a stub `uv` that records
+        # its argv: claude-* -> `--ak temperature=null` (no temperature sent), other models -> upstream 0.7.
+        mh_rt = tmp / "mh_runeval_real"
+        (mh_rt / "scripts").mkdir(parents=True)
+        shutil.copy2(runner.KIT_DIR / "offline_bundle" / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
+                     / "scripts" / "run_eval.sh", mh_rt / "scripts" / "run_eval.sh")
+        (mh_rt / "meta_harness.py").write_text("")
+        runner._patch_meta_harness_tb2(mh_rt)
+        mh_stub = tmp / "mh_uv_stub"
+        mh_stub.mkdir()
+        (mh_stub / "uv").write_text('#!/bin/sh\nprintf "%s\\n" "$@" > "$UV_ARGS_OUT.$$"\n')
+        os.chmod(mh_stub / "uv", 0o755)
+        for model, want in (("openai/claude-haiku-5-5", "temperature=null"), ("anthropic/claude-sonnet-5-5", "temperature=null"),
+                            ("openai/gemini-4-neon", "temperature=0.7")):
+            out_dir = tmp / f"mh_uv_out_{len(list(tmp.glob('mh_uv_out_*')))}"
+            out_dir.mkdir()
+            t_env = dict(os.environ, PATH=f"{mh_stub}{os.pathsep}{os.environ.get('PATH', '')}", HARBOR_ENVIRONMENT="docker",
+                         HARBOR_EXTERNAL_TIMEOUT="1", HARBOR_TASKS_DIR=str(tmp), UV_ARGS_OUT=str(out_dir / "args"))
+            t_env.pop("RSI_KIT_MH_TEMPERATURE", None)
+            runner.mh_solver_temperature_env({}, model, t_env)
+            subprocess.run(["bash", str(mh_rt / "scripts" / "run_eval.sh"), "agents.x:AgentHarness", "full", "1", "1"],
+                           env=t_env, check=True, capture_output=True)
+            runs = [f.read_text().split("\n") for f in out_dir.iterdir()]
+            harbor_argv = next(a for a in runs if a[:3] == ["run", "harbor", "run"])
+            temps = [harbor_argv[i + 1] for i, a in enumerate(harbor_argv) if a == "--ak"]
+            assert temps == [want], (model, temps)
+        mh_t_env: dict[str, str] = {}
+        assert runner.mh_solver_temperature_env({"MH_SOLVER_TEMPERATURE": "0.2"}, "claude-opus-5-5", mh_t_env) == "0.2"
+        assert mh_t_env["RSI_KIT_MH_TEMPERATURE"] == "0.2"
+        assert runner.mh_solver_temperature_env({"MH_SOLVER_TEMPERATURE": "auto"}, "gemini-4-neon", mh_t_env) is None
+        assert "RSI_KIT_MH_TEMPERATURE" not in mh_t_env
+        for bad in ("warm", "nan"):
+            try:
+                runner.mh_solver_temperature_env({"MH_SOLVER_TEMPERATURE": bad}, "m", {})
+                raise AssertionError(f"bad MH_SOLVER_TEMPERATURE {bad!r} must be refused")
+            except ValueError:
+                pass
+        # S3: AHE solver: upstream `prepare --drop-sampling` for a claude-* solver (auto), forced by 1 / 0
+        assert runner.ahe_drop_sampling({}, "claude-haiku-5-5") and runner.ahe_drop_sampling({}, "openai/claude-opus-5-5")
+        assert not runner.ahe_drop_sampling({}, "gemini-4-neon") and not runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "0"}, "claude-x")
+        assert runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "1"}, "gemini-4-neon")
+        # proposer side: AHE_EVOLVE_DROP_SAMPLING, same rule; applied to config.yaml + installed ADB config in run_ahe
+        ev_key = "AHE_EVOLVE_DROP_SAMPLING"
+        assert runner.ahe_drop_sampling({"AHE_DROP_SAMPLING": "0"}, "claude-haiku-5-5", ev_key)
+        assert not runner.ahe_drop_sampling({ev_key: "0"}, "claude-haiku-5-5", ev_key)
+        assert not runner.ahe_drop_sampling({}, "deepseek-v4-flash", ev_key)
+        compile(runner.AHE_PROPOSER_SAMPLING_CODE, "ahe_proposer_sampling", "exec")
+        assert "ahe_apply_proposer_sampling(py, run_out / \"config.yaml\"" in Path(runner.__file__).read_text()
+        # AHE adapter llm_patch (ahe_evo.py build_config): effort as reasoning_effort on chat completions (no
+        # `reasoning` argument there), upstream's reasoning dict otherwise. Run the real nested function via ast.
+        import ast
+        evo_src = (runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "ahe-evo-run" / "ahe_evo.py").read_text()
+        bc = next(n for n in ast.walk(ast.parse(evo_src)) if isinstance(n, ast.FunctionDef) and n.name == "build_config")
+        lp = next(n for n in bc.body if isinstance(n, ast.FunctionDef) and n.name == "llm_patch")
+        lp_ns: dict = {}
+        exec(compile(ast.Module(body=[lp], type_ignores=[]), "llm_patch", "exec"), lp_ns)
+        assert lp_ns["llm_patch"]("openai_chat_completion", "high") == {"stream": True, "api_type": "openai_chat_completion", "reasoning_effort": "high"}
+        assert lp_ns["llm_patch"]("openai_responses", "xhigh") == {"stream": True, "api_type": "openai_responses", "reasoning": {"effort": "xhigh", "summary": "detailed"}}
+        assert lp_ns["llm_patch"]("openai_chat_completion", "", {"model": "x"}) == {"stream": True, "api_type": "openai_chat_completion", "model": "x"}
+        # AHE daytona pin = the versions in harbor-ljh's uv.lock
+        ljh_lock = tomllib.loads((runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "harbor-ljh" / "uv.lock").read_text())
+        locked = {pk["name"]: pk["version"] for pk in ljh_lock["package"] if pk["name"].startswith("daytona")}
+        assert sorted(runner.AHE_KIT_CONSTRAINTS) == sorted(f"{n}=={v}" for n, v in locked.items()), locked
+        # openai / anthropic: same major as nexau's uv.lock, on the host (kit-constraints) and in the task container
+        nx_lock = tomllib.loads((runner.KIT_DIR / "offline_bundle" / "repos" / "nexau" / "uv.lock").read_text())
+        nx = {pk["name"]: pk["version"] for pk in nx_lock["package"] if pk["name"] in ("openai", "anthropic")}
+        assert runner.AHE_SDK_CONSTRAINTS == [f"openai<{int(nx['openai'].split('.')[0]) + 1}",
+                                              f"anthropic<{int(nx['anthropic'].split('.')[0]) + 1}"], nx
+        tpl_txt = (runner.KIT_DIR / "offline_bundle" / "ahe_local_docker" / "ahe-evo-run" / "install_nexau_evo.sh.j2").read_text()
+        pip_line = [ln for ln in tpl_txt.splitlines() if not ln.lstrip().startswith("#") and "&& break || sleep 10" in ln
+                    and "ag-ui-protocol" in ln]
+        assert len(pip_line) == 1 and all(f'"{c}"' in pip_line[0] for c in runner.AHE_SDK_CONSTRAINTS), pip_line
+
+        # S4: staged ADB copy requires nexau from git; with the bundled nexau dir it becomes plain "nexau" (idempotent)
+        adb_up = runner.KIT_DIR / "offline_bundle" / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source"
+        adb_stage = tmp / "ahe_stage" / ".build" / "adb_src"
+        adb_stage.mkdir(parents=True)
+        shutil.copy2(adb_up / "pyproject.toml", adb_stage / "pyproject.toml")
+        up_pp = (adb_up / "pyproject.toml").read_text()
+        assert '"nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32"' in up_pp
+        assert runner.ahe_adb_use_local_nexau(adb_stage) is True
+        st_pp = (adb_stage / "pyproject.toml").read_text()
+        assert '    "nexau",\n' in st_pp and "git+" not in st_pp and st_pp.replace('"nexau",', "", 1) == up_pp.replace(
+            '"nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32",', "", 1)
+        assert runner.ahe_adb_use_local_nexau(adb_stage) is False and (adb_stage / "pyproject.toml").read_text() == st_pp
+        try:
+            runner.ahe_adb_use_local_nexau(adb_up, runner.KIT_DIR / "offline_bundle")
+            raise AssertionError("must refuse to edit offline_bundle")
+        except RuntimeError:
+            pass
+        assert (adb_up / "pyproject.toml").read_text() == up_pp
+        # download_frameworks('ahe') with a mini bundle: an adb_src left by an earlier failed attempt is rewritten too
+        mb = tmp / "mini_bundle"
+        (mb / "repos" / "ahe" / "agents" / "evolve_agent" / "skills" / "agent-debugger-cli" / "_source").mkdir(parents=True)
+        (mb / "repos" / "nexau").mkdir(parents=True)
+        (mb / "repos" / "nexau" / "pyproject.toml").write_text('[project]\nname = "nexau"\n')
+        (mb / "ahe_local_docker" / "ahe-evo-run").mkdir(parents=True)
+        mb_wr = (tmp / "mini_bundle_work").resolve()
+        old_adb = mb_wr / "repos" / "ahe-evo-run" / ".build" / "adb_src"
+        old_adb.mkdir(parents=True)
+        shutil.copy2(adb_up / "pyproject.toml", old_adb / "pyproject.toml")
+        dl_cmds: list[list[str]] = []
+        saved_dl = (runner.run_cmd, runner.ensure_venv)
+        runner.run_cmd = lambda cmd, *a, **k: dl_cmds.append(list(cmd)) or 0
+        runner.ensure_venv = lambda d: d / "bin" / "python"
+        try:
+            runner.download_frameworks({"WORK_ROOT": str(mb_wr), "OFFLINE_BUNDLE_DIR": str(mb)}, ["ahe"])
+        finally:
+            runner.run_cmd, runner.ensure_venv = saved_dl
+        assert any(str(old_adb) in c and str(mb_wr / "repos" / "nexau") in c for c in dl_cmds), dl_cmds
+        assert "git+" not in (old_adb / "pyproject.toml").read_text() and (adb_up / "pyproject.toml").read_text() == up_pp
 
         # 0d1. ModularRSI per-slot snapshot dirs used by --skip-done (F5)
         mr_snap = tmp / "snapshots" / "modularrsi__claude-haiku-5-5"
@@ -250,16 +692,33 @@ def main() -> int:
         (mh_tb / "logs" / "tb2_run" / "evolution_summary.jsonl").write_text(
             json.dumps({
                 "iteration": 1, "agent": "iter1-ctx", "import_path": "agents.iter1_ctx:AgentHarness",
-                "avg_pass_rate": 0.65, "rollout_metrics": {"total_tokens": 14000, "cost_usd": 0.42},
+                "avg_pass_rate": 0.65, "per_task": {"t1": 0.65},
+                # summarize_trial_metrics keys (meta_harness.py:345-355)
+                "rollout_metrics": {"n_trials": 114, "total_cost_usd": 0.42, "mean_cost_usd": 0.004, "total_input_tokens": 12000,
+                                    "total_output_tokens": 2000, "total_cache_tokens": 500, "mean_turns": 9.0, "per_task": {}},
             }) + "\n"
         )
+        # D3: Phase 0 baseline jobs (jobs/<run>/<baseline>-t<k>) and proposer sessions (claude_sessions/iter<N>.json)
+        for bl in ("kira-baseline-t2", "terminus2-baseline-t2"):
+            for i in range(2):
+                (mh_tb / "jobs" / "tb2_run" / bl / f"t{i}__abc").mkdir(parents=True)
+                (mh_tb / "jobs" / "tb2_run" / bl / f"t{i}__abc" / "result.json").write_text(json.dumps({
+                    "task_name": f"terminal-bench/t{i}", "verifier_result": {"rewards": {"reward": 1.0}},
+                    "agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "cost_usd": 0.01}}))
+        (mh_tb / "jobs" / "tb2_run" / "kira-baseline-t2" / "result.json").write_text(json.dumps({"stats": {}}))
+        (mh_tb / "logs" / "tb2_run" / "claude_sessions").mkdir(parents=True)
+        (mh_tb / "logs" / "tb2_run" / "claude_sessions" / "iter1.json").write_text(json.dumps({"token_usage": {"total_tokens": 500}, "cost_usd": 0.0}))
+        (mh_tb / "logs" / "tb2_run" / "claude_sessions" / "iter2.json").write_text(json.dumps({"token_usage": {"total_tokens": 300}, "cost_usd": 0.02}))
         (mh_tb / "logs" / "tb2_run" / "results" / "heldout_summary.json").write_text(
             json.dumps({"baseline_kira": {"avg_pass_rate": 0.4}, "iter1_ctx": {"avg_pass_rate": 0.55}})
         )
         mh_tb_r = snapshot_collector.collect_meta_harness(mh_tb, run_name="tb2_run")
         assert len(mh_tb_r) == 2 and mh_tb_r[0]["label"] == "baseline_kira" and mh_tb_r[0]["score_test"] == 0.4
         assert mh_tb_r[1]["label"] == "iter1_ctx" and mh_tb_r[1]["score_val"] == 0.65 and mh_tb_r[1]["score_test"] == 0.55
-        assert mh_tb_r[1]["tokens"] == 14000 and mh_tb_r[1]["cost_usd"] == 0.42
+        assert mh_tb_r[1]["tokens"] == 14000 + 500 and mh_tb_r[1]["cost_usd"] == 0.42  # + proposer iter1 tokens
+        assert (mh_tb_r[0]["cum_search_trials"], mh_tb_r[0]["cum_search_tokens"], mh_tb_r[0]["cum_search_cost_usd"]) == (4, 440, 0.04), mh_tb_r[0]
+        assert (mh_tb_r[1]["cum_search_trials"], mh_tb_r[1]["cum_search_tokens"], mh_tb_r[1]["cum_search_cost_usd"]) == (118, 440 + 14000 + 500, 0.46), mh_tb_r[1]
+        assert "proposer_cost" in mh_tb_r[1]["cum_search_missing"]
 
         # 1c2. Shared tb2 workspace: current run has no logs yet -> never use another run's logs (F4)
         mh_sh = tmp / "mh_shared"
@@ -304,8 +763,28 @@ def main() -> int:
         ho_out.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.2}}))
         ws_r = snapshot_collector.collect_meta_harness(mh_ws, run_name="runB", heldout_summary=ho_out)
         assert ws_r[0]["label"] == "baseline_kira" and ws_r[0]["score_test"] == 0.2, ws_r
+        # S1: a re-run with the same run name moves its own previous logs/jobs/candidates aside (prev1, prev2, ...)
+        (mh_ws / "logs" / "runB" / "evolution_summary.jsonl").write_text("{}\n")
+        (mh_ws / "jobs" / "runB" / "kira-baseline-t2").mkdir(parents=True)
+        (mh_ws / "agents" / "iter1_b.py").write_text("class AgentHarness:\n    pass\n")
+        (mh_ws / "agents" / "__pycache__").mkdir(exist_ok=True)
+        (mh_ws / "agents" / "__pycache__" / "iter1_b.cpython-312.pyc").write_bytes(b"x")
+        (mh_ws / "agents" / "__pycache__" / "baseline_kira.cpython-312.pyc").write_bytes(b"x")
+        own = runner.mh_archive_own_previous(mh_ws, mh_arch, "runB")
+        # the candidate's bytecode goes with it; the baseline's stays
+        assert sorted(p.name for p in (mh_ws / "agents" / "__pycache__").iterdir()) == ["baseline_kira.cpython-312.pyc"]
+        assert (mh_arch / "runB.prev1" / "agents" / "__pycache__" / "iter1_b.cpython-312.pyc").is_file()
+        assert len(own) == 4 and not (mh_ws / "logs" / "runB").exists() and not (mh_ws / "jobs" / "runB").exists(), own
+        assert sorted(p.name for p in (mh_ws / "agents").iterdir()) == ["__init__.py", "__pycache__", "baseline_kira.py", "baseline_terminus2.py"]
+        assert (mh_arch / "runB.prev1" / "logs" / "runB" / "evolution_summary.jsonl").is_file()
+        assert (mh_arch / "runB.prev1" / "jobs" / "runB" / "kira-baseline-t2").is_dir()
+        assert (mh_arch / "runB.prev1" / "agents" / "iter1_b.py").is_file()
+        (mh_ws / "jobs" / "runB").mkdir(parents=True)
+        runner.mh_archive_own_previous(mh_ws, mh_arch, "runB")
+        assert (mh_arch / "runB.prev2" / "jobs" / "runB").is_dir() and runner.mh_archive_own_previous(mh_ws, mh_arch, "runB") == []
 
-        # 1d. MH held-out targets from upstream logs: frontier_val.json `_best` has no import_path (MH-1 / KF-10)
+        # 1d. D2: MH held-out targets = baseline_kira (round 0) + EVERY candidate benchmarked on train in each iteration
+        # (upstream evolution_summary rows: per_task {} = never benchmarked, meta_harness.py:741-747 / :828)
         mh_ho_log = tmp / "mh_ho" / "logs" / "run_x"
         mh_ho_log.mkdir(parents=True)
         (mh_ho_log / "frontier_val.json").write_text(json.dumps({
@@ -315,20 +794,168 @@ def main() -> int:
         (mh_ho_log / "evolution_summary.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
             {"iteration": 1, "agent": "iter1_ctx", "import_path": "agents.iter1_ctx:AgentHarness", "avg_pass_rate": 0.5,
              "per_task": {"build-cython-ext": 0.5}, "hypothesis": "", "changes": "", "delta": 0.1, "outcome": "50.0% (+10.0%)"},
+            {"iteration": 1, "agent": "iter1_worse", "import_path": "agents.iter1_worse:AgentHarness", "avg_pass_rate": 0.1,
+             "per_task": {"build-cython-ext": 0.1}, "hypothesis": "", "changes": "", "delta": -0.3, "outcome": "10.0% (-30.0%)"},
             {"iteration": 1, "agent": "iter1_bad", "import_path": "agents.iter1_bad:AgentHarness", "avg_pass_rate": 0.0,
              "per_task": {}, "hypothesis": "", "changes": "", "delta": -0.4, "outcome": "failed"},
             {"iteration": 2, "agent": "iter2_retry", "import_path": "agents.iter2_retry:AgentHarness", "avg_pass_rate": 0.6,
              "per_task": {"build-cython-ext": 1.0}, "hypothesis": "", "changes": "", "delta": 0.1, "outcome": "60.0% (+10.0%)"},
+            {"iteration": 4, "agent": "iter4_late", "import_path": "agents.iter4_late:AgentHarness", "avg_pass_rate": 0.2,
+             "per_task": {"build-cython-ext": 0.2}, "hypothesis": "", "changes": "", "delta": -0.4, "outcome": "20.0% (-40.0%)"},
         ]))
         ho_targets = runner.mh_heldout_targets(mh_ho_log)
-        assert ho_targets == [("baseline_kira", "agents.baseline_kira:AgentHarness"), ("iter2_retry", "agents.iter2_retry:AgentHarness")], ho_targets
-        # `_best` is still a baseline -> best evolved row by avg_pass_rate
-        (mh_ho_log / "frontier_val.json").write_text(json.dumps({"_best": {"agent": "kira-baseline", "avg_pass_rate": 0.7}}))
-        assert runner.mh_heldout_targets(mh_ho_log)[1] == ("iter2_retry", "agents.iter2_retry:AgentHarness")
+        assert [(t["label"], t["round"]) for t in ho_targets] == [
+            ("baseline_kira", 0), ("iter1_ctx", 1), ("iter1_worse", 1), ("iter2_retry", 2), ("iter4_late", 4)], ho_targets
+        assert ho_targets[0]["import_path"] == "agents.baseline_kira:AgentHarness"
+        assert ho_targets[2]["import_path"] == "agents.iter1_worse:AgentHarness"
+        # Later proposer session rewrote iter1_ctx.py (no per-iteration agent copies upstream) -> flagged
+        (mh_ho_log / "claude_sessions").mkdir()
+        (mh_ho_log / "claude_sessions" / "iter3.json").write_text(json.dumps({"files_written": {"agents/iter1_ctx.py": {"lines_written": 9}}}))
+        (mh_ho_log / "claude_sessions" / "iter1.json").write_text(json.dumps({"files_written": {"agents/iter1_ctx.py": {"lines_written": 7}}}))
+        assert runner.mh_rewritten_later(mh_ho_log, "iter1_ctx", 1) == [3] and runner.mh_rewritten_later(mh_ho_log, "iter2_retry", 2) == []
         # No benchmarked evolved candidate -> baseline only
         (mh_ho_log / "evolution_summary.jsonl").write_text(json.dumps(
             {"iteration": 1, "agent": "iter1_bad", "import_path": "agents.iter1_bad:AgentHarness", "avg_pass_rate": 0.0, "per_task": {}}) + "\n")
-        assert runner.mh_heldout_targets(mh_ho_log) == [("baseline_kira", "agents.baseline_kira:AgentHarness")]
+        assert [t["label"] for t in runner.mh_heldout_targets(mh_ho_log)] == ["baseline_kira"]
+        # Held-out job scoring: reward >= 1 passes, missing reward = 0, mean of per-task means, task_name field
+        hj = tmp / "mh_ho_job" / "heldout_iter1_ctx"
+        # R1: harbor writes task_name "terminal-bench/<id>" (one bare-form trial is kept for the bare case)
+        for i, (tn, rw) in enumerate([("terminal-bench/task-a", 1.0), ("terminal-bench/task-a", 0.0), ("task-a", 1.0),
+                                      ("terminal-bench/task-b-with-a-long-name-cut-at-32", None)]):
+            tdir = hj / f"{tn.rsplit('/', 1)[-1][:32]}__{i:07d}"
+            tdir.mkdir(parents=True)
+            vr = {"rewards": {"reward": rw}} if rw is not None else None
+            (tdir / "result.json").write_text(json.dumps({
+                "task_name": tn, "verifier_result": vr, "agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "cost_usd": 0.0}}))
+        (hj / "result.json").write_text(json.dumps({"stats": {"n_completed_trials": 4}}))
+        hsc = runner.score_harbor_trials(hj)
+        assert hsc == {"avg_pass_rate": round((2 / 3 + 0) / 2, 4), "n_tasks": 2, "n_trials": 4, "n_no_reward": 1,
+                       "tokens": 440, "cost_usd": None}, hsc
+        # Expected task list x k: a task with no trial dir and a task with fewer trials than k count as 0 (killed trials)
+        hsc2 = runner.score_harbor_trials(hj, ["task-a", "task-b-with-a-long-name-cut-at-32", "task-c"], 3)
+        assert hsc2["n_missing"] == 2 + 3 and hsc2["n_tasks"] == 3 and hsc2["n_trials"] == 4 and hsc2["n_no_reward"] == 1, hsc2
+        assert hsc2["avg_pass_rate"] == round((2 / 3 + 0 + 0) / 3, 4), hsc2
+        assert runner.score_harbor_trials(hj, ["task-a"], 3)["n_missing"] == 0
+        assert [runner.harbor_task_id(x) for x in ("terminal-bench/task-a", "task-a", "a/b/task-a")] == ["task-a"] * 3
+        # A failed/timed-out Meta-Harness search must not skip the held-out of what exists on disk (baseline + benchmarked candidates)
+        e2e_wr = tmp / "mh_e2e_wr"
+        e2e_tb2 = e2e_wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
+        e2e_tb2.mkdir(parents=True)
+        e2e_views = {"m_train": 5, "k_search": 1, "k_heldout": 2, "n_heldout": 3, "heldout_ids": ["ha", "hb", "hc"],
+                     "train_tasks_dir": tmp / "e2e_train", "heldout_tasks_dir": tmp / "e2e_held"}
+        e2e_cfg = {"WORK_ROOT": str(e2e_wr), "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
+        e2e_spec = runner.parse_model_specs(e2e_cfg, "gemini-4-neon")[0]
+        e2e_evals: list[str] = []
+
+        def e2e_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if "meta_harness.py" in cmd:
+                ld = e2e_tb2 / "logs" / cmd[cmd.index("--run-name") + 1]
+                ld.mkdir(parents=True)
+                (ld / "evolution_summary.jsonl").write_text(json.dumps({
+                    "iteration": 1, "agent": "iter1_ctx", "import_path": "agents.iter1_ctx:AgentHarness", "avg_pass_rate": 0.5,
+                    "per_task": {"t": 0.5}}) + "\n")
+                raise RuntimeError("Command timed out after 1s: meta_harness.py")
+            if "scripts/run_eval.sh" in cmd:
+                e2e_evals.append(cmd[2])
+                jd = Path(cmd[cmd.index("--jobs-dir") + 1]) / cmd[cmd.index("--job-name") + 1]
+                for tn in ("ha", "hb", "hc"):
+                    for a_ in range(2):
+                        (jd / f"{tn}__{a_}").mkdir(parents=True)
+                        (jd / f"{tn}__{a_}" / "result.json").write_text(json.dumps({"task_name": f"terminal-bench/{tn}", "verifier_result": {"rewards": {"reward": 1.0}}}))
+            return (0, "") if capture_output else 0
+
+        def e2e_partial(framework, run_dir, run_name, out_dir, proposer_model, solver_model, err, extra_args=None):
+            raise runner.PartialRunError(str(err), snapshot_path=None, timed_out="timed out" in str(err).lower())
+
+        saved = (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+                 runner.mh_archive_other_runs, runner.shutil.which)
+        runner.run_cmd, runner._try_collect_partial = e2e_run_cmd, e2e_partial
+        runner._patch_meta_harness_tb2, runner._resolve_tb21_views = (lambda tb2: None), (lambda cfg, wr: e2e_views)
+        runner.mh_archive_other_runs, runner.shutil.which = (lambda *a, **k: []), (lambda *a, **k: "/usr/bin/x")
+        try:
+            try:
+                runner.run_meta_harness(e2e_cfg, 1, e2e_spec, tmp / "e2e_snap")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError as pe:
+                assert pe.timed_out, pe
+        finally:
+            (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+             runner.mh_archive_other_runs, runner.shutil.which) = saved
+        assert e2e_evals == ["agents.baseline_kira:AgentHarness", "agents.iter1_ctx:AgentHarness"], e2e_evals
+        e2e_sum = json.loads(next((e2e_wr / "mh_heldout").glob("*/heldout_summary.json")).read_text())
+        assert sorted(e2e_sum) == ["baseline_kira", "iter1_ctx"] and e2e_sum["iter1_ctx"]["avg_pass_rate"] == 1.0, e2e_sum
+        assert e2e_sum["iter1_ctx"]["n_missing"] == 0 and e2e_sum["iter1_ctx"]["round"] == 1
+        assert e2e_sum["iter1_ctx"]["heldout_error"] is None
+        # S1: same run name again, search fails before writing anything: the previous run's candidate is not evaluated
+        e2e_evals.clear()
+        e2e_fail_early = {"on": True}
+        real_e2e_run_cmd = e2e_run_cmd
+
+        def e2e_run_cmd_early(cmd, **kw):
+            if "meta_harness.py" in cmd and e2e_fail_early["on"]:
+                raise RuntimeError("Command failed (rc=1): meta_harness.py")
+            if "scripts/run_eval.sh" in cmd:  # R3c: this held-out job writes no trial result at all
+                e2e_evals.append(cmd[2])
+                return 0
+            return real_e2e_run_cmd(cmd, **kw)
+        saved = (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+                 runner.mh_archive_other_runs, runner.shutil.which)
+        runner.run_cmd, runner._try_collect_partial = e2e_run_cmd_early, e2e_partial
+        runner._patch_meta_harness_tb2, runner._resolve_tb21_views = (lambda tb2: None), (lambda cfg, wr: e2e_views)
+        runner.mh_archive_other_runs, runner.shutil.which = (lambda *a, **k: []), (lambda *a, **k: "/usr/bin/x")
+        try:
+            try:
+                runner.run_meta_harness(e2e_cfg, 1, e2e_spec, tmp / "e2e_snap2")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError:
+                pass
+        finally:
+            (runner.run_cmd, runner._try_collect_partial, runner._patch_meta_harness_tb2, runner._resolve_tb21_views,
+             runner.mh_archive_other_runs, runner.shutil.which) = saved
+        assert e2e_evals == ["agents.baseline_kira:AgentHarness"], e2e_evals
+        assert list((e2e_wr / "mh_archive").glob("*.prev1/logs/*/evolution_summary.jsonl")), "previous logs not archived"
+        e2e_sum2_fp = next((e2e_wr / "mh_heldout").glob("*/heldout_summary.json"))
+        e2e_sum2 = json.loads(e2e_sum2_fp.read_text())
+        assert e2e_sum2["baseline_kira"]["avg_pass_rate"] is None and e2e_sum2["baseline_kira"]["heldout_error"] == "no trial results", e2e_sum2
+        (e2e_tb2 / "agents").mkdir(exist_ok=True)
+        (e2e_tb2 / "agents" / "baseline_kira.py").write_text("class AgentHarness:\n    pass\n")
+        e2e_rows = snapshot_collector.collect_meta_harness(e2e_tb2, run_name=e2e_sum2_fp.parent.name, heldout_summary=e2e_sum2_fp)
+        assert e2e_rows[0]["score_test"] is None and e2e_rows[0]["heldout_error"] == "no trial results", e2e_rows[0]
+        # helper contract (also used by AHE): held-out runs after a failed search, the search error is the one re-raised
+        order: list[str] = []
+        def _s() -> None:
+            order.append("search")
+            raise RuntimeError("search boom")
+        def _h() -> None:
+            order.append("heldout")
+        try:
+            runner.run_search_then_heldout(_s, _h, "t")
+            raise AssertionError("expected RuntimeError")
+        except RuntimeError as exc:
+            assert str(exc) == "search boom" and order == ["search", "heldout"], (exc, order)
+        # Collector: one row per iteration (highest-val candidate) with every candidate's held-out score attached
+        mh_c = tmp / "mh_cands"
+        (mh_c / "agents").mkdir(parents=True)
+        for fn in ("baseline_kira", "iter1_ctx", "iter1_worse"):
+            (mh_c / "agents" / f"{fn}.py").write_text("class AgentHarness:\n    pass\n")
+        (mh_c / "logs" / "rc").mkdir(parents=True)
+        (mh_c / "logs" / "rc" / "evolution_summary.jsonl").write_text("".join(json.dumps(r) + "\n" for r in [
+            {"iteration": 1, "agent": "iter1_ctx", "import_path": "agents.iter1_ctx:AgentHarness", "avg_pass_rate": 0.5, "per_task": {"t": 0.5}},
+            {"iteration": 1, "agent": "iter1_worse", "import_path": "agents.iter1_worse:AgentHarness", "avg_pass_rate": 0.1, "per_task": {"t": 0.1}},
+        ]))
+        mh_c_ho = tmp / "mh_cands_ho.json"
+        mh_c_ho.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.3, "round": 0},
+                                       "iter1_ctx": {"avg_pass_rate": 0.2, "round": 1}, "iter1_worse": {"avg_pass_rate": 0.4, "round": 1}}))
+        mh_c_r = snapshot_collector.collect_meta_harness(mh_c, run_name="rc", heldout_summary=mh_c_ho)
+        # R3b: n_missing / heldout_error of the row's label are copied from the held-out summary
+        mh_c_ho2 = tmp / "mh_cands_ho2.json"
+        mh_c_ho2.write_text(json.dumps({"baseline_kira": {"avg_pass_rate": 0.3, "n_missing": 4, "heldout_error": "RuntimeError: Command timed out"},
+                                        "iter1_ctx": {"avg_pass_rate": 0.2, "n_missing": 0, "heldout_error": None}}))
+        mh_c_r2 = snapshot_collector.collect_meta_harness(mh_c, run_name="rc", heldout_summary=mh_c_ho2)
+        assert [(r["heldout_n_missing"], r["heldout_error"]) for r in mh_c_r2] == [(4, "RuntimeError: Command timed out"), (0, None)], mh_c_r2
+        assert mh_c_r[1]["label"] == "iter1_ctx" and mh_c_r[1]["score_test"] == 0.2
+        assert mh_c_r[1]["heldout_candidates"] == [
+            {"label": "iter1_ctx", "score_val": 0.5, "score_test": 0.2}, {"label": "iter1_worse", "score_val": 0.1, "score_test": 0.4}]
 
         # 2. pluginrsi REAL upstream layout: run/ + harness.yaml ref + beam/slots + state.json + heldout_report.json + iteration_usage.json (KC-4)
         pr_exp = tmp / "pr_exp"
@@ -350,30 +977,79 @@ def main() -> int:
         (pr_run / "plugin_library" / "tool" / "a" / "v0001" / "tool.py").write_text("def decoy():\n    return 0\n")
         (pr_run / "plugin_library" / "skill" / "qa_skill" / "v0001").mkdir(parents=True)
         (pr_run / "plugin_library" / "skill" / "qa_skill" / "v0001" / "SKILL.md").write_text("# QA Skill\nCheck facts.\n")
+        # Upstream run state mid-search (no heldout_report.json yet): parallel_heldout evals under 'final:heldout:<cid>'
         (pr_run / "state.json").write_text(json.dumps({
-            "archive": {"c000000": {"mean_score": 0.45}, "c000003": {"mean_score": 0.72}},
+            "archive": {"c000000": {"mean_score": 0.45}, "c000002": {"mean_score": 0.40}, "c000003": {"mean_score": 0.72}},
             "beam": ["c000003"],
+            "evaluation_keys": {"seed:selection": "e000001", "final:heldout:c000000": "e000002",
+                                "full:c000002": "e000003", "final:heldout:c000002": "e000004",
+                                "full:c000003": "e000005", "final:heldout:c000003": "e000006"},
         }))
-        (pr_run / "heldout_report.json").write_text(json.dumps({
-            "results": {"c000000": {"mean_score": 0.40, "valid": True}, "c000003": {"mean_score": 0.68, "valid": True}}
-        }))
+        for eid, cid, purpose, ms, n_valid in [("e000002", "c000000", "heldout", 0.40, 90), ("e000004", "c000002", "heldout", 0.30, 88),
+                                               ("e000006", "c000003", "heldout", None, 80), ("e000005", "c000003", "selection", 0.72, 57)]:
+            (pr_run / "evaluations" / eid).mkdir(parents=True)
+            (pr_run / "evaluations" / eid / "evaluation.json").write_text(json.dumps({
+                "id": eid, "candidate_id": cid, "purpose": purpose, "status": "completed" if ms is not None else "infra_error",
+                "task_ids": [f"t{i}" for i in range(90 if purpose == "heldout" else 57)], "scores": [],
+                "mean_score": ms, "valid_task_count": n_valid}))
         (pr_run / "iteration_usage.json").write_text(json.dumps({
-            "initialization": {"solver": {"total_tokens": 2000}, "evolver": {"total_tokens": 0}},
-            "iterations": [{"iteration": 1, "solver": {"total_tokens": 7000}, "evolver": {"total_tokens": 2500}}],
-        }))
-        (pr_run / "iterations" / "iter_0001").mkdir(parents=True)
-        (pr_run / "iterations" / "iter_0001" / "harness_recomposition.json").write_text(json.dumps({
-            "iteration": 1, "phase": "harness_recomposition", "completed": True, "parent": "c000000",
-            "beam": ["c000003"],
-            "slots": [
-                {"id": "c000001", "status": "evaluated", "mean_score": 0.50},
-                {"id": "c000003", "status": "evaluated", "mean_score": 0.72},
+            "initialization": {"solver": {"total_tokens": 2000, "rollouts": 57}, "evolver": {"total_tokens": 0, "rollouts": 0}},
+            "heldout": {"solver": {"total_tokens": 99999, "rollouts": 270}, "evolver": {"total_tokens": 0, "rollouts": 0}},
+            "iterations": [
+                {"iteration": 1, "solver": {"total_tokens": 7000, "rollouts": 217}, "evolver": {"total_tokens": 2500, "rollouts": 9}},
+                {"iteration": 2, "solver": {"total_tokens": 6000, "rollouts": 217}, "evolver": {"total_tokens": 1500, "rollouts": 9}},
+                {"iteration": 3, "solver": {"total_tokens": 5000, "rollouts": 160}, "evolver": {"total_tokens": 500, "rollouts": 9}},
             ],
         }))
+        (pr_run / "candidates" / "c000004" / "harness").mkdir(parents=True)
+        (pr_run / "candidates" / "c000004" / "harness" / "harness.yaml").write_text("schema_version: 1\nplugins: {}\n")
+        for it_n, slot, beam in [
+            (1, {"id": "c000002", "parent": "c000000", "status": "evaluated", "evaluation_id": "e000003x", "mean_score": 0.40}, ["c000000"]),
+            (2, {"id": "c000003", "parent": "c000000", "status": "evaluated", "evaluation_id": "e000005", "mean_score": 0.72}, ["c000003"]),
+            (3, {"id": "c000004", "parent": "c000003", "status": "rejected", "reason": "validation"}, ["c000003"]),
+        ]:
+            (pr_run / "iterations" / f"iter_{it_n:04d}").mkdir(parents=True)
+            (pr_run / "iterations" / f"iter_{it_n:04d}" / "plugin_mutation.json").write_text(json.dumps({
+                "iteration": it_n, "phase": "plugin_mutation", "completed": True, "parent": beam[0], "slots": [
+                    {"id": "c000001", "status": "evaluated", "mean_score": 0.9}], "beam": beam}))
+            (pr_run / "iterations" / f"iter_{it_n:04d}" / "harness_recomposition.json").write_text(json.dumps({
+                "iteration": it_n, "phase": "harness_recomposition", "completed": True, "parent": "c000000",
+                "slots": [slot], "beam": beam,
+            }))
         pr_r = snapshot_collector.collect_pluginrsi(pr_exp)
-        assert len(pr_r) == 2 and pr_r[1]["label"] == "c000003"
-        assert pr_r[1]["tools"] == 1 and pr_r[1]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[1]}"
-        assert pr_r[1]["score_val"] == 0.72 and pr_r[1]["score_test"] == 0.68 and pr_r[1]["tokens"] == 9500
+        # D2: each round = that iteration's recomposition candidate (even when worse than the incumbent), its own held-out
+        assert [r["round"] for r in pr_r] == [0, 1, 2, 3] and [r["label"] for r in pr_r] == ["c000000 (seed)", "c000002", "c000003", "c000004 (rejected)"], pr_r
+        assert [r["score_test"] for r in pr_r] == [0.40, 0.30, None, None], [r["score_test"] for r in pr_r]
+        assert [r["score_val"] for r in pr_r] == [0.45, 0.40, 0.72, None]
+        assert pr_r[1]["incumbent"] == "c000000" and pr_r[2]["incumbent"] == "c000003"
+        assert pr_r[2]["heldout_status"] == "infra_error" and pr_r[2]["heldout_valid_rows"] == 80 and pr_r[1]["heldout_rows"] == 90
+        assert pr_r[2]["tools"] == 1 and pr_r[2]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[2]}"
+        # R3b: rows excluded from PluginRSI's held-out mean, and a held-out status other than completed
+        assert [(r["heldout_n_missing"], r["heldout_error"]) for r in pr_r] == [
+            (0, None), (2, None), (10, "heldout status infra_error"), (None, None)], [(r["heldout_n_missing"], r["heldout_error"]) for r in pr_r]
+        assert pr_r[1]["tokens"] == 9500 and pr_r[0]["tokens"] == 2000
+        # D3: initialization + iterations <= r of iteration_usage.json (held-out bucket excluded); no USD logged
+        assert [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in pr_r] == [
+            (57, 2000, None), (274, 11500, None), (491, 19000, None), (651, 24500, None)], [r.get("cum_search_trials") for r in pr_r]
+        assert pr_r[3]["cum_search_missing"] == ["cost_not_logged"]
+        # heldout_report.json (finished search) is only a fallback for candidates without a state.json key
+        (pr_run / "heldout_report.json").write_text(json.dumps({"results": {"c000004": {"mean_score": 0.11, "valid": True}}}))
+        assert snapshot_collector.collect_pluginrsi(pr_exp)[3]["score_test"] == 0.11
+        # Partial run: iter_0004 has only plugin_mutation.json (beam = incumbent c000001) -> must NOT show the incumbent as round 4
+        (pr_run / "iterations" / "iter_0004").mkdir()
+        (pr_run / "iterations" / "iter_0004" / "plugin_mutation.json").write_text(json.dumps({
+            "iteration": 4, "phase": "plugin_mutation", "completed": False, "parent": "c000001", "slots": [], "beam": ["c000001"]}))
+        (pr_run / "heldout_report.json").write_text(json.dumps({"results": {"c000004": {"mean_score": 0.11, "valid": True},
+                                                                              "c000001": {"mean_score": 0.5, "valid": True}}}))
+        pr_part = snapshot_collector.collect_pluginrsi(pr_exp)
+        assert [r["round"] for r in pr_part] == [0, 1, 2, 3, 4], pr_part
+        assert pr_part[4]["label"] is None and pr_part[4]["score_test"] is None and pr_part[4]["score_val"] is None, pr_part[4]
+        assert pr_part[4]["candidate_status"] == "no_recomposition_candidate", pr_part[4]
+        # F4: that row has no harness: size / LOC / diff None (not copied from round 3); *_end values skip it
+        assert all(pr_part[4][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), pr_part[4]
+        pr_part_sum = snapshot_collector.summarize_rounds("pluginrsi", "pr_part", pr_part)["summary"]
+        assert pr_part_sum["loc_end"] == pr_part[3]["loc_total"] and pr_part_sum["n_rounds"] == 4, pr_part_sum
+        assert pr_part[3]["score_test"] == 0.11
         payloads.append(snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_1r", pr_r))
 
         # 3. modularrsi REAL upstream layout: gen_used path + nested summary tokens + <modules_root>/active_bundle.json + archive status (KC-2, KC-5, MR-6)
@@ -411,6 +1087,345 @@ def main() -> int:
         assert mr_r[2]["unimported_py_loc"] == 0, f"slot modules falsely flagged as unimported: {mr_r[2]}"
         payloads.append(snapshot_collector.summarize_rounds("modularrsi", "gemini-4-neon_tools_2r", mr_r))
 
+        # 3a. D2 ModularRSI: reflection -> gen timeline, archive snapshots, merged per-round libraries, reuse, held-out
+        mr_seed_src = runner.KIT_DIR / "offline_bundle" / "repos" / "modularrsi" / "src" / "harbor" / "agents" / "terminus_2_modular" / "modules"
+        mr_ign = shutil.ignore_patterns("__pycache__", "*.pyc", ".*")
+
+        def mr_seed_archive(mods: Path) -> list[dict]:
+            # stands in for archive.seed_from_library(build_default_library(gen_0)) (needs the harbor venv)
+            out = []
+            for f in sorted(mods.glob("*/*.py")):
+                if f.stem == "__init__":
+                    continue
+                st = "excluded" if f.stem in ("editor_file_tools", "passthrough") else "active"
+                out.append({"name": f.stem, "type": f.parent.name, "niche": {}, "parent_ids": [], "addresses": "baseline",
+                            "change_type": "baseline", "born_gen": "gen_0", "status": st})
+            return out
+
+        def mr_refl(triggered=True, promoted=None, cand=None, promos=(), during=0, discard=None):
+            # dataclasses.asdict(ReflectionOutcome) as written by online_evo._save_progress (self_evo/state.py:29-56)
+            return {"triggered": triggered, "promoted_gen": promoted, "discard_reason": discard, "editor_n_edits": 0,
+                    "editor_committed": bool(promoted), "parent_mean_reward": 0.4, "sanity_passed": None, "sanity_break_reason": None,
+                    "sanity_per_task": [], "sanity_bundles": {}, "review_passed": bool(promoted), "review_verdict": None,
+                    "review_reason": None, "solver_groups_during_reflection": during, "review_reject_class": "none",
+                    "review_repair_brief": "", "candidate_gen_n": cand, "intent": "", "variant_meta_text": "",
+                    "editor_trajectory_path": None, "files_changed": [], "sanity_activation": None, "gates_passed": bool(promoted),
+                    "promotions": [{"gen": g, "proposal_id": f"p{i}", "lane": "AB"[i % 2], "intent": "", "variant_meta_text": "",
+                                    "files_changed": [], "gates": {}} for i, g in enumerate(promos)]}
+
+        def mr_slot(root: Path, gens_add: list[dict[str, str]], events: list[tuple[int, dict]], n_rec: int,
+                    archives: list[list[dict]], watch: Path | None) -> None:
+            # gen_0 = upstream package modules; gen_k = gen_{k-1} + gens_add[k-1] (staging.py: copy then promote)
+            shutil.copytree(mr_seed_src, root / "gen_0" / "modules", ignore=mr_ign)
+            for k, add in enumerate(gens_add, 1):
+                shutil.copytree(root / f"gen_{k - 1}" / "modules", root / f"gen_{k}" / "modules")
+                for rel, txt in add.items():
+                    (root / f"gen_{k}" / "modules" / rel).write_text(txt)
+            recs = [{"task_idx": i, "task_name": f"t{i}", "gen_used": str(root / "gen_0"), "reward": 0.0, "error": None,
+                     "roll": 0, "bundle_id": None, "k_group_invalid_reason": None, "trial_dir": None,
+                     "summary": {"task_name": f"t{i}", "trial_name": f"t{i}__x", "reward": 0.0, "exception_type": None,
+                                 "exception_message": None, "n_episodes": 3, "n_input_tokens": 1000, "n_output_tokens": 100},
+                     "reflection": None} for i in range(n_rec)]
+            (root / "archive.json").write_text(json.dumps(mr_seed_archive(root / "gen_0" / "modules")))
+            for (anchor, ev), arch in zip(events, archives):
+                recs[anchor]["reflection"] = ev
+                n_end = anchor + 1 + ev["solver_groups_during_reflection"]
+                (root / "archive.json").write_text(json.dumps(arch, indent=1))
+                (root / "progress.json").write_text(json.dumps(recs[:n_end], indent=2))
+                if watch is not None:
+                    modularrsi_rounds.snapshot_new_reflections(root, watch)
+            (root / "progress.json").write_text(json.dumps(recs, indent=2))
+
+        def mr_entry(t, n, born, st="active"):
+            return {"name": n, "type": t, "niche": {}, "parent_ids": [], "addresses": "", "change_type": "add", "born_gen": born, "status": st}
+
+        mr_work = tmp / "mr_d2"
+        seed_arch = mr_seed_archive(mr_seed_src)
+        A1 = seed_arch + [mr_entry("tools", "new_tool", "gen_1"), mr_entry("tool_helper", "h1", "gen_2")]
+        A2 = seed_arch + [mr_entry("tools", "new_tool", "gen_1", "superseded"), mr_entry("tool_helper", "h1", "gen_2")]
+        A4 = A2 + [mr_entry("tools", "new_tool2", "gen_3")]
+        T, TW = mr_work / "out" / "m_tools_tb21_m57_4r", mr_work / "watch" / "m_tools_tb21_m57_4r"
+        mr_slot(T, [{"tools/new_tool.py": "X = 1\n"}, {"tool_helper/h1.py": "H = 1\n"}, {"tools/new_tool2.py": "Y = 2\n"}], [
+            (9, mr_refl(promoted=str(T / "gen_2"), cand=1, promos=[str(T / "gen_1"), str(T / "gen_2")], during=2)),
+            (19, mr_refl(cand=3, discard="review rejected")),
+            (29, mr_refl(triggered=False)),  # all pending trials passed (online_evo.py:2119-2127)
+            (39, mr_refl(promoted=str(T / "gen_3"), cand=3, promos=[str(T / "gen_3")], during=1)),
+        ], 45, [A1, A2, A2, A4], TW)
+        O, OW = mr_work / "out" / "m_observation_tb21_m57_4r", mr_work / "watch" / "m_observation_tb21_m57_4r"
+        B2 = seed_arch + [mr_entry("observation", "obs2", "gen_1")]
+        mr_slot(O, [{"observation/obs2.py": "Z = 3\n"}], [
+            (9, mr_refl(cand=1, discard="sanity")),
+            (19, mr_refl(promoted=str(O / "gen_1"), cand=1, promos=[str(O / "gen_1")])),
+        ], 25, [seed_arch, B2], OW)
+
+        # Sidecar process as started by run_modularrsi; stopped by its PID (SIGTERM -> last pass)
+        w_out = mr_work / "watch_proc"
+        w_proc = subprocess.Popen([sys.executable, str(BIN / "modularrsi_rounds.py"), "watch", "--archive", str(T),
+                                   "--out", str(w_out), "--poll", "0.2"], start_new_session=True)
+        time.sleep(1.0)
+        runner._stop_pid(w_proc)
+        assert w_proc.returncode == 0 and sorted(p.name for p in (w_out / "reflections").iterdir()) == ["r001", "r002", "r003", "r004"]
+        tl = modularrsi_rounds.slot_timeline(T)
+        assert [(r["r"], r["reflection_seq"], r["current_gen"]) for r in tl] == [(1, 1, "gen_2"), (2, 2, "gen_2"), (3, 4, "gen_3")], tl
+        assert tl[0]["n_end"] == 12 and tl[2]["current_gen_promoted_at_seq"] == 4
+        assert [r["current_gen"] for r in modularrsi_rounds.slot_timeline(T, count_untriggered=True)] == ["gen_2", "gen_2", "gen_2", "gen_3"]
+        snap_meta = [json.loads((TW / "reflections" / f"r{i:03d}" / "SNAPSHOT.json").read_text()) for i in (1, 2, 3, 4)]
+        assert [m["exact"] for m in snap_meta] == [True] * 4 and [m["promoted_gen"] for m in snap_meta] == ["gen_2", None, None, "gen_3"]
+        # Watcher that missed reflections: the late copies are marked exact=False
+        late_w = mr_work / "watch_late"
+        modularrsi_rounds.snapshot_new_reflections(T, late_w)
+        assert [json.loads((late_w / "reflections" / f"r{i:03d}" / "SNAPSHOT.json").read_text())["exact"] for i in (1, 2, 3, 4)] == [False, False, False, True]
+
+        # Reflection k+1 wrote archive.json before progress.json gained record k+1: newest record, yet NOT exact
+        race_root, race_w = mr_work / "race_root", mr_work / "race_watch"
+        race_root.mkdir()
+        race_prog = [{"task_idx": 0, "reflection": {"triggered": True, "promoted_gen": None, "candidate_gen_n": None}}]
+        (race_root / "progress.json").write_text(json.dumps(race_prog))
+        (race_root / "archive.json").write_text("[]")
+        os.utime(race_root / "progress.json", ns=(2_000_000_000_000_000_000, 2_000_000_000_000_000_000))
+        os.utime(race_root / "archive.json", ns=(2_000_000_000_000_000_001, 2_000_000_000_000_000_001))  # newer than progress
+        modularrsi_rounds.snapshot_new_reflections(race_root, race_w)
+        assert json.loads((race_w / "reflections" / "r001" / "SNAPSHOT.json").read_text())["exact"] is False
+        race_w2 = mr_work / "race_watch2"
+        os.utime(race_root / "archive.json", ns=(1_999_999_999_000_000_000, 1_999_999_999_000_000_000))  # written before the record
+        modularrsi_rounds.snapshot_new_reflections(race_root, race_w2)
+        assert json.loads((race_w2 / "reflections" / "r001" / "SNAPSHOT.json").read_text())["exact"] is True
+
+        slot_roots = {"tools": T, "observation": O}
+        mr_rounds = modularrsi_rounds.build_rounds(slot_roots, {"tools": TW, "observation": OW}, mr_work / "libs_a", 4, mr_seed_archive)
+        assert [m["label"] for m in mr_rounds] == ["r000", "r001", "r002", "r003", "r004"]
+        assert [(m["slots"]["tools"]["gen"], m["slots"]["observation"]["gen"]) for m in mr_rounds] == [
+            ("gen_0", "gen_0"), ("gen_2", "gen_0"), ("gen_2", "gen_1"), ("gen_3", "gen_1"), ("gen_3", "gen_1")]
+        assert [m["reused_from"] for m in mr_rounds] == [None, None, None, None, "r003"], [m["reused_from"] for m in mr_rounds]
+        r2_lib = Path(mr_rounds[2]["lib_dir"])
+        assert (r2_lib / "gen_0" / "modules" / "tools" / "new_tool.py").is_file() and (r2_lib / "gen_0" / "modules" / "tool_helper" / "h1.py").is_file()
+        assert (r2_lib / "gen_0" / "modules" / "observation" / "obs2.py").is_file()
+        assert not (r2_lib / "gen_0" / "modules" / "tools" / "new_tool2.py").exists()
+        r2_arch = {(e["type"], e["name"]): e["status"] for e in json.loads((r2_lib / "archive.json").read_text())}
+        # promotion mode: tools statuses as right after the reflection that promoted gen_2 (seq 1), observation from seq 2
+        assert r2_arch[("tools", "new_tool")] == "active" and r2_arch[("observation", "obs2")] == "active"
+        assert r2_arch[("tools", "editor_file_tools")] == "excluded" and ("tools", "new_tool2") not in r2_arch
+        r0_lib = Path(mr_rounds[0]["lib_dir"])
+        assert modularrsi_rounds.tree_sha256(r0_lib / "gen_0" / "modules") == modularrsi_rounds.tree_sha256(T / "gen_0" / "modules")
+        assert json.loads((r0_lib / "archive.json").read_text()) == sorted(seed_arch, key=lambda e: (e["type"], e["name"]))
+        assert json.loads((Path(mr_rounds[4]["lib_dir"]) / "MANIFEST.json").read_text())["reused_from"] == "r003"
+        # 'final' point when a slot did more reflections than the round count; its round = the largest reflection count
+        mr_rounds_f = modularrsi_rounds.build_rounds(slot_roots, {"tools": TW, "observation": OW}, mr_work / "libs_f", 2, mr_seed_archive)
+        assert [m["label"] for m in mr_rounds_f] == ["r000", "r001", "r002", "final"] and mr_rounds_f[-1]["round"] == 3
+        assert (mr_rounds_f[-1]["slots"]["tools"]["gen"], mr_rounds_f[-1]["slots"]["observation"]["gen"]) == ("gen_3", "gen_1")
+        # archive status change without a promotion (rollback after the discarded reflection 2):
+        # promotion mode -> library unchanged, reused; reflection mode -> a new library
+        only_t = {"tools": T}
+        pm = modularrsi_rounds.build_rounds(only_t, {"tools": TW}, mr_work / "libs_pm", 2, mr_seed_archive)
+        rm_ = modularrsi_rounds.build_rounds(only_t, {"tools": TW}, mr_work / "libs_rm", 2, mr_seed_archive, archive_mode="reflection")
+        assert pm[2]["reused_from"] == "r001" and rm_[2]["reused_from"] is None
+        assert {(e["type"], e["name"]): e["status"] for e in json.loads((Path(rm_[2]["lib_dir"]) / "archive.json").read_text())}[("tools", "new_tool")] == "superseded"
+        # No archive snapshot (sidecar missing) -> slot's final archive.json, labelled inexact
+        nw = modularrsi_rounds.build_rounds(only_t, {"tools": None}, mr_work / "libs_nw", 1, mr_seed_archive)
+        assert nw[1]["slots"]["tools"]["archive_source"] == "final_archive_json_inexact"
+        # A change outside the slot's write scope (editor_file_tools._write_allowed) is a merge conflict
+        V = mr_work / "out" / "m_verification_tb21_m57_4r"
+        mr_slot(V, [{"tools/baseline.py": "BROKEN = 1\n"}], [(9, mr_refl(promoted=str(V / "gen_1"), cand=1, promos=[str(V / "gen_1")]))], 12, [seed_arch], None)
+        try:
+            modularrsi_rounds.build_rounds({"tools": T, "verification": V}, {"tools": TW, "verification": None}, mr_work / "libs_c", 1, mr_seed_archive)
+            raise AssertionError("expected MergeConflict")
+        except modularrsi_rounds.MergeConflict as exc:
+            assert "verification" in str(exc)
+        # collect_errors (runner): the conflicting round gets an 'error' manifest, the clean rounds are still built
+        ce = modularrsi_rounds.build_rounds({"tools": T, "verification": V}, {"tools": TW, "verification": None}, mr_work / "libs_ce", 1, mr_seed_archive, collect_errors=True)
+        assert [m["label"] for m in ce] == ["r000", "r001", "final"] and ce[0].get("error") is None and ce[0]["sha256"], ce
+        assert all("verification" in m["error"] and m["sha256"] is None for m in ce[1:]), ce
+        # harbor command = upstream evaluate.sh arguments with -p <held-out dir>, k=3
+        hcmd = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r001_x", Path("/lib/gen_0/modules"))
+        assert hcmd[hcmd.index("-p") + 1] == "/h" and hcmd[hcmd.index("-k") + 1] == "3" and "-d" not in hcmd
+        assert {"composer_scope=all", "composer_name=llm_dynamic", "locked_module_type=tools", "max_turns=200", "temperature=0",
+                "modules_root=/lib/gen_0/modules", "api_base=http://gw"} <= set(hcmd[i + 1] for i, a in enumerate(hcmd) if a == "--ak")
+        # S3: MODULARRSI_SOLVER_TEMPERATURE auto = unset for claude-* (Claude 5 rejects any temperature), else upstream
+        mt = runner.modularrsi_solver_temperature
+        assert mt({}, "claude-haiku-5-5") == "unset" and mt({}, "anthropic/claude-sonnet-5-5") == "unset"
+        assert mt({}, "gemini-4-hydrogen") is None and mt({"MODULARRSI_SOLVER_TEMPERATURE": "auto"}, "gpt-x") is None
+        assert mt({"MODULARRSI_SOLVER_TEMPERATURE": "unset"}, "gemini-4-neon") == "unset"
+        assert mt({"MODULARRSI_SOLVER_TEMPERATURE": "0.3"}, "claude-haiku-5-5") == "0.3"
+        for bad in ("warm", "nan", "inf", "-inf", "1e999"):  # nan / inf parse as floats but are no temperature
+            try:
+                mt({"MODULARRSI_SOLVER_TEMPERATURE": bad}, "m")
+                raise AssertionError(f"bad MODULARRSI_SOLVER_TEMPERATURE {bad!r} must be refused")
+            except ValueError:
+                pass
+        hc_unset = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="unset")
+        assert not any(a.startswith("temperature=") for a in hc_unset) and len(hc_unset) == len(hcmd) - 2
+        hc_num = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="0.5")
+        assert "temperature=0.5" in hc_num and "temperature=0" not in hc_num
+
+        # Held-out driver with run_cmd replaced (no venv, no Docker): runs harbor only for non-reused rounds,
+        # reuses finished jobs of identical libraries on a re-run, and the collector reads the manifest
+        harbor_calls: list[str] = []
+        real_run_cmd = runner.run_cmd
+
+        def fake_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if cmd[1] == "-c" and "seed_from_library" in cmd[2]:
+                Path(cmd[4]).write_text(json.dumps(mr_seed_archive(Path(cmd[3]))))
+            elif cmd[1] == "-c" and "run_fast_smoke" in cmd[2]:
+                Path(cmd[4]).write_text(json.dumps({"passed": True, "failures": []}))
+            elif "harbor.cli.main" in cmd:
+                jd = Path(cmd[cmd.index("-o") + 1]) / cmd[cmd.index("--job-name") + 1]
+                harbor_calls.append(jd.name)
+                mroot = Path(next(a.split("=", 1)[1] for a in cmd if a.startswith("modules_root=")))
+                good = (mroot / "tools" / "new_tool2.py").is_file()
+                for ti in range(30):
+                    for a in range(3):
+                        td = jd / f"h{ti}__{a}"
+                        td.mkdir(parents=True)
+                        (td / "result.json").write_text(json.dumps({"task_name": f"terminal-bench/h{ti}", "verifier_result": {"rewards": {
+                            "reward": 1.0 if (ti < 15 and good) or ti < 3 else 0.0}}, "agent_result": {"n_input_tokens": 10, "n_output_tokens": 1}}))
+            return (0, "") if capture_output else 0
+
+        runner.run_cmd = fake_run_cmd
+        try:
+            ho_views = {"k_heldout": 3, "n_heldout": 30, "heldout_ids": [f"h{i}" for i in range(30)], "m_train": 57, "heldout_tasks_dir": mr_work / "heldout_tasks"}
+            ho_spec = runner.ModelSpec(raw="m", slug="m", proposer_model="m", proposer_provider="custom", solver_model="m", solver_provider="custom")
+            ho_env = {"MODEL": "openai/m", "API_BASE": "http://gw", "PATH": os.environ.get("PATH", "")}
+            ho_root = runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},
+                                                    str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            assert harbor_calls == [f"r00{i}_{mr_rounds[i]['sha256'][:12]}" for i in range(4)], harbor_calls
+            ho_man = json.loads((ho_root / "rounds_manifest.json").read_text())
+            assert [m["score_test"] for m in ho_man["rounds"]] == [0.1, 0.1, 0.1, 0.5, 0.5] and ho_man["rounds"][4]["reused_from"] == "r003"
+            assert ho_man["rounds"][3]["heldout_n_trials"] == 90 and ho_man["rounds"][1]["smoke"] == {"passed": True, "failures": []}
+            # S3: a claude-* model's held-out harbor command carries no temperature
+            temp_cmds: list[list[str]] = []
+            def fake_capture_run_cmd(cmd, **kw):
+                if "harbor.cli.main" in cmd:  # R3c: these held-out jobs write no trial result at all
+                    temp_cmds.append(list(cmd))
+                    return 0
+                return fake_run_cmd(cmd, **kw)
+            runner.run_cmd = fake_capture_run_cmd
+            ho_spec_c = runner.ModelSpec(raw="claude-haiku-5-5", slug="claude-haiku-5-5", proposer_model="claude-haiku-5-5",
+                                         proposer_provider="custom", solver_model="claude-haiku-5-5", solver_provider="custom")
+            runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec_c, 4, slot_roots, {"tools": TW, "observation": OW},
+                                          str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            assert temp_cmds and not any(a.startswith("temperature=") for c in temp_cmds for a in c), temp_cmds[:1]
+            ho_man_c = json.loads((mr_work / "modularrsi_heldout" / "claude-haiku-5-5_tb21_m57_4r" / "rounds_manifest.json").read_text())
+            assert [(m["score_test"], m["heldout_error"]) for m in ho_man_c["rounds"]] == [(None, "no trial results")] * 5, ho_man_c["rounds"]
+            runner.run_cmd = fake_run_cmd
+            harbor_calls.clear()
+            time.sleep(1.1)  # new libs_<timestamp> dir
+            runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec, 4, slot_roots, {"tools": TW, "observation": OW},
+                                          str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            assert harbor_calls == [], f"finished jobs of identical libraries must be reused: {harbor_calls}"
+            # A harbor timeout (run_cmd raises RuntimeError even with check=False) in round r002 must not lose the manifest
+            def fake_timeout_run_cmd(cmd, **kw):
+                if "harbor.cli.main" in cmd and cmd[cmd.index("--job-name") + 1].startswith("r002"):
+                    raise RuntimeError("Command timed out after 5s: harbor")
+                return fake_run_cmd(cmd, **kw)
+            runner.run_cmd = fake_timeout_run_cmd
+            ho_spec2 = runner.ModelSpec(raw="m2", slug="m2", proposer_model="m", proposer_provider="custom", solver_model="m", solver_provider="custom")
+            ho_root2 = runner.run_modularrsi_heldout({}, mr_work, ho_views, ho_spec2, 4, slot_roots, {"tools": TW, "observation": OW},
+                                                     str(mr_work / "repos" / "modularrsi" / ".venv" / "bin" / "python"), ho_env)
+            ho_man2 = json.loads((ho_root2 / "rounds_manifest.json").read_text())
+            assert [m["score_test"] for m in ho_man2["rounds"]] == [0.1, 0.1, None, 0.5, 0.5], [m["score_test"] for m in ho_man2["rounds"]]
+            assert "timed out" in ho_man2["rounds"][2]["heldout_error"] and ho_man2["rounds"][3]["heldout_error"] is None
+            assert [r["heldout_error"] is not None for r in snapshot_collector.collect_modularrsi(ho_root2)] == [False, False, True, False, False]
+        finally:
+            runner.run_cmd = real_run_cmd
+        # D3 fixtures: editor trajectories (final_metrics), sanity trials; step_id = gen_<candidate_n>_candidate_<ts>
+        for root, sid, pt, ct in [(T, "gen_1_candidate_1000", 5000, 500), (T, "gen_3_candidate_2000", 3000, 300),
+                                  (T, "gen_3_candidate_4000", 1000, 100), (O, "gen_1_candidate_1500", None, None),
+                                  (O, "gen_1_candidate_2500", None, None)]:
+            ed = root / "editor_logs" / f"{sid}_A" / "agent"
+            ed.mkdir(parents=True)
+            if pt is not None:
+                (ed / "trajectory.json").write_text(json.dumps({"final_metrics": {
+                    "total_prompt_tokens": pt, "total_completion_tokens": ct, "total_cached_tokens": 0, "total_cost_usd": 0.0}}))
+        sc_t = T / "sanity_check" / "gen_1_candidate_1000_A" / "01_t1" / "r0" / "job" / "t1__x"
+        sc_t.mkdir(parents=True)
+        (sc_t / "result.json").write_text(json.dumps({"task_name": "terminal-bench/t1", "verifier_result": {"rewards": {"reward": 1.0}},
+                                                     "agent_result": {"n_input_tokens": 50, "n_output_tokens": 5}}))
+        mr_m_rows = snapshot_collector.collect_modularrsi(ho_root)
+        # D3: sum over slots of solver rolls (progress[:n_end]) + sanity trials, solver + editor + sanity tokens
+        assert [(r["cum_search_trials"], r["cum_search_tokens"]) for r in mr_m_rows] == [
+            (0, None), (23, 29755), (41, 52855), (62, 77055), (62, 77055)], [(r["cum_search_trials"], r["cum_search_tokens"]) for r in mr_m_rows]
+        assert all(r["cum_search_cost_usd"] is None for r in mr_m_rows) and "composer_tokens_not_logged" in mr_m_rows[1]["cum_search_missing"]
+        assert [r["heldout_n_missing"] for r in mr_m_rows] == [0] * 5 and all(r["heldout_error"] is None for r in mr_m_rows)
+        assert "editor_step_unmatched" not in mr_m_rows[3]["cum_search_missing"]
+        mr_t_rows = snapshot_collector.collect_modularrsi(T)
+        assert [(r["round"], r["cum_search_trials"]) for r in mr_t_rows] == [(0, 0), (1, 13), (2, 13), (3, 42)], [(r["round"], r["cum_search_trials"]) for r in mr_t_rows]
+        assert [r["round"] for r in mr_m_rows] == [0, 1, 2, 3, 4] and [r["score_test"] for r in mr_m_rows] == [0.1, 0.1, 0.1, 0.5, 0.5]
+        assert mr_m_rows[2]["slot_gens"] == {"tools": "gen_2", "observation": "gen_1"} and mr_m_rows[4]["reused_from"] == "r003"
+        assert mr_m_rows[3]["added"] == 1 and mr_m_rows[2]["archive_sources"] == ["snapshot"]
+        # R8: a timed-out slot no longer stops the others; held-out runs over what exists, then PartialRunError
+        r8_wr = tmp / "mr_r8_wr"
+        (r8_wr / "repos" / "modularrsi").mkdir(parents=True)
+        r8_cfg = {"WORK_ROOT": str(r8_wr), "MODULARRSI_MODULE": "tools,observation", "MODULARRSI_WATCH_POLL": "0.2",
+                  "USE_CUSTOM_GATEWAY": "1", "CUSTOM_BASE_URL": "http://gw", "CUSTOM_API_KEY": "k"}
+        r8_spec = runner.parse_model_specs(r8_cfg, "claude-haiku-5-5")[0]
+        r8_views = {**ho_views, "k_search": 1, "modularrsi_support_dir": r8_wr / "support"}
+        r8_evolve: list[tuple[str, str | None]] = []
+
+        def r8_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if cmd == ["bash", "scripts/evolve.sh"]:
+                slot = env["LOCKED_MODULE"]
+                r8_evolve.append((slot, env.get("HARBOR_SOLVER_TEMPERATURE")))
+                shutil.copytree({"tools": T, "observation": O}[slot], Path(env["ARCHIVE_ROOT"]), dirs_exist_ok=True)
+                if slot == "tools":
+                    raise RuntimeError("Command timed out after 5s: bash scripts/evolve.sh")
+                return 0
+            if "snapshot_collector.py" in " ".join(cmd):
+                return real_run_cmd(cmd, cwd=cwd, env=env, check=check, timeout=timeout, capture_output=capture_output)
+            return fake_run_cmd(cmd, cwd=cwd, env=env, check=check, timeout=timeout, capture_output=capture_output)
+        saved_r8 = (runner.run_cmd, runner._resolve_tb21_views, runner.shutil.which)
+        runner.run_cmd, runner._resolve_tb21_views = r8_run_cmd, (lambda cfg, wr: r8_views)
+        runner.shutil.which = lambda *a, **k: "/usr/bin/x"
+        try:
+            try:
+                runner.run_modularrsi(r8_cfg, 4, r8_spec, r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5")
+                raise AssertionError("expected PartialRunError")
+            except runner.PartialRunError as pe:
+                r8_err = pe
+        finally:
+            runner.run_cmd, runner._resolve_tb21_views, runner.shutil.which = saved_r8
+        assert [sl for sl, _ in r8_evolve] == ["tools", "observation"], r8_evolve
+        assert r8_err.timed_out and "slot tools" in str(r8_err), r8_err
+        assert r8_err.snapshot_path == r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5__merged" / "rounds.json" and r8_err.snapshot_path.is_file()
+        r8_man = json.loads(next((r8_wr / "modularrsi_heldout").glob("*/rounds_manifest.json")).read_text())
+        assert sorted(r8_man["slots"]) == ["observation", "tools"] and [m["score_test"] for m in r8_man["rounds"]] == [0.1, 0.1, 0.1, 0.5, 0.5]
+        assert (r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5__observation" / "rounds.json").is_file()
+        # S3: evolve.sh of a claude-* model gets HARBOR_SOLVER_TEMPERATURE=unset
+        assert {t for _, t in r8_evolve} == {"unset"}, r8_evolve
+
+        # R4: round r002 whose merge failed: size / LOC / diff None (not 0), r003 diffs against r001, *_end skip it
+        err_root = mr_work / "merged_with_error"
+        err_root.mkdir()
+        err_man = json.loads((ho_root / "rounds_manifest.json").read_text())
+        err_man["rounds"][2] = {**err_man["rounds"][2], "lib_dir": str(err_root / "libs" / "r002"), "sha256": None,
+                                "reused_from": None, "score_test": None, "error": "merge failed: MergeConflict: slot x"}
+        (err_root / "rounds_manifest.json").write_text(json.dumps(err_man))
+        err_rows = snapshot_collector.collect_modularrsi(err_root)
+        assert all(err_rows[2][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), err_rows[2]
+        r1_files = snapshot_collector.snapshot_directory(Path(err_man["rounds"][1]["lib_dir"]) / "gen_0" / "modules")[1]
+        r3_files = snapshot_collector.snapshot_directory(Path(err_man["rounds"][3]["lib_dir"]) / "gen_0" / "modules")[1]
+        assert (err_rows[3]["added"], err_rows[3]["removed"], err_rows[3]["edited"]) == snapshot_collector.diff_trees(r1_files, r3_files)
+        assert err_rows[3]["loc_total"] == mr_m_rows[3]["loc_total"] and err_rows[2]["heldout_error"].startswith("merge failed")
+        err_sum = snapshot_collector.summarize_rounds("modularrsi", "m_merged_err", err_rows[:3])["summary"]
+        assert err_sum["loc_end"] == err_rows[1]["loc_total"] and err_sum["active_end"] == err_rows[1]["active_bundle_loc"], err_sum
+        assert err_sum["tools_end"] == err_rows[1]["tools"] and err_sum["loc_max"] == max(r["loc_total"] for r in err_rows[:2])
+        # R4: round 0 without a harness: the first real round is the start and the base of the ratios
+        nh0 = [{**err_rows[0], **snapshot_collector.no_harness_fields()}] + err_rows[1:2] + err_rows[3:4]
+        nh0_sum = snapshot_collector.summarize_rounds("modularrsi", "m_nh0", nh0)["summary"]
+        assert nh0_sum["loc_start"] == err_rows[1]["loc_total"] and nh0_sum["active_start"] == err_rows[1]["active_bundle_loc"], nh0_sum
+        assert nh0_sum["loc_ratio_end"] == round(err_rows[3]["loc_total"] / err_rows[1]["loc_total"], 2), nh0_sum
+        # R4: the SVG chart leaves rows without a harness out (not drawn as 0) and never uses one as the baseline
+        import re as _re
+        svg_rows = [{"round": 0, **snapshot_collector.no_harness_fields()}, {"round": 1, "loc_total": 100},
+                    {"round": 2, **snapshot_collector.no_harness_fields()}, {"round": 3, "loc_total": 150}]
+        svg_txt = render_photo_report.render_inline_svg_chart([{"framework": "m", "run_name": "svg", "rounds": svg_rows}])
+        svg_pts = [p_.split(",") for p_ in _re.findall(r'points="([^"]*)"', svg_txt)[0].split()]
+        assert len(svg_pts) == 2, svg_pts  # rounds 1 and 3 only
+        svg_ref = render_photo_report.render_inline_svg_chart(
+            [{"framework": "m", "run_name": "svg", "rounds": [{"round": 1, "loc_total": 100}, {"round": 3, "loc_total": 150}]}])
+        assert _re.findall(r'points="([^"]*)"', svg_ref)[0].split() == [",".join(p_) for p_ in svg_pts], (svg_ref, svg_pts)
+        assert err_sum["n_rounds"] == 2 and err_sum["total_added"] == err_rows[1]["added"]
+        payloads.append(snapshot_collector.summarize_rounds("modularrsi", "m_merged_err", err_rows))
+
         # 3b. Cross-file unimported_py_loc edge cases (KC-6)
         cf_files = {
             "agent.py": ["import used_mod", "# old_dead_code mentioned only in comment", "used_mod.go()"],
@@ -447,14 +1462,14 @@ def main() -> int:
             tr_dir = ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "input" / "benchmark" / "job1" / "t1__abc"
             tr_dir.mkdir(parents=True)
             (tr_dir / "result.json").write_text(json.dumps({
-                "task_name": "t1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
+                "task_name": "terminal-bench/t1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
                 "agent_result": {"n_input_tokens": 5000 * it, "n_output_tokens": 1000 * it, "cost_usd": 0.15 * it},
             }))
             # Heldout trial result.json
             ho_dir = ahe_dir / "heldout" / f"iteration_{it:03d}" / "jobs" / "j1" / "h1__xyz"
             ho_dir.mkdir(parents=True)
             (ho_dir / "result.json").write_text(json.dumps({
-                "task_name": "h1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
+                "task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 1.0 if it > 1 else 0.0}},
             }))
         (ahe_dir / "experiment" / "iteration_scores.yaml").write_text(
             "scores:\n"
@@ -475,10 +1490,75 @@ def main() -> int:
         (fin_ws / "tools" / "bash.py").write_text("def run_bash(cmd):\n    return cmd\ndef check_env():\n    if True:\n        return 1\n")
         (fin_ws / "middleware" / "guard.py").write_text("class GuardMiddleware:\n    def on_turn(self):\n        pass\n")
         (fin_ws / "skills" / "debug" / "SKILL.md").write_text("# Debug Skill\nInspect stderr.\n")
+        for it in (1, 2):  # evolve.py:1956-1963 writes runs/iteration_N/evolve/evolve_summary.md after evolve step N
+            (ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "evolve").mkdir(parents=True)
+            (ahe_dir / "experiment" / "runs" / f"iteration_{it:03d}" / "evolve" / "evolve_summary.md").write_text("# Iteration\n")
+        (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin").mkdir(parents=True)
+        (ahe_dir / "heldout" / "final" / "jobs" / "j1" / "h1__fin" / "result.json").write_text(json.dumps({
+            "task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+        (ahe_dir / "experiment" / "runs" / "iteration_001" / "evolve" / "nexau_in_memory_tracer.cleaned.json").write_text(
+            json.dumps({"total_tokens": 800, "calculated_total_cost": "N/A", "messages": []}))
+        # AHE train / final_eval trials: tokens and cost as before the shared scorer (total_tokens, total_cost_usd,
+        # a cost of 0 kept as 0); the score comes from score_harbor_trials
+        ahe_tc = tmp / "ahe_tok_cost_job"
+        for tid, ar, rw in (("t1", {"n_input_tokens": 10, "n_output_tokens": 5, "cost_usd": 0.0}, 1.0),
+                            ("t2", {"total_tokens": 100, "total_cost_usd": 0.5}, 0.0)):
+            (ahe_tc / f"{tid}__x").mkdir(parents=True)
+            (ahe_tc / f"{tid}__x" / "result.json").write_text(json.dumps({
+                "task_name": f"terminal-bench/{tid}", "verifier_result": {"rewards": {"reward": rw}}, "agent_result": ar}))
+        assert snapshot_collector._ahe_trials_metrics(ahe_tc) == (0.5, 115, 0.5), snapshot_collector._ahe_trials_metrics(ahe_tc)
+        (ahe_tc / "t2__x" / "result.json").write_text(json.dumps({
+            "task_name": "terminal-bench/t2", "verifier_result": {"rewards": {"reward": 0.0}}, "agent_result": {"cost_usd": 0.0}}))
+        assert snapshot_collector._ahe_trials_metrics(ahe_tc) == (0.5, 15, 0.0), snapshot_collector._ahe_trials_metrics(ahe_tc)
+        # posteval held-out set of this run (run/tasks-heldout, ahe_evo.py:468-472) and k (run.json heldout_k)
+        (ahe_dir / "tasks-heldout" / "h1").mkdir(parents=True)
+        (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 1}))
+        # D2 label -> round mapping: iteration_N/input/workspace is the state BEFORE iteration N (evolve.py:4270-4280)
+        assert snapshot_collector.ahe_round_labels(ahe_dir) == [(0, "iteration_001"), (1, "iteration_002"), (2, "final")]
         ahe_r = snapshot_collector.collect_ahe(ahe_dir)
         assert len(ahe_r) == 3 and ahe_r[0]["round"] == 0 and ahe_r[0]["score_val"] == 0.4 and ahe_r[0]["score_test"] == 0.0
         assert ahe_r[1]["round"] == 1 and ahe_r[1]["score_val"] == 0.65 and ahe_r[1]["score_test"] == 1.0 and ahe_r[1]["tokens"] == 12000
-        assert ahe_r[2]["label"] == "final (post-evolve)" and ahe_r[2]["skills"] == 1 and ahe_r[2]["unimported_py_loc"] == 0
+        assert ahe_r[2]["label"] == "final (post-evolve)" and ahe_r[2]["round"] == 2 and ahe_r[2]["skills"] == 1 and ahe_r[2]["unimported_py_loc"] == 0
+        assert ahe_r[2]["score_test"] == 0.0 and [r["heldout_label"] for r in ahe_r] == ["iteration_001", "iteration_002", "final"]
+        # D3: round r = iterations 1..r (train eval of round r-1 + evolve step r); round 0 = no work yet
+        assert [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in ahe_r] == [
+            (0, None, None), (1, 6800, 0.15), (2, 18800, 0.45)], [(r["cum_search_trials"], r["cum_search_tokens"], r["cum_search_cost_usd"]) for r in ahe_r]
+        assert {"adb_tokens_not_logged", "evolve_cost", "evolve_trace"} <= set(ahe_r[2]["cum_search_missing"])
+        # R3a: AHE held-out = same rule as the other methods: every tasks-heldout id x heldout_k, a missing trial is 0
+        assert [(r["heldout_n_missing"], r["heldout_error"]) for r in ahe_r] == [(0, None)] * 3, ahe_r
+        (ahe_dir / "tasks-heldout" / "h2").mkdir()
+        (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 2}))
+        ahe_r3 = snapshot_collector.collect_ahe(ahe_dir)
+        assert ahe_r3[1]["score_test"] == round((1 / 2 + 0) / 2, 4) and ahe_r3[1]["heldout_n_missing"] == 1 + 2, ahe_r3[1]
+        (ahe_dir / "tasks-heldout" / "h2").rename(tmp / "ahe_h2_set_aside")
+        (ahe_dir / "run.json").write_text(json.dumps({"mode": "split", "heldout_k": 1}))
+        # no tasks-heldout dir -> the split's 30 held-out ids (h1 is not one of them: all 30 x k count 0)
+        ahe_nt = tmp / "ahe_no_tasks_dir"
+        (ahe_nt / "heldout" / "final" / "jobs" / "j" / "x__1").mkdir(parents=True)
+        (ahe_nt / "heldout" / "final" / "jobs" / "j" / "x__1" / "result.json").write_text(json.dumps({
+            "task_name": f"terminal-bench/{split_data['heldout'][0]}", "verifier_result": {"rewards": {"reward": 1.0}}}))
+        (ahe_nt / "run.json").write_text(json.dumps({"heldout_k": 1}))
+        assert snapshot_collector.ahe_heldout_score(ahe_nt, "final") == {
+            "score_test": round(1 / 30, 4), "heldout_n_missing": 29, "heldout_error": None}
+        # R3c: a posteval dir with no trial result at all: score None, heldout_error "no trial results"
+        (ahe_nt / "heldout" / "iteration_001" / "jobs").mkdir(parents=True)
+        assert snapshot_collector.ahe_heldout_score(ahe_nt, "iteration_001") == {
+            "score_test": None, "heldout_n_missing": None, "heldout_error": "no trial results"}
+        assert snapshot_collector.ahe_heldout_score(ahe_nt, "iteration_009")["heldout_error"] is None  # never evaluated
+        # Unfinished posteval label re-run into '<label>.retry-<ts>' (ahe_evo.py:426-427): the finished retry is read
+        rt = ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "jobs" / "j1" / "h1__rt"
+        rt.mkdir(parents=True)
+        (rt / "result.json").write_text(json.dumps({"task_name": "terminal-bench/h1", "verifier_result": {"rewards": {"reward": 0.0}}}))
+        (ahe_dir / "heldout" / "iteration_002.retry-20261212-101500" / "done.json").write_text("{}")
+        assert snapshot_collector.collect_ahe(ahe_dir)[1]["score_test"] == 0.0
+        # Loop left before evolving in the last iteration (target reached, evolve.py:4402-4429): final repeats round 1
+        (ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md").rename(
+            ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md.off")
+        assert snapshot_collector.ahe_round_labels(ahe_dir)[-1] == (1, "final")
+        ahe_r_brk = snapshot_collector.collect_ahe(ahe_dir)
+        assert [r["round"] for r in ahe_r_brk] == [0, 1] and ahe_r_brk[1]["score_test_final_label"] == 0.0
+        (ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md.off").rename(
+            ahe_dir / "experiment" / "runs" / "iteration_002" / "evolve" / "evolve_summary.md")
         payloads.append(snapshot_collector.summarize_rounds("ahe", "claude-sonnet-5-5_2r", ahe_r))
 
         # 5. generic-git
@@ -496,54 +1576,71 @@ def main() -> int:
         subprocess.run(["git", "-C", str(gdir), "commit", "-q", "-m", "add skill"], check=True)
         payloads.append(snapshot_collector.summarize_rounds("generic-git", "t_git", snapshot_collector.collect_generic_git(gdir)))
 
-        # 12. Render SCORECARD + HTML + QR roundtrip + STRICT 21-col CSV alignment check (KC-1) + macOS Vision PNG roundtrip (KC-13)
+        # D3: cumulative fields never decrease from one round to the next, for every collected run
+        for pl in payloads + [{"run_name": "mr_merged", "rounds": mr_m_rows}, {"run_name": "pr", "rounds": pr_r}]:
+            for key in ("cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"):
+                vals = [r.get(key) for r in pl["rounds"] if r.get(key) is not None]
+                assert vals == sorted(vals), (pl["run_name"], key, vals)
+
+        # 12. Render report from the payload; check rounds.csv cell by cell against the source rounds and the HTML CSV section
         payload = {"runs": payloads}
-        chunks = render_photo_report.pack_qr_chunks(payload)
-        assert len(chunks) >= 1
-
-        png_paths: list[Path] = []
-        decoded_chunk_strs: list[str] = []
-        for idx, ch in enumerate(chunks, 1):
-            q = qr_pure.QRCode(ch)
-            recovered = qr_pure.decode_matrix(q.matrix).decode("utf-8")
-            assert recovered == ch, "QR matrix roundtrip mismatch"
-            decoded_chunk_strs.append(recovered)
-            png_fp = tmp / f"qr_{idx}.png"
-            _write_qr_png(q.matrix, png_fp)
-            png_paths.append(png_fp)
-
-        vision_note = "matrix-only"
-        if platform.system() == "Darwin" and shutil.which("swift"):
-            vision_strs = decode_qr.decode_images_vision(png_paths)
-            assert set(vision_strs) == set(chunks), f"macOS Vision QR mismatch: got {len(vision_strs)} vs {len(chunks)}"
-            decoded_chunk_strs = vision_strs
-            vision_note = f"macOS-Vision-PNG ({len(png_paths)} PNGs)"
-
-        reassembled = decode_qr.reassemble_chunks(decoded_chunk_strs)
-        assert len(reassembled["runs"]) == len(payloads)
-
-        dec_out = tmp / "decoded_out"
-        decode_qr.write_decoded(reassembled, dec_out)
-        with (dec_out / "decoded_rounds.csv").open() as f:
-            csv_rows = list(csv.reader(f))
+        rep_dir = tmp / "report_out"
+        src_files = []
+        for i, pl in enumerate(payloads):
+            fp = tmp / f"report_src_{i}.json"
+            fp.write_text(json.dumps(pl))
+            src_files.append(str(fp))
+        rc = subprocess.run([sys.executable, str(BIN / "render_photo_report.py"), *src_files, "--out-dir", str(rep_dir)],
+                            capture_output=True, text=True)
+        assert rc.returncode == 0, rc.stderr
+        csv_text = (rep_dir / "rounds.csv").read_text()
+        csv_rows = list(csv.reader(io.StringIO(csv_text, newline="")))
         header = csv_rows[0]
-        assert len(header) == 21, f"expected 21 CSV headers, got {len(header)}: {header}"
-        assert header[:6] == ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added"]
-        assert header[-3:] == ["score_train", "score_val", "score_test"]
-        for row in csv_rows[1:]:
-            assert len(row) == len(header), f"CSV header/row column mismatch: {len(row)} != {len(header)}: {row}"
-        # Verify ModularRSI gen_2 row values line up cleanly with exact CSV columns
+        expect_header = ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added", "removed", "edited",
+                         "tools", "skills", "hooks_or_mw", "prompt_chars", "non_code_loc", "test_loc", "unimported_py_loc",
+                         "branch_count", "tokens", "cost_usd", "score_train", "score_val", "score_test",
+                         "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"]
+        assert header == expect_header, header
+        n_src = sum(len(pl["rounds"]) for pl in payloads)
+        assert len(csv_rows) - 1 == n_src, (len(csv_rows) - 1, n_src)
+        defaults = {"round": 0, "added": 0, "removed": 0, "edited": 0}
+        k = 1
+        for pl in payloads:
+            for r in pl["rounds"]:
+                row = csv_rows[k]
+                k += 1
+                assert len(row) == 24, row
+                assert row[0] == str(pl["framework"]) and row[1] == str(pl["run_name"]), row
+                for col, cell in zip(expect_header[2:], row[2:]):
+                    v = r.get(col, defaults.get(col))
+                    if col == "active_bundle_loc" and v is None:
+                        v = r.get("loc_total")
+                    assert cell == ("" if v is None else str(v)), (pl["run_name"], r.get("round"), col, cell, v)
+        # ModularRSI gen_2 row values line up with the exact CSV columns
         mr_csv = [r for r in csv_rows[1:] if r[0] == "modularrsi" and r[2] == "2"][0]
         assert mr_csv[3] == "13" and mr_csv[4] == "7" and mr_csv[16] == "4700" and mr_csv[18] == "0.75", f"CSV column alignment error: {mr_csv}"
 
+        # R4: a row without a harness keeps empty size / diff cells in rounds.csv (not 0)
+        err_csv = [r for r in csv_rows[1:] if r[1] == "m_merged_err" and r[2] == "2"][0]
+        assert err_csv[3:8] == ["", "", "", "", ""] and err_csv[-3:] != ["", "", ""], err_csv
         sc = render_photo_report.render_scorecard_txt(payloads)
-        html_out = render_photo_report.render_photo_html(payloads, sc, chunks)
-        assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out and "PHOTO 1 OF" in html_out
+        # Score column says which score it shows: held-out first, then search, then train
+        fs = render_photo_report.fmt_score
+        assert fs({"score_test": 1.0, "score_val": 0.5}) == "te:100.0%" and fs({"score_test": None, "score_val": 0.5}) == "va:50.0%"
+        assert fs({"score_train": 0.25}) == "tr:25.0%" and fs({}) == "-"
+        assert "Score: te = held-out, va = search, tr = train" in sc
+        assert any(ln.startswith("  2    N/A   N/A   N/A   N/A    N/A") for ln in sc.splitlines()), sc
+        assert (rep_dir / "SCORECARD.txt").read_text() == sc
+        html_out = (rep_dir / "PHOTO_SUMMARY.html").read_text()
+        assert "<svg" in html_out and "Multi-Model Bloat Comparison" in html_out
+        assert f"rounds.csv ({n_src} rows)" in html_out
+        assert f'<pre class="csv">{html.escape(csv_text)}</pre>' in html_out  # the page shows rounds.csv as is
+        assert "Zoom out" in html_out
         assert "N/A" in sc  # unmeasured metrics display N/A instead of fabricated 0
 
         print(
             f"[selftest] PASS: v5 real-schema fixtures ({len(payloads)} runs, killpg timeout, custom GW, "
-            f"+++ /dev/null deletions, 21-col CSV aligned, {vision_note}, {len(chunks)} QR card(s))"
+            f"+++ /dev/null deletions, 24-col CSV aligned, rounds.csv {n_src} rows)"
         )
     return 0
 

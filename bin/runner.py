@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import datetime
+import hashlib
 import json
 import math
 import os
@@ -16,10 +18,12 @@ import time
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
+sys.path.insert(0, str(BIN_DIR))
+from harbor_scoring import harbor_task_id, score_harbor_trials  # noqa: E402,F401
 
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 ANTHROPIC_OPENAI_BASE = "https://api.anthropic.com/v1/"
@@ -371,9 +375,25 @@ def base_api_env(cfg: dict[str, str]) -> dict[str, str]:
 
 
 def ensure_venv(venv_dir: Path) -> Path:
-    if not (venv_dir / "bin" / "python").exists():
-        run_cmd([sys.executable, "-m", "venv", str(venv_dir)])
-    return venv_dir / "bin" / "python"
+    """Create the venv with `python -m venv`. Debian/Ubuntu without the python3-venv package leave a venv
+    with no pip; then fall back to `uv venv --seed` (same interpreter), which also repairs such a venv."""
+    py = venv_dir / "bin" / "python"
+    venv_rc: int | None = None
+    if not py.exists():
+        venv_rc = run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False)
+    if not (venv_dir / "bin" / "pip").exists():
+        uv = shutil.which("uv")
+        if not uv:
+            if venv_rc is None:  # dir left by an earlier failed attempt: run venv again (no --clear) to get its rc
+                venv_rc = run_cmd([sys.executable, "-m", "venv", str(venv_dir)], check=False)
+            if (venv_dir / "bin" / "pip").exists():
+                return py
+            raise RuntimeError(f"`{sys.executable} -m venv {venv_dir}` (rc={venv_rc}) gave no pip, and `uv` is not installed. "
+                               "Fix one of: install the python3-venv package (Debian/Ubuntu: sudo apt install python3-venv), "
+                               "or install uv (https://docs.astral.sh/uv/); then run the download again.")
+        print(f"[venv] `python -m venv` gave no pip (python3-venv missing?); using `uv venv --seed` for {venv_dir}")
+        run_cmd([uv, "venv", "--seed", "--allow-existing", "--python", sys.executable, str(venv_dir)])
+    return py
 
 
 def list_frameworks() -> int:
@@ -503,6 +523,38 @@ def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
     return 0 if ok else 1
 
 
+def strip_task_package_section(toml_text: str) -> str:
+    """Drop the [task] table (and [[task.*]] / [task.*] sub-tables) from a task.toml text.
+
+    TB2.1 task.toml sets [task] name = "terminal-bench/<id>"; harbor then reports that name, and ModularRSI writes
+    files named after it (online_evo.py:1426 `<step>_contrast_<task>.md`), which fails on the '/'. Without [task]
+    harbor names the task after its directory (models/task/task.py:61-64), i.e. the bare id that the ModularRSI
+    support manifest already uses. The [task] table is package metadata only (name, description, authors, keywords).
+    """
+    out, skip = [], False
+    for ln in toml_text.splitlines(keepends=True):
+        st = ln.strip()
+        if st.startswith("["):
+            hdr = st.strip("[]").strip()
+            skip = hdr == "task" or hdr.startswith("task.")
+        if not skip:
+            out.append(ln)
+    return "".join(out)
+
+
+def copy_task_without_package_name(src: Path, dst: Path) -> None:
+    """Copy a TB2.1 task dir (real files, ~1 MB each; harbor's `docker cp` would copy a symlink as a link) and
+    rewrite its task.toml with strip_task_package_section. The parsed TOML must equal the original minus "task"."""
+    import tomllib
+    shutil.copytree(src, dst, symlinks=False)
+    orig = (src / "task.toml").read_text()
+    new = strip_task_package_section(orig)
+    want = {k: v for k, v in tomllib.loads(orig).items() if k != "task"}
+    if tomllib.loads(new) != want:
+        raise ValueError(f"Could not drop the [task] table from {src / 'task.toml'} cleanly")
+    (dst / "task.toml").write_text(new)
+
+
 def build_aligned_tb21_views(
     wr: Path,
     tb21_tasks_dir: Path,
@@ -510,14 +562,21 @@ def build_aligned_tb21_views(
     k_search: int = 2,
     k_heldout: int = 3,
     split_path: Path = DEFAULT_SPLIT_PATH,
+    h_tasks: int = 0,
+    train_pick: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Materialize strictly aligned TB2.1 train/held-out views for all 4 frameworks (zero held-out leakage).
 
     Reads canonical `tb21_split.json` (57 train / 30 held-out, 0 overlap) and selects the deterministic
     first `m_tasks` train IDs (or all 57 when m_tasks <= 0 / >= 57) so Meta-Harness, PluginRSI, ModularRSI,
     and AHE see the EXACT same train task IDs and order, while held-out 30 stays strictly isolated.
-    For PluginRSI (whose runner evaluates 1 rollout per distinct task ID), expands `k_search` / `k_heldout`
-    via `<id>__r1..rK` rows pointing to the exact same `task_path` (zero upstream patch needed).
+    PluginRSI (D1, 2026-12-12): its search uses the upstream settings, so the train rows are the M train
+    tasks once each (k=1, `k_search` is not applied to PluginRSI). Only the held-out rows are expanded to
+    `k_heldout` copies (`<id>__r1..rK`, same `task_path`; the PluginRSI runner evaluates 1 rollout per row id).
+    `k_search` still applies to Meta-Harness, AHE and ModularRSI.
+    `h_tasks` (ALIGNED_HELDOUT_TASKS, smoke tests only): keep the first `h_tasks` held-out ids (0 = all 30).
+    `train_pick` (ALIGNED_TRAIN_IDS, smoke tests only): use exactly these train ids (in split order) instead of the
+    first `m_tasks`, e.g. tasks the solver fails so the improvement step runs. Every id must be a train id.
     """
     tb_root = tb21_tasks_dir.expanduser().resolve()
     if not tb_root.is_dir():
@@ -532,7 +591,16 @@ def build_aligned_tb21_views(
     if set(all_train) & set(heldout_ids):
         raise ValueError("tb21_split.json has overlap between train and heldout!")
 
-    train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
+    if train_pick:
+        bad = [t for t in train_pick if t not in all_train]
+        if bad:
+            raise ValueError(f"ALIGNED_TRAIN_IDS must be train ids of {split_path.name}; not train: {bad}"
+                             + (" (held-out ids)" if set(bad) <= set(heldout_ids) else ""))
+        train_ids = [t for t in all_train if t in set(train_pick)]
+    else:
+        train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
+    if 0 < h_tasks < len(heldout_ids):
+        heldout_ids = heldout_ids[:h_tasks]
     for tid in train_ids + heldout_ids:
         tdir = tb_root / tid
         if not (tdir / "task.toml").is_file():
@@ -540,7 +608,9 @@ def build_aligned_tb21_views(
 
     k_s = max(1, int(k_search))
     k_h = max(1, int(k_heldout))
-    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}"
+    h_sfx = f"_h{len(heldout_ids)}" if len(heldout_ids) < len(split["heldout"]) else ""
+    p_sfx = f"_p{hashlib.sha1(','.join(train_ids).encode()).hexdigest()[:8]}" if train_pick else ""
+    view_root = wr / f"tb21_aligned_m{len(train_ids)}_ks{k_s}_kh{k_h}{h_sfx}{p_sfx}"
     train_sym = view_root / "train_tasks"
     held_sym = view_root / "heldout_tasks"
     mrsi_dir = view_root / "modularrsi_support"
@@ -555,13 +625,9 @@ def build_aligned_tb21_views(
     for idx, tid in enumerate(train_ids, 1):
         src = (tb_root / tid).resolve()
         os.symlink(src, train_sym / tid)
-        os.symlink(src, mrsi_tasks / tid)
+        copy_task_without_package_name(src, mrsi_tasks / tid)
         mrsi_rows.append({"index": idx, "name": tid, "split": "train", "digest": digests.get(tid, "")})
-        if k_s == 1:
-            pr_train_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
-        else:
-            for rep in range(1, k_s + 1):
-                pr_train_lines.append(json.dumps({"id": f"{tid}__r{rep}", "task_path": str(src)}))
+        pr_train_lines.append(json.dumps({"id": tid, "task_path": str(src)}))
 
     pr_held_lines = []
     for tid in heldout_ids:
@@ -588,10 +654,12 @@ def build_aligned_tb21_views(
         "n_heldout": len(heldout_ids),
         "k_search": k_s,
         "k_heldout": k_h,
+        "pluginrsi_train_k": 1,
         "pluginrsi_train_rows": len(pr_train_lines),
         "pluginrsi_heldout_rows": len(pr_held_lines),
         "train_ids": train_ids,
         "heldout_ids": heldout_ids,
+        "train_pick": list(train_pick),
     }, indent=2) + "\n")
     return {
         "view_root": view_root,
@@ -627,7 +695,14 @@ def _resolve_tb21_views(cfg: dict[str, str], wr: Path) -> dict[str, Any]:
     m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
     k_s = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
     k_h = int(cfg.get("HELDOUT_TRIALS", "3") or "3")
-    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h)
+    h_tasks = int(cfg.get("ALIGNED_HELDOUT_TASKS", "0") or "0")
+    return build_aligned_tb21_views(wr, tb_dir, m_tasks=m_tasks, k_search=k_s, k_heldout=k_h, h_tasks=h_tasks,
+                                    train_pick=aligned_train_pick(cfg))
+
+
+def aligned_train_pick(cfg: dict[str, str]) -> tuple[str, ...]:
+    """ALIGNED_TRAIN_IDS (smoke tests only): comma-separated train ids; overrides ALIGNED_TRAIN_TASKS."""
+    return tuple(dict.fromkeys(t.strip() for t in cfg.get("ALIGNED_TRAIN_IDS", "").split(",") if t.strip()))
 
 
 def _pip_cmd(py: Path, args: list[str], bundle: Path | None) -> list[str]:
@@ -662,6 +737,53 @@ def _clone_or_extract_repo(fw: str, dest: Path, bundle: Path | None) -> None:
     run_cmd(["git", "clone", "--depth", "1", FRAMEWORK_META[fw]["repo"], str(dest)])
 
 
+MH_DEAD_TB_PIN = "1a6ffa9674b571da0ed040c470cb40c4d85f9b9b"
+# harbor-ljh pins daytona>=0.121.0 only and imports daytona in harbor.environments.factory for every run; daytona 2.x
+# no longer exports AsyncSandbox at the package root (ImportError). Pin the versions in harbor-ljh's uv.lock.
+AHE_KIT_CONSTRAINTS = [f"{n}==0.130.0" for n in ("daytona", "daytona-api-client", "daytona-api-client-async",
+                                                 "daytona-toolbox-api-client", "daytona-toolbox-api-client-async")]
+# nexau@28511d9 passes an httpx.Timeout to the openai / anthropic client (nexau/archs/llm/llm_config.py:230 ->
+# main_sub/agent.py:629-654). openai>=3 and anthropic>=1 use httpx2 and reject it, so the client is None ("'NoneType'
+# object has no attribute 'chat'"; smoke 4). nexau's uv.lock has openai 2.14.0 / anthropic 0.84.0. The solver venv
+# inside each task container gets the same pins from ahe-evo-run/install_nexau_evo.sh.j2.
+AHE_SDK_CONSTRAINTS = ["openai<3", "anthropic<1"]
+
+
+def _mh_drop_dead_tb_pin(pyproject: Path) -> None:
+    """Upstream pins terminal-bench to a git commit that no longer exists on GitHub
+    (`uv sync` fails with 'not our ref'). No TB2 code imports terminal_bench, so drop
+    the git source and let uv install terminal-bench==0.2.18 from PyPI."""
+    if not pyproject.is_file():
+        return
+    lines = pyproject.read_text().splitlines(keepends=True)
+    kept = [ln for ln in lines if not (ln.lstrip().startswith("terminal-bench") and MH_DEAD_TB_PIN in ln)]
+    if len(kept) != len(lines):
+        pyproject.write_text("".join(kept))
+        print(f"[meta-harness] Dropped dead terminal-bench git pin ({MH_DEAD_TB_PIN[:7]}); using terminal-bench==0.2.18 from PyPI")
+
+
+ADB_NEXAU_GIT_RE = re.compile(r'"nexau\s*@\s*git\+[^"]*"')
+
+
+def ahe_adb_use_local_nexau(adb_src: Path, bundle: Path | None = None) -> bool:
+    """S4: the staged ADB copy (<work>/repos/ahe-evo-run/.build/adb_src) requires "nexau @ git+...@28511d9" in
+    pyproject.toml; installed together with the bundled nexau dir (that same commit) pip fails with
+    ResolutionImpossible. Rewrite the requirement to plain "nexau" in the staged copy only (never offline_bundle/).
+    Idempotent. Returns True when the file was changed."""
+    pp = adb_src / "pyproject.toml"
+    if not pp.is_file():
+        return False
+    if bundle is not None and pp.resolve().is_relative_to(bundle.resolve()):
+        raise RuntimeError(f"refusing to edit {pp}: it is inside the offline bundle")
+    txt = pp.read_text()
+    new_txt = ADB_NEXAU_GIT_RE.sub('"nexau"', txt)
+    if new_txt == txt:
+        return False
+    pp.write_text(new_txt)
+    print(f"[ahe] {pp}: nexau requirement -> \"nexau\" (the bundled nexau dir is that pinned commit)")
+    return True
+
+
 def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
     wr = work_root(cfg)
     repos_dir = wr / "repos"
@@ -677,6 +799,7 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
 
         if fw == "meta-harness":
             tb2 = dest / "reference_examples" / "terminal_bench_2"
+            _mh_drop_dead_tb_pin(tb2 / "pyproject.toml")
             if shutil.which("uv") and not (bundle and (bundle / "wheels").is_dir()):
                 run_cmd(["uv", "sync"], cwd=tb2)
             else:
@@ -685,7 +808,8 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
 
         elif fw == "pluginrsi":
             py = ensure_venv(dest / ".venv")
-            run_cmd(_pip_cmd(py, ["-e", "."], bundle), cwd=dest)
+            # The [harbor] extra (pyproject.toml: harbor==0.18.0) is what the terminal_bench worker imports.
+            run_cmd(_pip_cmd(py, ["-e", ".[harbor]"], bundle), cwd=dest)
 
         elif fw == "modularrsi":
             py = ensure_venv(dest / ".venv")
@@ -700,6 +824,12 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
                     if src_sub.is_dir() and not dst_sub.exists():
                         print(f"[offline] Staging {sub_nm} -> {dst_sub}")
                         shutil.copytree(src_sub, dst_sub)
+                # ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
+                # gets the current ahe_evo.py and install_nexau_evo.sh.j2.
+                evo_src = bundle / "ahe_local_docker" / "ahe-evo-run"
+                if evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
+                    shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
+                                    ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
             evo_dir = repos_dir / "ahe-evo-run"
             if evo_dir.is_dir():
                 py = ensure_venv(evo_dir / ".venv")
@@ -728,10 +858,15 @@ yaml.safe_dump(y, open(p, 'w'), sort_keys=False, allow_unicode=True)
                 nexau_spec = str(nexau_dir) if nexau_dir.is_dir() else "nexau @ git+https://github.com/hzhua/nexau.git@28511d9f0362191a6c378fd441b2be55309a9e32"
                 install_pkgs = ["-e", str(repos_dir / "harbor-ljh"), nexau_spec]
                 if adb_src.is_dir():
+                    if nexau_dir.is_dir():  # also fixes an adb_src left by an earlier failed attempt
+                        ahe_adb_use_local_nexau(adb_src, bundle)
                     install_pkgs.append(str(adb_src))
                 c_txt = evo_dir / "constraints.txt"
                 if c_txt.is_file():
                     install_pkgs = ["-c", str(c_txt), *install_pkgs]
+                kit_c = evo_dir / "kit-constraints.txt"
+                kit_c.write_text("".join(f"{ln}\n" for ln in AHE_KIT_CONSTRAINTS + AHE_SDK_CONSTRAINTS))
+                install_pkgs = ["-c", str(kit_c), *install_pkgs]
                 run_cmd(_pip_cmd(py, install_pkgs, bundle), cwd=evo_dir)
             else:
                 if shutil.which("uv") and not (bundle and (bundle / "wheels").is_dir()):
@@ -749,6 +884,29 @@ class PartialRunError(RuntimeError):
         self.timed_out = timed_out
 
 
+def run_search_then_heldout(search_fn: Callable[[], Any], heldout_fn: Callable[[], Any], label: str) -> None:
+    """Run the search, then the post-hoc held-out whether or not the search raised (failure or timeout).
+
+    The held-out step evaluates what exists on disk. The first error (search before held-out) is re-raised after
+    both ran, so the caller still records the run as partial_error / partial_timeout."""
+    search_err: Exception | None = None
+    try:
+        search_fn()
+    except Exception as err:
+        search_err = err
+        print(f"[{label}] search failed ({err}); still running the held-out step on what exists on disk")
+    held_err: Exception | None = None
+    try:
+        heldout_fn()
+    except Exception as err:
+        held_err = err
+        print(f"[{label}][error] held-out step failed: {err}")
+    if search_err is not None:
+        raise search_err
+    if held_err is not None:
+        raise held_err
+
+
 def _try_collect_partial(
     framework: str,
     run_dir: Path,
@@ -759,14 +917,22 @@ def _try_collect_partial(
     err: Exception,
     extra_args: list[str] | None = None,
 ) -> None:
-    snap_path: Path | None = None
+    snap_path = _collect_partial_snapshot(framework, run_dir, run_name, out_dir, proposer_model, solver_model, extra_args)
+    raise PartialRunError(str(err), snapshot_path=snap_path, timed_out="timed out" in str(err).lower()) from err
+
+
+def _collect_partial_snapshot(framework: str, run_dir: Path, run_name: str, out_dir: Path, proposer_model: str,
+                              solver_model: str, extra_args: list[str] | None = None) -> Path | None:
+    """Snapshot of what a failed or timed-out run left on disk, or None when nothing is collectable."""
     try:
         if run_dir.exists():
-            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model, solver_model=solver_model, extra_args=extra_args)
-            print(f"[partial] Saved partial snapshot before abort -> {snap_path}")
+            snap_path = _collect_snapshot(framework, run_dir, run_name, out_dir, proposer_model=proposer_model,
+                                          solver_model=solver_model, extra_args=extra_args)
+            print(f"[partial] Saved partial snapshot -> {snap_path}")
+            return snap_path
     except Exception as snap_err:
         print(f"[partial] No collectable rounds yet for {framework}/{run_name}: {snap_err}")
-    raise PartialRunError(str(err), snapshot_path=snap_path, timed_out="timed out" in str(err).lower()) from err
+    return None
 
 
 def _collect_snapshot(
@@ -845,6 +1011,11 @@ def _patch_meta_harness_tb2(tb2: Path) -> None:
             '    -d "terminal-bench@2.0"',
             '    ${HARBOR_TASKS_DIR:+-p} "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
         )
+        # S3: temperature from RSI_KIT_MH_TEMPERATURE (set by mh_solver_temperature_env); unset env = upstream 0.7
+        sh_src = sh_src.replace(
+            "    --ak temperature=0.7\n",
+            '    --ak "temperature=${RSI_KIT_MH_TEMPERATURE:-0.7}"\n',
+        )
         # Ensure -d is used only when HARBOR_TASKS_DIR is unset
         sh_src = sh_src.replace(
             '    ${HARBOR_TASKS_DIR:+-p} "${HARBOR_TASKS_DIR:-terminal-bench@2.0}"',
@@ -861,58 +1032,77 @@ MH_BASELINE_IMPORTS = {"agents.baseline_kira:AgentHarness", "agents.baseline_ter
 MH_BASELINE_NAMES = {"kira-baseline", "terminus2-baseline"}
 
 
-def mh_best_evolved(log_dir: Path) -> tuple[str, str] | None:
-    """Return (agent, import_path) of the best evolved Meta-Harness candidate, or None.
-
-    Upstream frontier_val.json `_best` holds only {agent, avg_pass_rate}; the import path is looked up in
-    evolution_summary.jsonl by agent name (meta_harness.py Phase Final). If `_best` is a baseline or
-    missing, take the evolved row with the highest avg_pass_rate (first one wins ties, like update_frontier).
-    Rows with an empty per_task dict were never benchmarked (invalid or crashed) and are skipped.
-    """
+def _mh_summary_rows(log_dir: Path) -> list[dict[str, Any]]:
     es_fp = log_dir / "evolution_summary.jsonl"
-    if not es_fp.is_file():
-        return None
     rows: list[dict[str, Any]] = []
+    if not es_fp.is_file():
+        return rows
     for ln in es_fp.read_text(errors="ignore").splitlines():
         try:
             r = json.loads(ln) if ln.strip() else None
         except json.JSONDecodeError:
             continue
-        if not isinstance(r, dict):
-            continue
+        if isinstance(r, dict):
+            rows.append(r)
+    return rows
+
+
+def mh_import_stem(import_path: str) -> str:
+    """'agents.iter3_ctx:AgentHarness' -> 'iter3_ctx' (the agent module file stem, unique per candidate file)."""
+    return import_path.split(":", 1)[0].split(".")[-1]
+
+
+def mh_heldout_targets(log_dir: Path) -> list[dict[str, Any]]:
+    """Per-round held-out targets (decision D2, 2026-12-12).
+
+    Round 0 = baseline_kira. Round N = every candidate of iteration N that was benchmarked on train, i.e. its
+    evolution_summary.jsonl row has a non-empty per_task (meta_harness.py:836-843 writes per_task only from
+    harbor results; '0 valid' iterations and crashed harbor jobs write per_task {} at :741-747 and :828).
+    Candidates are evaluated whether or not they beat the incumbent. label = agent module stem.
+    """
+    targets: list[dict[str, Any]] = [{"label": "baseline_kira", "import_path": "agents.baseline_kira:AgentHarness",
+                                      "round": 0, "agent": "kira-baseline"}]
+    seen = {"baseline_kira"}
+    for r in _mh_summary_rows(log_dir):
         imp = str(r.get("import_path") or "")
         if not imp or imp in MH_BASELINE_IMPORTS or r.get("agent") in MH_BASELINE_NAMES:
             continue
-        if "per_task" in r and not r.get("per_task"):
+        if not r.get("per_task"):
             continue
-        rows.append(r)
-    if not rows:
-        return None
-    best_name = ""
-    fv_fp = log_dir / "frontier_val.json"
-    if fv_fp.is_file():
+        label = mh_import_stem(imp)
+        if not label or label in seen:
+            continue
+        seen.add(label)
         try:
-            best_name = str((json.loads(fv_fp.read_text()).get("_best") or {}).get("agent") or "")
-        except (json.JSONDecodeError, OSError, AttributeError):
-            best_name = ""
-    pick = next((r for r in rows if r.get("agent") == best_name), None)
-    if pick is None:
-        pick = rows[0]
-        for r in rows[1:]:
-            if float(r.get("avg_pass_rate") or 0) > float(pick.get("avg_pass_rate") or 0):
-                pick = r
-    return str(pick.get("agent") or ""), str(pick["import_path"])
-
-
-def mh_heldout_targets(log_dir: Path) -> list[tuple[str, str]]:
-    """Held-out targets: baseline_kira plus the best evolved candidate (label = agent module stem)."""
-    targets: list[tuple[str, str]] = [("baseline_kira", "agents.baseline_kira:AgentHarness")]
-    best = mh_best_evolved(log_dir)
-    if best:
-        b_ag, b_imp = best
-        stem = b_imp.split(":", 1)[0].split(".")[-1]
-        targets.append((stem or b_ag, b_imp))
+            it = int(r.get("iteration"))
+        except (TypeError, ValueError):
+            continue
+        targets.append({"label": label, "import_path": imp, "round": it, "agent": str(r.get("agent") or "")})
     return targets
+
+
+def mh_rewritten_later(log_dir: Path, label: str, round_no: int) -> list[int]:
+    """Iterations after `round_no` whose proposer session wrote agents/<label>.py.
+
+    Upstream keeps each candidate only as agents/<name>.py (no per-iteration copy), so a post-hoc held-out run
+    evaluates the file as it is at the end of the search. claude_sessions/iter<N>.json files_written
+    (bin/mh_litellm_proposer.py) shows whether a later session rewrote it.
+    """
+    out: list[int] = []
+    sess = log_dir / "claude_sessions"
+    if not sess.is_dir():
+        return out
+    for fp in sess.glob("iter*.json"):
+        m = re.fullmatch(r"iter(\d+)\.json", fp.name)
+        if not m or int(m.group(1)) <= round_no:
+            continue
+        try:
+            fw = json.loads(fp.read_text(errors="ignore")).get("files_written") or {}
+        except (json.JSONDecodeError, OSError, AttributeError):
+            continue
+        if any(Path(str(k)).as_posix().endswith(f"agents/{label}.py") for k in fw):
+            out.append(int(m.group(1)))
+    return sorted(out)
 
 
 MH_KEEP_AGENT_FILES = {"__pycache__", "__init__.py", "baseline_kira.py", "baseline_terminus2.py"}
@@ -977,6 +1167,51 @@ def mh_archive_other_runs(tb2: Path, archive_root: Path, run_name: str) -> list[
     return moved
 
 
+def mh_archive_own_previous(tb2: Path, archive_root: Path, run_name: str) -> list[Path]:
+    """Move (never delete) this run name's own previous data before a new search: tb2/logs/<run_name>,
+    tb2/jobs/<run_name> and the non-baseline agents/*.py (with their agents/__pycache__ bytecode), to
+    <archive_root>/<run_name>.prev<N>/{logs,jobs,agents}.
+
+    Upstream --fresh clears agents/ and the log files but not jobs/<run_name>/: harbor refuses an existing job dir
+    and meta_harness.py then reads the old job's results. A search that fails before fresh_start would also leave
+    the old candidates for the held-out step. Returns the moved paths' new locations.
+    """
+    items: list[tuple[str, Path]] = []
+    for sub in ("logs", "jobs"):
+        d = tb2 / sub / run_name
+        if d.exists():
+            items.append((sub, d))
+    agents_dir = tb2 / "agents"
+    if agents_dir.is_dir():
+        items += [("agents", f) for f in sorted(agents_dir.iterdir())
+                  if f.is_file() and f.suffix == ".py" and f.name not in MH_KEEP_AGENT_FILES]
+        # their bytecode (agents/__pycache__/<name>.cpython-*.pyc) is readable by the proposer too
+        keep_stems = {Path(k).stem for k in MH_KEEP_AGENT_FILES if k.endswith(".py")}
+        pyc_dir = agents_dir / "__pycache__"
+        if pyc_dir.is_dir():
+            items += [("agents/__pycache__", f) for f in sorted(pyc_dir.iterdir())
+                      if f.is_file() and f.name.split(".", 1)[0] not in keep_stems]
+    if not items:
+        return []
+    n = 1
+    while (archive_root / f"{run_name}.prev{n}").exists():
+        n += 1
+    dest_root = archive_root / f"{run_name}.prev{n}"
+    moved: list[Path] = []
+    if any(sub.startswith("agents") for sub, _ in items):  # baseline copies, so `scan meta-harness <dest_root> <run_name>` works
+        (dest_root / "agents").mkdir(parents=True, exist_ok=True)
+        for keep in ("__init__.py", "baseline_kira.py", "baseline_terminus2.py"):
+            if (agents_dir / keep).is_file():
+                shutil.copy2(agents_dir / keep, dest_root / "agents" / keep)
+    for sub, src in items:
+        dest = _mh_unique_dest(dest_root / sub / src.name)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dest))
+        moved.append(dest)
+    print(f"[meta-harness] Moved {len(moved)} item(s) of the previous '{run_name}' run out of the tb2 workspace -> {dest_root}")
+    return moved
+
+
 def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
     wr = work_root(cfg)
     tb2 = wr / "repos" / "meta-harness" / "reference_examples" / "terminal_bench_2"
@@ -1017,6 +1252,9 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     env["META_HARNESS_PROPOSER_MODEL"] = prop_litellm if backend == "litellm" else proposer_mod
     env["META_HARNESS_N_EVAL_TASKS"] = str(views["m_train"])
     env["HARBOR_MODEL"] = exec_litellm
+    mh_temp = mh_solver_temperature_env(cfg, exec_model, env)
+    if mh_temp is not None:
+        print(f"[meta-harness] solver temperature: {mh_temp} (MH_SOLVER_TEMPERATURE)")
     env["HARBOR_ENVIRONMENT"] = "docker"
     env["HARBOR_TASKS_DIR"] = str(views["train_tasks_dir"])
     if (use_gw_prop or use_gw_exec) and cfg.get("CUSTOM_API_KEY"):
@@ -1027,61 +1265,221 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
     run_name = f"{eff_slug}_tb21_m{views['m_train']}_{iters}r"
     # Keep other model runs' logs/jobs/agents out of reach of this run's proposer (MH-4)
     mh_archive_other_runs(tb2, wr / "mh_archive", run_name)
+    # ... and this run name's own previous logs/jobs/candidates (harbor refuses an existing jobs/<run>/<job> dir)
+    mh_archive_own_previous(tb2, wr / "mh_archive", run_name)
     # Held-out jobs and summary live outside tb2 so no later proposer can read them
     ho_root = wr / "mh_heldout" / run_name
     ho_sum_fp = ho_root / "heldout_summary.json"
     collect_args = ["--mh-heldout-summary", str(ho_sum_fp)]
+    if ho_root.exists():
+        # The search below starts fresh (--fresh); keep an older held-out dir of the same run name aside (never deleted)
+        prev = _mh_unique_dest(ho_root.with_name(f"{ho_root.name}.prev"))
+        shutil.move(str(ho_root), str(prev))
+        print(f"[meta-harness] Moved previous held-out dir -> {prev}")
     print(f"[meta-harness] TB2.1 aligned ({backend} proposer): {views['m_train']} train tasks x {iters}r (k={trials}) | proposer={env['META_HARNESS_PROPOSER_MODEL']} | solver={exec_litellm}")
     py = ["uv", "run", "python"] if (shutil.which("uv") and not (tb2 / ".venv" / "bin" / "python").exists()) else [str(tb2 / ".venv" / "bin" / "python")]
     timeout_s = max_run_seconds(cfg)
-    try:
+
+    def search() -> None:
         run_cmd(
             [*py, "meta_harness.py", "--iterations", str(iters), "--trials", str(trials),
              "--concurrent", str(conc), "--run-name", run_name, "--fresh", "--skip-smoke"],
             cwd=tb2, env=env, timeout=timeout_s,
         )
-        # Offline 30 x k_heldout evaluation on baseline + best evolved agent (never touches search loop)
-        if cfg.get("MH_POSTEVAL_HELDOUT", "1").strip() == "1":
-            ho_env = env.copy()
-            ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
-            log_dir = tb2 / "logs" / run_name
-            eval_targets = mh_heldout_targets(log_dir)
-            if len(eval_targets) == 1:
-                print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
-            ho_summary: dict[str, Any] = {}
-            ho_jobs_dir = ho_root / "jobs"
-            ho_jobs_dir.mkdir(parents=True, exist_ok=True)
-            for label, imp_path in eval_targets:
-                jname = f"heldout_{label}"
+
+    def heldout() -> None:
+        # D2: post-hoc held-out (30 tasks x k_heldout) of baseline_kira (round 0) and every candidate benchmarked
+        # on train in each iteration; runs after the search loop (also after a failed one), outputs outside the tb2 workspace.
+        if cfg.get("MH_POSTEVAL_HELDOUT", "1").strip() != "1":
+            return
+        ho_env = env.copy()
+        ho_env["HARBOR_TASKS_DIR"] = str(views["heldout_tasks_dir"])
+        log_dir = tb2 / "logs" / run_name
+        eval_targets = mh_heldout_targets(log_dir)
+        if len(eval_targets) == 1:
+            print(f"[meta-harness][note] No evolved candidate with a search score in {log_dir / 'evolution_summary.jsonl'}; held-out evaluates baseline_kira only.")
+        print(f"[meta-harness] held-out: {len(eval_targets)} target(s) x {views['n_heldout']} tasks x k={views['k_heldout']}")
+        ho_summary: dict[str, Any] = {}
+        ho_jobs_dir = ho_root / "jobs"
+        ho_jobs_dir.mkdir(parents=True, exist_ok=True)
+        first_err: Exception | None = None
+        for tgt in eval_targets:
+            label, imp_path = tgt["label"], tgt["import_path"]
+            jname = f"heldout_{label}"
+            t_err: str | None = None
+            try:
                 run_cmd(
                     ["bash", "scripts/run_eval.sh", imp_path, "full", str(views["k_heldout"]), str(conc),
                      "--job-name", jname, "--jobs-dir", str(ho_jobs_dir)],
                     cwd=tb2, env=ho_env, timeout=timeout_s, check=False,
                 )
-                jdir = ho_jobs_dir / jname
-                if jdir.is_dir():
-                    rews: dict[str, list[float]] = {}
-                    for rf in sorted(jdir.rglob("result.json")):
-                        try:
-                            rd = json.loads(rf.read_text(errors="ignore"))
-                        except Exception:
-                            continue
-                        if "verifier_result" not in rd and "agent_result" not in rd:
-                            continue
-                        tn = str(rd.get("task_name") or rf.parent.name.split("__", 1)[0])
-                        rv = ((rd.get("verifier_result") or {}).get("rewards") or {}).get("reward")
-                        rews.setdefault(tn, []).append(1.0 if isinstance(rv, (int, float)) and float(rv) >= 1.0 else 0.0)
-                    if rews:
-                        ho_summary[label] = {
-                            "avg_pass_rate": round(sum(sum(v) / len(v) for v in rews.values()) / len(rews), 4),
-                            "n_tasks": len(rews),
-                            "k_heldout": views["k_heldout"],
-                        }
-            if ho_summary:
-                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+            except Exception as err:  # e.g. timeout: score what finished, go on with the other targets
+                first_err = first_err or err
+                t_err = f"{type(err).__name__}: {err}"
+                print(f"[meta-harness][error] held-out {label}: {err}")
+            sc = score_harbor_trials(ho_jobs_dir / jname, views["heldout_ids"], views["k_heldout"])
+            # R3c: a job with no trial result at all keeps score None and says so
+            ho_summary[label] = {
+                **(sc or {"avg_pass_rate": None, "n_missing": None}), "k_heldout": views["k_heldout"],
+                "round": tgt["round"], "import_path": imp_path,
+                "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
+                "heldout_error": t_err or (None if sc else "no trial results"),
+            }
+            ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+        if first_err is not None:
+            raise first_err
+
+    try:
+        run_search_then_heldout(search, heldout, "meta-harness")
     except Exception as err:
         _try_collect_partial("meta-harness", tb2, run_name, snap_dir, proposer_mod, exec_model, err, extra_args=collect_args)
     return _collect_snapshot("meta-harness", tb2, run_name, snap_dir, proposer_model=proposer_mod, solver_model=exec_model, extra_args=collect_args)
+
+
+def pluginrsi_planned_rollouts(d: dict[str, Any], n_selection: int, n_heldout: int) -> int:
+    """Upstream planned-rollout bound for a PluginRSI config dict.
+
+    Mirrors pluginrsi scripts/experiment.py:124-126 (selection + iterations x (offspring x batch + recomposition x
+    selection) + held-out candidates x held-out rows) and evaluation/runner.py:35-36 (held-out candidates =
+    1 + iterations x recomposition_offspring when parallel_heldout, else 2).
+    """
+    se, ev = d["search"], d["evaluation"]
+    ho_cands = 1 + int(se["iterations"]) * int(se["recomposition_offspring"]) if ev.get("parallel_heldout") else 2
+    local = int(se["offspring_per_phase"]) * int(se["feedback_batch_size"])
+    return n_selection + int(se["iterations"]) * (local + int(se["recomposition_offspring"]) * n_selection) + ho_cands * n_heldout
+
+
+PLUGINRSI_HARBOR_DIR = BIN_DIR / "pluginrsi_harbor"
+PLUGINRSI_DOCKER_ENV = "pluginrsi_docker_env:PerTrialDockerEnvironment"
+
+
+def pluginrsi_compose_project(trial_dir: Path) -> str:
+    """Compose project of one PluginRSI attempt under PerTrialDockerEnvironment (bin/pluginrsi_harbor): harbor's
+    session id for trial_name "trial" ("trial__env") plus a digest of the resolved trial dir. Same rule as the
+    adapter; selftest checks that they agree."""
+    return "trial__env-" + hashlib.sha1(str(trial_dir.resolve()).encode()).hexdigest()[:12]
+
+
+def pluginrsi_cleanup_compose_projects(eval_roots: list[Path]) -> int:
+    """Remove the containers (and default networks) of this run's PluginRSI attempts that are still there.
+
+    PluginRSI SIGKILLs a worker that overruns its phase limits (search/proposer.py:48-67), so harbor's
+    `docker compose down` never runs for it. With one compose project per trial nothing else removes those
+    containers. Only projects computed from this run's attempt dirs (`<eval root>/*/tasks/*/attempt_*/harbor/trial`)
+    are touched. Returns the number of containers removed."""
+    want = {pluginrsi_compose_project(t) for root in eval_roots for t in root.glob("*/tasks/*/attempt_*/harbor/trial")}
+    if not want or not shutil.which("docker"):
+        return 0
+    _, out = run_cmd(["docker", "ps", "-a", "--filter", "label=com.docker.compose.project",
+                      "--format", '{{.ID}} {{.Label "com.docker.compose.project"}}'], check=False, capture_output=True)
+    hits = [ln.split() for ln in out.splitlines() if len(ln.split()) == 2 and ln.split()[1] in want]
+    if not hits:
+        return 0
+    run_cmd(["docker", "rm", "-f", *[h[0] for h in hits]], check=False, capture_output=True)
+    projects = sorted({h[1] for h in hits})
+    for proj in projects:
+        run_cmd(["docker", "network", "rm", f"{proj}_default"], check=False, capture_output=True)
+    print(f"[pluginrsi] removed {len(hits)} leftover container(s) of {len(projects)} killed attempt(s)")
+    return len(hits)
+
+
+def pluginrsi_chat_json_mode(cfg: dict[str, str], proposer_model: str) -> str | None:
+    """PLUGINRSI_CHAT_JSON_MODE -> upstream proposer.agent.chat_json_mode. Upstream's json_proposer sends
+    response_format {"type": "json_object"}; Anthropic's OpenAI-compatible endpoint accepts only json_schema (HTTP 400,
+    smoke 5: every proposal failed). Upstream's knob for such providers is `prompt` (the JSON-object rule goes into a
+    system message; .claude/skills/pluginrsi-reproduce/reference.md). auto (default) = prompt for a claude-* proposer,
+    else upstream's value (None = unchanged); native / prompt force it."""
+    raw = (cfg.get("PLUGINRSI_CHAT_JSON_MODE", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return "prompt" if strip_provider_prefix(proposer_model).lower().startswith("claude-") else None
+    if raw in ("native", "prompt"):
+        return raw
+    raise ValueError(f"PLUGINRSI_CHAT_JSON_MODE must be auto, native or prompt, got {raw!r}")
+
+
+PLUGINRSI_CLAUDE_SOLVER_MAX_OUTPUT_TOKENS = 32768
+PLUGINRSI_SECONDS_PER_32K_TOKENS = 360.0
+
+
+def pluginrsi_solver_max_output_tokens(cfg: dict[str, str], solver_model: str) -> int | None:
+    """PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS -> upstream solver.max_output_tokens (8192). Smoke 6: a Haiku 5.5 solver on
+    adaptive-rejection-sampler wrote one tool call longer than 8192 tokens; the endpoint returned finish_reason length
+    with no text and no tool call, all 4 attempts alike, so every attempt ended as infra_error and held-out was
+    invalid. User decision 2026-12-12: raise it for Claude. auto (default) = 32768 for a claude-* solver, else
+    upstream's value (None = unchanged); upstream = unchanged; an integer forces it."""
+    raw = (cfg.get("PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return PLUGINRSI_CLAUDE_SOLVER_MAX_OUTPUT_TOKENS if strip_provider_prefix(solver_model).lower().startswith("claude-") else None
+    if raw == "upstream":
+        return None
+    if raw.isdigit() and int(raw) > 0:
+        return int(raw)
+    raise ValueError(f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS must be auto, upstream or a positive integer, got {raw!r}")
+
+
+def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
+    """Apply the kit's overrides to the upstream configs/terminal_bench.yaml dict, in place (decision D1, 2026-12-12).
+
+    Search settings stay upstream (feedback_batch_size 20, local_failure_tasks 10, offspring_per_phase 8,
+    recomposition_offspring 1, parallel_heldout true, proposer concurrency 20 and reasoning_effort xhigh) except:
+    iterations = p["iters"] (user: 20, upstream 15); task files = the aligned 57 train rows (k=1) and the 30 held-out
+    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; local Docker with a per-trial compose project; models.
+    max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
+    errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
+    Smoke tests with fewer train rows than feedback_batch_size (S2): upstream refuses such a config
+    (scripts/experiment.py:122; schemas.py:71 needs local_failure_tasks < feedback_batch_size), so only then
+    feedback_batch_size = rows and local_failure_tasks = min(upstream, rows - 1). With rows >= the upstream batch
+    size (full run: 57) nothing changes.
+    """
+    ex, se, ev = d["experiment"], d["search"], d["evaluation"]
+    n_rows = int(p["n_train_rows"])
+    if n_rows < int(se["feedback_batch_size"]):
+        if n_rows < 2:
+            raise ValueError(f"PluginRSI needs at least 2 train tasks (one failed and one solved slot per feedback "
+                             f"batch); got {n_rows}. Set ALIGNED_TRAIN_TASKS >= 2.")
+        old_b, old_l = int(se["feedback_batch_size"]), int(se["local_failure_tasks"])
+        se["feedback_batch_size"] = n_rows
+        se["local_failure_tasks"] = min(old_l, n_rows - 1)
+        print(f"[pluginrsi][note] {n_rows} train rows < upstream feedback_batch_size {old_b} (smoke test): using "
+              f"feedback_batch_size {n_rows}, local_failure_tasks {se['local_failure_tasks']} (upstream {old_l})")
+    ex["name"] = p["name"]
+    ex["env_files"] = [p["env_file"]]
+    ex["expected_feedback_tasks"] = p["n_train_rows"]
+    ex["expected_selection_tasks"] = p["n_train_rows"]
+    ex["expected_heldout_tasks"] = p["n_heldout_rows"]
+    se["iterations"] = int(p["iters"])
+    ev["feedback_tasks"] = p["train_jsonl"]
+    ev["selection_tasks"] = p["train_jsonl"]
+    ev["heldout_tasks"] = p["heldout_jsonl"]
+    ev["concurrency"] = int(p["concurrency"])
+    bo = ev.setdefault("benchmark_options", {})
+    # Local Docker with one compose project per trial. PluginRSI names every Harbor trial "trial"
+    # (evaluation/benchmarks/terminal_bench.py), so with type: docker all concurrent attempts share the compose
+    # project "trial__env" and remove each other's containers (smoke 4). Upstream's custom-environment knob
+    # (environment.import_path + benchmark_options.module_paths, reference.md) selects a DockerEnvironment subclass
+    # that only adds a per-trial suffix to the project name; PluginRSI and Harbor code stay unchanged.
+    bo["environment"] = {"import_path": PLUGINRSI_DOCKER_ENV}
+    bo["module_paths"] = [*(bo.get("module_paths") or []), str(PLUGINRSI_HARBOR_DIR)]
+    # Upstream ships worker_python: '' and its runner uses options.get("worker_python", sys.executable), so ''
+    # reaches subprocess (PermissionError). Empty means "the launcher's interpreter" (upstream reference.md), which
+    # is the PluginRSI venv python. Keep the venv path as is (experiment.py must not resolve the symlink).
+    if not bo.get("worker_python") and p.get("worker_python"):
+        bo["worker_python"] = p["worker_python"]
+    d["solver"]["model"] = p["solver_model"]
+    d["proposer"]["agent"]["model"] = p["proposer_model"]
+    if p.get("proposer_chat_json_mode"):
+        d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
+    # Solver output cap (pluginrsi_solver_max_output_tokens). solver.timeout_seconds is the per-request HTTP timeout
+    # (model_transports.py); it grows with the cap at 360 s per 32768 tokens (upstream proposer: 16384 tokens /
+    # 360 s; Haiku 5.5 measured ~205 tokens/s), never below upstream's 180 s.
+    if p.get("solver_max_output_tokens"):
+        so = d["solver"]
+        so["max_output_tokens"] = int(p["solver_max_output_tokens"])
+        so["timeout_seconds"] = max(float(so.get("timeout_seconds") or 0),
+                                    PLUGINRSI_SECONDS_PER_32K_TOKENS * so["max_output_tokens"] / 32768)
+    planned = pluginrsi_planned_rollouts(d, p["n_train_rows"], p["n_heldout_rows"])
+    se["max_task_rollouts"] = planned * (1 + int(ev.get("infra_retry_attempts") or 0))
+    return planned
 
 
 def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
@@ -1094,10 +1492,9 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
 
     views = _resolve_tb21_views(cfg, wr)
     m_train = views["m_train"]
-    pr_train_rows = views["pluginrsi_train_rows"]
-    pr_held_rows = views["pluginrsi_heldout_rows"]
-    offspring = int(cfg.get("PLUGINRSI_OFFSPRING", "8"))
-    fb_batch = min(pr_train_rows, int(cfg.get("PLUGINRSI_FEEDBACK_BATCH", str(20 * views["k_search"]))))
+    for old_key in ("PLUGINRSI_OFFSPRING", "PLUGINRSI_FEEDBACK_BATCH"):
+        if cfg.get(old_key, "").strip():
+            print(f"[pluginrsi][note] {old_key} is ignored: PluginRSI search uses the upstream configs/terminal_bench.yaml values (D1).")
 
     e_key, e_base = spec.api_for(spec.proposer_provider, cfg)
     s_key, s_base = spec.api_for(spec.solver_provider, cfg)
@@ -1121,33 +1518,29 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         pass
 
     custom_cfg = pr / "configs" / f"mai_{safe_run_id}.yaml"
-    planned_rollouts = pr_train_rows + iters * (offspring * fb_batch + 1 * pr_train_rows) + 2 * pr_held_rows + 500
+    d1_params = {
+        "name": "mai_" + safe_run_id, "env_file": str(env_file),
+        "n_train_rows": views["pluginrsi_train_rows"], "n_heldout_rows": views["pluginrsi_heldout_rows"],
+        "iters": iters, "train_jsonl": str(views["pluginrsi_train_jsonl"]),
+        "heldout_jsonl": str(views["pluginrsi_heldout_jsonl"]), "concurrency": conc,
+        "solver_model": spec.solver_model, "proposer_model": spec.proposer_model, "worker_python": py,
+        "proposer_chat_json_mode": pluginrsi_chat_json_mode(cfg, spec.proposer_model),
+        "solver_max_output_tokens": pluginrsi_solver_max_output_tokens(cfg, spec.solver_model),
+    }
+    if d1_params["proposer_chat_json_mode"]:
+        print(f"[pluginrsi] proposer chat_json_mode: {d1_params['proposer_chat_json_mode']} (PLUGINRSI_CHAT_JSON_MODE)")
+    if d1_params["solver_max_output_tokens"]:
+        print(f"[pluginrsi] solver max_output_tokens: {d1_params['solver_max_output_tokens']} (upstream 8192; "
+              f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS), per-request timeout scaled with it")
     patch_code = f"""
+import json, sys
 import yaml
+sys.path.insert(0, {str(BIN_DIR)!r})
+import runner
 d = yaml.safe_load(open({str(pr / 'configs' / 'terminal_bench.yaml')!r}))
-d['experiment']['name'] = {('mai_' + safe_run_id)!r}
-d['experiment']['env_files'] = [{str(env_file)!r}]
-d['experiment']['expected_feedback_tasks'] = {pr_train_rows}
-d['experiment']['expected_selection_tasks'] = {pr_train_rows}
-d['experiment']['expected_heldout_tasks'] = {pr_held_rows}
-d['search']['iterations'] = {iters}
-d['search']['offspring_per_phase'] = {offspring}
-d['search']['recomposition_offspring'] = 1
-d['search']['feedback_batch_size'] = {fb_batch}
-d['search']['local_failure_tasks'] = {max(1, fb_batch // 2)}
-d['search']['max_task_rollouts'] = {planned_rollouts}
-d['evaluation']['feedback_tasks'] = {str(views['pluginrsi_train_jsonl'])!r}
-d['evaluation']['selection_tasks'] = {str(views['pluginrsi_train_jsonl'])!r}
-d['evaluation']['heldout_tasks'] = {str(views['pluginrsi_heldout_jsonl'])!r}
-d['evaluation']['concurrency'] = {conc}
-d['evaluation']['parallel_heldout'] = False
-d['evaluation']['benchmark_options']['environment'] = {{'type': 'docker'}}
-d['solver']['model'] = {spec.solver_model!r}
-d['solver']['reasoning_effort'] = 'none'
-d['proposer']['concurrency'] = min({conc}, 4)
-d['proposer']['agent']['model'] = {spec.proposer_model!r}
-d['proposer']['agent']['reasoning_effort'] = 'medium'
+planned = runner.apply_pluginrsi_d1(d, json.loads({json.dumps(d1_params)!r}))
 yaml.safe_dump(d, open({str(custom_cfg)!r}, 'w'), sort_keys=False)
+print(f"[pluginrsi] planned rollouts {{planned}}, max_task_rollouts {{d['search']['max_task_rollouts']}}")
 """
     run_cmd([py, "-c", patch_code], cwd=pr)
 
@@ -1194,6 +1587,11 @@ yaml.safe_dump(d, open({str(custom_cfg)!r}, 'w'), sort_keys=False)
         )
     except Exception as err:
         _try_collect_partial("pluginrsi", prepared_dir, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
+    finally:
+        try:
+            pluginrsi_cleanup_compose_projects(sorted(pr.glob(f".work/*/{run_id}/run/evaluations")))
+        except Exception as exc:  # cleanup must never hide the run's own result or error
+            print(f"[pluginrsi][warn] leftover container cleanup failed: {type(exc).__name__}: {exc}")
     return _collect_snapshot("pluginrsi", prepared_dir, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
 
 
@@ -1275,6 +1673,14 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
         "--adb-key-var", "AHE_EVOLVE_API_KEY",
         "--adb-concurrency", str(conc),
     ]
+    tpr = cfg.get("AHE_TARGET_PASS_RATE", "").strip()
+    if tpr:
+        # upstream stops when the search pass rate reaches the target (default 0.95, evolve.py:4404) before the
+        # evolve step; smoke tests whose few tasks all pass set 1.01 so ADB and the evolve agent still run
+        prep_cmd += ["--target-pass-rate", str(float(tpr))]
+    if ahe_drop_sampling(cfg, spec.solver_model):
+        prep_cmd.append("--drop-sampling")
+        print("[ahe] solver: --drop-sampling (no temperature / top_p; AHE_DROP_SAMPLING)")
     try:
         if not (run_out / "run.json").exists():
             run_cmd(prep_cmd, cwd=ahe_evo_dir, env=env, timeout=300)
@@ -1290,14 +1696,88 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
                     meta = json.loads(rj.read_text())
                     meta["n_search_tasks"] = m_train
                     rj.write_text(json.dumps(meta, indent=1) + "\n")
-        run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
-                cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
-        if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1":
-            run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
-                    cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+        ahe_apply_proposer_sampling(py, run_out / "config.yaml", ahe_evo_dir / ".build" / "adb_src",
+                                    ahe_drop_sampling(cfg, spec.proposer_model, "AHE_EVOLVE_DROP_SAMPLING"))
+        search_timed_out = {"v": False}
+
+        def ahe_search() -> None:
+            try:
+                run_cmd([py, str(ahe_evo_py), "run", "--run-dir", str(run_out), "--start-iteration", "1"],
+                        cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+            except Exception as err:
+                search_timed_out["v"] = "timed out" in str(err).lower()
+                raise
+
+        def ahe_heldout() -> None:
+            if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1" and (run_out / "run.json").exists():
+                if search_timed_out["v"]:
+                    ahe_mark_killed_loop(run_out)
+                ahe_stage_heldout_dir(run_out, tb_dir, views["heldout_ids"])
+                run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
+                        cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
+
+        run_search_then_heldout(ahe_search, ahe_heldout, "ahe")
     except Exception as err:
         _try_collect_partial("ahe", run_out, run_name, snap_dir, spec.proposer_model, spec.solver_model, err)
     return _collect_snapshot("ahe", run_out, run_name, snap_dir, proposer_model=spec.proposer_model, solver_model=spec.solver_model)
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def ahe_mark_killed_loop(run_out: Path) -> bool:
+    """R2: ahe_evo.py posteval refuses without loop_exit.json (ahe_evo.py:454-457), which cmd_run writes only in its
+    finally block (409-415); the kit's MAX_RUN_SECONDS SIGTERM to the process group skips it. When loop.pid's
+    process is no longer alive and loop_exit.json is missing, write it with the upstream fields. Never while the
+    pid is alive. Returns True when written."""
+    ex, pid_fp = run_out / "loop_exit.json", run_out / "loop.pid"
+    if ex.exists() or not pid_fp.is_file():
+        return False
+    try:
+        pid = int(pid_fp.read_text().strip())
+    except ValueError:
+        return False
+    if _pid_alive(pid):
+        print(f"[ahe][warn] loop pid {pid} still alive; not writing {ex}")
+        return False
+    finished = datetime.datetime.now().astimezone().isoformat(timespec="seconds")  # same format as ahe_evo.now()
+    ex.write_text(json.dumps({"status": "killed", "finished": finished, "pid": pid, "start_iteration": 1,
+                              "killed_by": "rsi_kit MAX_RUN_SECONDS"}))
+    print(f"[ahe] wrote {ex} (loop pid {pid} was killed by the kit timeout)")
+    return True
+
+
+def ahe_stage_heldout_dir(run_out: Path, tb_dir: Path, heldout_ids: list[str], full_ids: list[str] | None = None) -> None:
+    """ahe_evo.py posteval uses run/tasks-heldout if it exists, else links all 30 split.json held-out ids
+    (ahe_evo.py:468-472). Pre-create it with the kit's held-out ids only when they differ from the full split
+    held-out list (ALIGNED_HELDOUT_TASKS smoke tests, R6b); a full run keeps upstream behaviour. A tasks-heldout dir
+    with other ids (an earlier setting) is moved to tasks-heldout.prev<N> and heldout/ to heldout.prev<N> (same N),
+    so posteval does not reuse done.json results of the old setting (R6a). Nothing is deleted."""
+    if full_ids is None:
+        full_ids = list(json.loads(DEFAULT_SPLIT_PATH.read_text())["heldout"])
+    hdir = run_out / "tasks-heldout"
+    if hdir.is_dir():
+        if sorted(p.name for p in hdir.iterdir()) == sorted(heldout_ids):
+            return
+        n = 1
+        while (run_out / f"tasks-heldout.prev{n}").exists() or (run_out / f"heldout.prev{n}").exists():
+            n += 1
+        hdir.rename(run_out / f"tasks-heldout.prev{n}")
+        if (run_out / "heldout").exists():
+            (run_out / "heldout").rename(run_out / f"heldout.prev{n}")
+        print(f"[ahe] held-out ids changed: moved tasks-heldout (and heldout/) aside as .prev{n}")
+    if sorted(heldout_ids) == sorted(full_ids):
+        return
+    hdir.mkdir(parents=True)
+    for tid in heldout_ids:
+        (hdir / tid).symlink_to(tb_dir / tid)
 
 
 MODULARRSI_ALL_SLOTS = ("agent_loop", "context_mgmt", "observation", "tools", "verification")
@@ -1310,6 +1790,228 @@ def modularrsi_slot_snap_dirs(cfg: dict[str, str], snap_dir: Path) -> list[tuple
     if len(slots) == 1:
         return [(slots[0], snap_dir)]
     return [(slot, snap_dir.parent / f"{snap_dir.name}__{slot}") for slot in slots]
+
+
+def modularrsi_merged_snap_dir(snap_dir: Path) -> Path:
+    """Snapshot dir of the merged per-round ModularRSI libraries (D2 held-out curve)."""
+    return snap_dir.parent / f"{snap_dir.name}__merged"
+
+
+_MRSI_SEED_ARCHIVE_CODE = """
+import dataclasses, json, sys
+from pathlib import Path
+from harbor.agents.terminus_2_modular.library import build_default_library
+from harbor.agents.terminus_2_modular import archive as A
+lib = build_default_library(modules_root=Path(sys.argv[1]))
+Path(sys.argv[2]).write_text(json.dumps([dataclasses.asdict(e) for e in A.seed_from_library(lib, born_gen='gen_0')], indent=1))
+"""
+
+_MRSI_SMOKE_CODE = """
+import json, sys
+from pathlib import Path
+out = {}
+try:
+    from harbor.agents.terminus_2_modular.library import build_default_library
+    from harbor.agents.terminus_2_modular.self_evo.smoke_tests import run_fast_smoke
+    rep = run_fast_smoke(Path(sys.argv[1]))
+    out = dict(passed=rep.passed, failures=[str(f) for f in rep.all_failures()],
+               implementations=sorted(f'{i.type}/{i.name}' for i in build_default_library(modules_root=Path(sys.argv[1])).list_infos()))
+except Exception as exc:
+    out = dict(passed=False, failures=[f'{type(exc).__name__}: {exc}'])
+Path(sys.argv[2]).write_text(json.dumps(out, indent=1))
+"""
+
+
+def solver_temperature(cfg: dict[str, str], key: str, solver_model: str) -> str | None:
+    """Solver temperature setting `key` (S3; MODULARRSI_SOLVER_TEMPERATURE, MH_SOLVER_TEMPERATURE). Claude 5 rejects
+    any temperature (HTTP 400). 'auto' (default) = 'unset' for a claude-* solver (provider prefix stripped), else None
+    (upstream value is kept); 'unset' = send none; a finite number = that value."""
+    raw = (cfg.get(key, "auto") or "auto").strip()
+    if raw.lower() == "auto":
+        return "unset" if strip_provider_prefix(solver_model).lower().startswith("claude-") else None
+    if raw.lower() == "unset":
+        return "unset"
+    try:
+        ok = math.isfinite(float(raw))
+    except ValueError:
+        ok = False
+    if not ok:  # nan / inf parse as floats but are no temperature
+        raise ValueError(f"{key} must be auto, unset or a finite number, got {raw!r}")
+    return raw
+
+
+def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str | None:
+    """MODULARRSI_SOLVER_TEMPERATURE. Upstream ModularRSI sends temperature 0.0 to the solver; the bundled
+    task_runner.py reads HARBOR_SOLVER_TEMPERATURE ('unset' = none). See solver_temperature."""
+    return solver_temperature(cfg, "MODULARRSI_SOLVER_TEMPERATURE", solver_model)
+
+
+def mh_solver_temperature_env(cfg: dict[str, str], solver_model: str, env: dict[str, str]) -> str | None:
+    """MH_SOLVER_TEMPERATURE. Upstream scripts/run_eval.sh always passes `--ak temperature=0.7` to harbor (baseline
+    and candidate agents; baseline_kira.py puts it into litellm.acompletion). The patched run_eval.sh passes
+    `--ak temperature=${RSI_KIT_MH_TEMPERATURE:-0.7}`: 'unset' -> 'null' (harbor parses --ak values as JSON, so the
+    agent gets temperature None and LiteLLM sends none), a number -> that value, None -> env not set (0.7)."""
+    t = solver_temperature(cfg, "MH_SOLVER_TEMPERATURE", solver_model)
+    if t is None:
+        env.pop("RSI_KIT_MH_TEMPERATURE", None)
+    else:
+        env["RSI_KIT_MH_TEMPERATURE"] = "null" if t == "unset" else t
+    return t
+
+
+def ahe_drop_sampling(cfg: dict[str, str], model: str, key: str = "AHE_DROP_SAMPLING") -> bool:
+    """AHE_DROP_SAMPLING: pass upstream `ahe_evo.py prepare --drop-sampling` (removes temperature and top_p from the
+    solver's code_agent.yaml; upstream sends temperature 0.7, top_p 0.95). 'auto' (default) = on for a claude-*
+    solver (Claude 5 rejects any temperature), else off; '1' / '0' force it.
+    AHE_EVOLVE_DROP_SAMPLING (key=..., model = proposer) uses the same rule for the proposer side
+    (ahe_apply_proposer_sampling)."""
+    raw = (cfg.get(key, "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return strip_provider_prefix(model).lower().startswith("claude-")
+    if raw in ("1", "0"):
+        return raw == "1"
+    raise ValueError(f"{key} must be auto, 1 or 0, got {raw!r}")
+
+
+AHE_PROPOSER_SAMPLING_CODE = """
+import importlib.util, sys, yaml
+from pathlib import Path
+run_cfg, adb_src_cfg, drop = Path(sys.argv[1]), sys.argv[2], sys.argv[3] == "1"
+if drop and run_cfg.is_file():
+    c = yaml.safe_load(run_cfg.read_text())
+    for key in ("evolve_agent", "explore_agent_patch"):
+        c.setdefault(key, {}).setdefault("llm_config", {})["temperature"] = None
+    run_cfg.write_text(yaml.safe_dump(c, sort_keys=False))
+    print("[ahe] proposer: temperature null in config.yaml evolve_agent / explore_agent_patch (AHE_EVOLVE_DROP_SAMPLING)")
+if adb_src_cfg:
+    spec = importlib.util.find_spec("agent_debugger_core")
+    dst = Path(list(spec.submodule_search_locations)[0]) / "runtime" / "agent_config.yaml"
+    y = yaml.safe_load(Path(adb_src_cfg).read_text())
+    if drop:
+        for k in ("temperature", "top_p"):
+            y.get("llm_config", {}).pop(k, None)
+    dst.write_text(yaml.safe_dump(y, sort_keys=False, allow_unicode=True))
+    print(f"[ahe] ADB agent_config.yaml temperature: {y.get('llm_config', {}).get('temperature')}")
+"""
+
+
+def ahe_apply_proposer_sampling(py: str, run_cfg: Path, adb_src: Path, drop: bool) -> None:
+    """Claude 5 rejects any temperature. The AHE proposer side sends one from: evolve_agent.yaml (0.7; the run's
+    config.yaml patches it through evolve_agent.llm_config), the explore agent (disabled; explore_agent_patch), the
+    ADB debugger agent (runtime/agent_config.yaml, 0.4; pip-installed non-editable) and nexau context compaction
+    (copies the agent's temperature, llm_config_utils.py:77). With drop: config.yaml sets temperature null in both
+    patches (AHE deep_merge keeps the null; nexau omits a None temperature, llm_config.py:183), and the installed
+    ADB agent_config.yaml is rewritten from the staged adb_src copy without temperature / top_p. Without drop the
+    installed ADB config is rewritten from adb_src unchanged, so a later non-Claude run gets 0.4 back.
+    The installed ADB config is shared by every AHE run in this work dir (runs are sequential)."""
+    adb_cfg = adb_src / "agent_debugger_core" / "runtime" / "agent_config.yaml"
+    run_cmd([py, "-c", AHE_PROPOSER_SAMPLING_CODE, str(run_cfg), str(adb_cfg) if adb_cfg.is_file() else "",
+             "1" if drop else "0"])
+
+
+def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any], spec: ModelSpec, iters: int,
+                           slot_roots: dict[str, Path], watch_roots: dict[str, Path], py: str, env: dict[str, str]) -> Path:
+    """D2: held-out (30 tasks x HELDOUT_TRIALS) of the merged per-round ModularRSI library, r = 0..iters (+ final).
+
+    Libraries are built by bin/modularrsi_rounds.py build_rounds; a round identical to the previous one reuses its
+    result. Job names carry the library hash, so a re-run reuses finished jobs of identical libraries.
+    Returns the held-out root (input of the 'modularrsi' collector: rounds_manifest.json).
+    """
+    import modularrsi_rounds as mrr  # bin/ is on sys.path (runner.py runs from bin/)
+
+    mr = Path(py).parent.parent.parent
+    out_root = wr / "modularrsi_heldout" / f"{spec.slug}_tb21_m{views['m_train']}_{iters}r"
+    out_root.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    count_untriggered = cfg.get("MODULARRSI_COUNT_UNTRIGGERED", "0").strip() == "1"
+    archive_mode = cfg.get("MODULARRSI_HELDOUT_ARCHIVE", "promotion").strip() or "promotion"
+    if archive_mode not in ("promotion", "reflection"):
+        raise ValueError(f"MODULARRSI_HELDOUT_ARCHIVE must be promotion or reflection, got {archive_mode!r}")
+
+    def seed_archive_fn(modules: Path) -> list[dict[str, Any]]:
+        fp = out_root / f"seed_archive_{stamp}.json"
+        run_cmd([py, "-c", _MRSI_SEED_ARCHIVE_CODE, str(modules), str(fp)], cwd=mr, env=env)
+        return json.loads(fp.read_text())
+
+    rounds = mrr.build_rounds(slot_roots, dict(watch_roots), out_root / f"libs_{stamp}", iters, seed_archive_fn,
+                              count_untriggered=count_untriggered, archive_mode=archive_mode, collect_errors=True)
+    k_h = views["k_heldout"]
+    expected = views["n_heldout"] * k_h
+    conc = int(cfg.get("CONCURRENCY", "6"))
+    jobs_dir = out_root / "jobs"
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    ho_env = env.copy()
+    ho_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    ho_env.setdefault("HARBOR_MODEL_INFO", mrr.EVALUATE_SH_MODEL_INFO)
+    ho_env["PATH"] = f"{Path(py).parent}{os.pathsep}{ho_env.get('PATH', '')}"
+    solver_temp = modularrsi_solver_temperature(cfg, spec.proposer_model)
+    fp = out_root / "rounds_manifest.json"
+    if fp.is_file():
+        fp.rename(out_root / f"rounds_manifest.prev_{stamp}.json")
+
+    def write_manifest() -> None:
+        # Written after every round: a crash or timeout later keeps the rounds finished so far.
+        fp.write_text(json.dumps({
+            "n_rounds": iters, "k_heldout": k_h, "n_heldout_tasks": views["n_heldout"],
+            "count_untriggered": count_untriggered, "archive_mode": archive_mode,
+            "slots": {s: str(r) for s, r in slot_roots.items()}, "watch": {s: str(r) for s, r in watch_roots.items()},
+            "rounds": rounds,
+        }, indent=1) + "\n")
+
+    write_manifest()
+    by_label: dict[str, dict[str, Any]] = {}
+    n_run = 0
+    for man in rounds:
+        lib = Path(man["lib_dir"])
+        if man.get("error"):  # merge failed in build_rounds; nothing to evaluate
+            by_label[man["label"]] = man
+            write_manifest()
+            continue
+        if man["reused_from"]:
+            src = by_label[man["reused_from"]]
+            man.update({k: src.get(k) for k in ("score_test", "heldout_job", "heldout_n_trials", "heldout_n_no_reward",
+                                                "heldout_n_missing", "heldout_tokens", "heldout_error")})
+            by_label[man["label"]] = man
+            write_manifest()
+            continue
+        base = f"{man['label']}_{man['sha256'][:12]}"
+        jname, sc, round_err = base, None, None
+        try:
+            smoke_fp = lib / "SMOKE.json"
+            run_cmd([py, "-c", _MRSI_SMOKE_CODE, str(lib / "gen_0" / "modules"), str(smoke_fp)], cwd=mr, env=env, check=False)
+            man["smoke"] = json.loads(smoke_fp.read_text()) if smoke_fp.is_file() else None
+            for n_try in range(1, 100):
+                jname = base if n_try == 1 else f"{base}_try{n_try}"
+                if not (jobs_dir / jname).exists():
+                    break
+                sc = score_harbor_trials(jobs_dir / jname, views["heldout_ids"], k_h)
+                if sc and sc["n_trials"] >= expected:
+                    print(f"[modularrsi] held-out {man['label']}: reuse finished job {jobs_dir / jname}")
+                    break
+                sc = None
+            if sc is None:
+                cmd = mrr.harbor_heldout_cmd(py, views["heldout_tasks_dir"], env["MODEL"], env["API_BASE"], conc, k_h,
+                                             jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"],
+                                             temperature=solver_temp if solver_temp is not None else "0")
+                n_run += 1
+                try:
+                    run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
+                finally:
+                    sc = score_harbor_trials(jobs_dir / jname, views["heldout_ids"], k_h)  # trials finished before a timeout still count
+        except Exception as err:
+            round_err = f"{type(err).__name__}: {err}"
+            print(f"[modularrsi][error] held-out {man['label']}: {round_err}")
+        if sc is None and round_err is None:
+            round_err = "no trial results"  # R3c: score stays None, the reason is visible
+        man.update({"score_test": sc["avg_pass_rate"] if sc else None, "heldout_job": str(jobs_dir / jname),
+                    "heldout_n_trials": sc["n_trials"] if sc else 0, "heldout_n_no_reward": sc["n_no_reward"] if sc else None,
+                    "heldout_n_missing": sc.get("n_missing") if sc else None, "heldout_tokens": sc["tokens"] if sc else None, "heldout_error": round_err})
+        (lib / "MANIFEST.json").write_text(json.dumps(man, indent=1))
+        by_label[man["label"]] = man
+        write_manifest()
+    print(f"[modularrsi] held-out: {len(rounds)} round point(s), {n_run} harbor job(s) run, "
+          f"{sum(1 for m in rounds if m['reused_from'])} reused (identical to the previous round) -> {fp}")
+    return out_root
 
 
 def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) -> Path:
@@ -1334,8 +2036,29 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     max_tasks = m_train
     epochs = max(1, math.ceil(iters * reflect_every / max(max_tasks, 1)))
 
+    env = base_api_env(cfg)
+    env["PYTHON_BIN"] = py
+    env["MODEL"] = f"openai/{spec.proposer_model}"
+    env["API_BASE"] = p_base.rstrip("/")
+    env["HARBOR_EVO_API_KEY"] = p_key
+    env["OPENAI_API_KEY"] = p_key
+    env["ENVIRONMENT"] = "docker"
+    solver_temp = modularrsi_solver_temperature(cfg, spec.proposer_model)
+    if solver_temp is not None:
+        env["HARBOR_SOLVER_TEMPERATURE"] = solver_temp
+        print(f"[modularrsi] solver temperature: {solver_temp} (MODULARRSI_SOLVER_TEMPERATURE)")
+    else:
+        env.pop("HARBOR_SOLVER_TEMPERATURE", None)
+
+    slot_roots: dict[str, Path] = {}
+    watch_roots: dict[str, Path] = {}
     last_snap: Path | None = None
+    slot_errors: list[tuple[str, Exception]] = []
     for locked_mod, slot_snap_dir in slot_dirs:
+        run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
+        arch_root = wr / "modularrsi_out" / run_name
+        slot_roots[locked_mod] = arch_root
+        watch_roots[locked_mod] = wr / "modularrsi_watch" / run_name
         if skip_done and (slot_snap_dir / "rounds.json").exists():
             print(f"[skip] modularrsi slot {locked_mod} already has snapshot at {slot_snap_dir / 'rounds.json'}")
             last_snap = slot_snap_dir / "rounds.json"
@@ -1345,41 +2068,94 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
             f"[modularrsi] TB2.1 paper setup ({locked_mod}): {max_tasks} tasks x {epochs} epochs x {attempts} attempts = "
             f"{total_trials} Docker trials (reflect_every={reflect_every}, ~{max_tasks * epochs // reflect_every} reflections)"
         )
-        run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
-        arch_root = wr / "modularrsi_out" / run_name
         arch_root.mkdir(parents=True, exist_ok=True)
 
-        env = base_api_env(cfg)
-        env["PYTHON_BIN"] = py
-        env["MODEL"] = f"openai/{spec.proposer_model}"
-        env["API_BASE"] = p_base.rstrip("/")
-        env["HARBOR_EVO_API_KEY"] = p_key
-        env["OPENAI_API_KEY"] = p_key
-        env["ENVIRONMENT"] = "docker"
-        env["SUPPORT_DATASET_DIR"] = str(views["modularrsi_support_dir"])
-        env["SUPPORT_SPLIT"] = "train"
-        env["SANITY_SOURCE"] = "batch"
-        env["HARBOR_SANITY_SOURCE"] = "batch"
-        env["HARBOR_SANITY_TASK_ROOT"] = str(views["modularrsi_support_dir"] / "tasks")
-        env["HARBOR_SANITY_N"] = "2"
-        env["LOCKED_MODULE"] = locked_mod
-        env["PROFILE"] = "train"
-        env["REFLECT_EVERY"] = str(reflect_every)
-        env["TASK_CONCURRENCY"] = str(conc)
-        env["EPOCHS"] = str(epochs)
-        env["MAX_TASKS"] = str(max_tasks)
-        env["ATTEMPTS"] = str(attempts)
-        env["MAX_LANES"] = "2"
-        env["RUN_ID"] = run_name
-        env["ARCHIVE_ROOT"] = str(arch_root)
+        s_env = env.copy()
+        s_env["SUPPORT_DATASET_DIR"] = str(views["modularrsi_support_dir"])
+        s_env["SUPPORT_SPLIT"] = "train"
+        s_env["SANITY_SOURCE"] = "batch"
+        s_env["HARBOR_SANITY_SOURCE"] = "batch"
+        s_env["HARBOR_SANITY_TASK_ROOT"] = str(views["modularrsi_support_dir"] / "tasks")
+        s_env["HARBOR_SANITY_N"] = "2"
+        s_env["LOCKED_MODULE"] = locked_mod
+        s_env["PROFILE"] = "train"
+        s_env["REFLECT_EVERY"] = str(reflect_every)
+        s_env["TASK_CONCURRENCY"] = str(conc)
+        s_env["EPOCHS"] = str(epochs)
+        s_env["MAX_TASKS"] = str(max_tasks)
+        s_env["ATTEMPTS"] = str(attempts)
+        s_env["MAX_LANES"] = "2"
+        s_env["RUN_ID"] = run_name
+        s_env["ARCHIVE_ROOT"] = str(arch_root)
 
+        # Sidecar: copy archive.json at every new reflection record (statuses change in place, no upstream history)
+        watch_roots[locked_mod].mkdir(parents=True, exist_ok=True)
+        with (watch_roots[locked_mod] / "watch.log").open("a") as wlog:
+            watcher = subprocess.Popen(
+                [sys.executable, str(BIN_DIR / "modularrsi_rounds.py"), "watch", "--archive", str(arch_root),
+                 "--out", str(watch_roots[locked_mod]), "--poll", cfg.get("MODULARRSI_WATCH_POLL", "30")],
+                stdout=wlog, stderr=subprocess.STDOUT, start_new_session=True,
+            )
+        slot_err: Exception | None = None
         try:
-            run_cmd(["bash", "scripts/evolve.sh"], cwd=mr, env=env, timeout=max_run_seconds(cfg))
+            run_cmd(["bash", "scripts/evolve.sh"], cwd=mr, env=s_env, timeout=max_run_seconds(cfg))
         except Exception as err:
-            _try_collect_partial("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model, spec.proposer_model, err)
+            slot_err = err
+        finally:
+            _stop_pid(watcher)  # its SIGTERM handler takes a last snapshot pass before exiting
+        if slot_err is not None:
+            # R8: keep going with the other slots; the held-out step below uses what this slot left on disk
+            print(f"[modularrsi][error] slot {locked_mod}: {slot_err}; continuing with the remaining slots")
+            slot_errors.append((locked_mod, slot_err))
+            last_snap = _collect_partial_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model,
+                                                  spec.proposer_model) or last_snap
+            continue
         last_snap = _collect_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
+    slot_msg = "; ".join(f"slot {s_}: {e}" for s_, e in slot_errors)
+    slot_timed_out = any("timed out" in str(e).lower() for _, e in slot_errors)
+    if cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1":
+        merged_snap = modularrsi_merged_snap_dir(snap_dir)
+        # A failed slot contributes the gens it promoted and its timeline as far as progress.json goes; a slot that
+        # left no gen_0 has nothing to merge.
+        ho_slots = {s_: r for s_, r in slot_roots.items() if (r / "gen_0" / "modules").is_dir()}
+        if len(ho_slots) < len(slot_roots):
+            print(f"[modularrsi][note] held-out leaves out slot(s) without gen_0/modules: {sorted(set(slot_roots) - set(ho_slots))}")
+        # The slot snapshots above already exist: a held-out failure ends as partial_error (cost still counted from
+        # them), never as a failed run without snapshot.
+        try:
+            if not ho_slots:
+                raise RuntimeError("no slot has gen_0/modules")
+            ho_root = run_modularrsi_heldout(cfg, wr, views, spec, iters, ho_slots, {s_: watch_roots[s_] for s_ in ho_slots}, py, env)
+        except Exception as err:
+            raise PartialRunError("; ".join(x for x in (slot_msg, f"modularrsi held-out failed: {err}") if x), snapshot_path=last_snap,
+                                  timed_out=slot_timed_out or "timed out" in str(err).lower()) from err
+        merged_fp = _collect_snapshot("modularrsi", ho_root, f"{spec.slug}_merged_tb21_m{m_train}_{iters}r", merged_snap,
+                                      proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
+        bad = [(m["label"], m.get("error") or m.get("heldout_error")) for m in
+               json.loads((ho_root / "rounds_manifest.json").read_text()).get("rounds", []) if m.get("error") or m.get("heldout_error")]
+        if slot_errors or bad:
+            msg = "; ".join(x for x in (slot_msg, f"modularrsi held-out: {len(bad)} round(s) with errors: {bad[:3]}" if bad else "") if x)
+            raise PartialRunError(msg, snapshot_path=merged_fp,
+                                  timed_out=slot_timed_out or any("timed out" in str(e).lower() for _, e in bad))
+        last_snap = merged_fp
+    elif slot_errors:
+        raise PartialRunError(slot_msg, snapshot_path=last_snap, timed_out=slot_timed_out)
     assert last_snap is not None
     return last_snap
+
+
+def _stop_pid(proc: subprocess.Popen[Any]) -> None:
+    """Stop a process this kit started, by its PID only (SIGTERM, then SIGKILL after 60 s)."""
+    if proc.poll() is not None:
+        return
+    try:
+        os.kill(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=60)
+    except subprocess.TimeoutExpired:
+        os.kill(proc.pid, signal.SIGKILL)
+        proc.wait(timeout=10)
+    except ProcessLookupError:
+        pass
 
 
 def logged_cost_usd(snap_files: list[Path]) -> tuple[float | None, list[str]]:
@@ -1407,7 +2183,7 @@ RUNNERS = {
 }
 
 
-def build_combined_report(cfg: dict[str, str], print_qr: bool = False) -> int:
+def build_combined_report(cfg: dict[str, str]) -> int:
     wr = work_root(cfg)
     snap_files = sorted(wr.glob("snapshots/*/rounds.json"))
     if not snap_files:
@@ -1418,14 +2194,12 @@ def build_combined_report(cfg: dict[str, str], print_qr: bool = False) -> int:
         *[str(p) for p in snap_files],
         "--out-dir", str(wr / "report"),
     ]
-    if print_qr:
-        cmd.append("--print-qr")
     return run_cmd(cmd)
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Mai RSI Bloat Kit runner (4 core Agent-Harness RSI frameworks x multi-model sweep)")
-    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "qr"])
+    ap.add_argument("action", choices=["list", "check", "download", "run", "report"])
     ap.add_argument("frameworks", nargs="*", help=f"Optional framework subset: {', '.join(ALL_FRAMEWORKS)}")
     ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
@@ -1468,7 +2242,7 @@ def main() -> int:
             f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
         )
         if "modularrsi" in targets:
-            m_tasks = int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
+            m_tasks = len(aligned_train_pick(cfg)) or int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
             k_att = int(cfg.get("TRIALS_PER_TASK", "2") or "2")
             ref_ev = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
             ep = max(1, math.ceil(iters * ref_ev / max(m_tasks, 1)))
@@ -1488,10 +2262,13 @@ def main() -> int:
                 eff_prop, eff_solv, eff_slug = effective_pair_for(fw, spec, cfg)
                 pair_id = f"{fw}__{eff_slug}"
                 snap_dir = wr / "snapshots" / pair_id
-                # ModularRSI with several slots writes one snapshot dir per slot (snapshots/<pair_id>__<slot>/)
+                # ModularRSI with several slots writes one snapshot dir per slot (snapshots/<pair_id>__<slot>/),
+                # plus snapshots/<pair_id>__merged/ for the per-round held-out curve of the merged library (D2)
                 snap_fps = [d / "rounds.json" for _, d in modularrsi_slot_snap_dirs(cfg, snap_dir)] if fw == "modularrsi" else [snap_dir / "rounds.json"]
-                if args.skip_done and all(fp.exists() for fp in snap_fps):
-                    print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in snap_fps)}")
+                done_fps = snap_fps + ([modularrsi_merged_snap_dir(snap_dir) / "rounds.json"]
+                                       if fw == "modularrsi" and cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1" else [])
+                if args.skip_done and all(fp.exists() for fp in done_fps):
+                    print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in done_fps)}")
                     continue
                 if max_cost > 0 and cumulative_cost_usd >= max_cost:
                     print(
@@ -1550,12 +2327,10 @@ def main() -> int:
         for pid, st in status.items():
             c_s = f" | ${st['logged_cost_usd']:.2f}" if isinstance(st.get("logged_cost_usd"), (int, float)) else ""
             print(f"  {pid:42s}: {st['status']:6s} ({st.get('elapsed_s', 0)}s{c_s})" + (f" -> {st.get('error', '')[:70]}" if st['status'] != 'ok' else ""))
-        return build_combined_report(cfg, print_qr=False)
+        return build_combined_report(cfg)
 
     if args.action == "report":
-        return build_combined_report(cfg, print_qr=False)
-    if args.action == "qr":
-        return build_combined_report(cfg, print_qr=True)
+        return build_combined_report(cfg)
     return 0
 
 

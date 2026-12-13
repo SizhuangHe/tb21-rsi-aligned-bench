@@ -1,76 +1,60 @@
 #!/usr/bin/env python3
-"""Render phone-camera-friendly reports (SCORECARD.txt + PHOTO_SUMMARY.html + RSIB1 QR cards).
+"""Render phone-camera-friendly reports (SCORECARD.txt + rounds.csv + PHOTO_SUMMARY.html).
 
-Zero external dependencies: pure Python stdlib + qr_pure.py.
+Zero external dependencies: pure Python stdlib.
 Designed specifically for collaborators who can only send phone photos of their screen.
 """
 from __future__ import annotations
 
 import argparse
-import base64
+import csv
 import html
+import io
 import json
-import sys
-import zlib
 from pathlib import Path
 from typing import Any
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(SCRIPT_DIR))
-import qr_pure  # noqa: E402
+CSV_COLUMNS = [
+    "round", "loc_total", "active_bundle_loc", "added", "removed", "edited",
+    "tools", "skills", "hooks_or_mw", "prompt_chars", "non_code_loc", "test_loc",
+    "unimported_py_loc", "branch_count", "tokens", "cost_usd",
+    "score_train", "score_val", "score_test",
+    "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd",
+]
+CSV_HEADER = ["framework", "run_name", *CSV_COLUMNS]
 
-QR_PREFIX = "RSIB1"
-MAX_CHUNK_B64 = 520  # Fits comfortably in QR version <= 18 for crisp phone camera photos
+
+def _csv_row(run: dict[str, Any], r: dict[str, Any]) -> list[Any]:
+    act = r.get("active_bundle_loc")
+    vals = [
+        r.get("round", 0),
+        r.get("loc_total"),
+        act if act is not None else r.get("loc_total"),
+        r.get("added", 0),
+        r.get("removed", 0),
+        r.get("edited", 0),
+    ] + [r.get(k) for k in CSV_COLUMNS[6:]]
+    return [run.get("framework"), run.get("run_name"), *vals]
 
 
-def pack_qr_chunks(payload: dict[str, Any]) -> list[str]:
-    """Compress payload JSON into self-checking RSIB1 QR chunks (preserving None/null for unmeasured metrics)."""
-    compact = {"v": 1, "runs": []}
-    for run in payload.get("runs", []):
-        c_rounds = []
+def build_rounds_csv(runs: list[dict[str, Any]]) -> tuple[str, int]:
+    """Return (CSV text, number of data rows). None becomes an empty cell."""
+    buf = io.StringIO(newline="")
+    w = csv.writer(buf)
+    w.writerow(CSV_HEADER)
+    n = 0
+    for run in runs:
         for r in run.get("rounds", []):
-            c_rounds.append([
-                r.get("round", 0),
-                r.get("loc_total"),
-                r.get("active_bundle_loc") if r.get("active_bundle_loc") is not None else r.get("loc_total"),
-                r.get("added", 0),
-                r.get("removed", 0),
-                r.get("edited", 0),
-                r.get("tools"),
-                r.get("skills"),
-                r.get("hooks_or_mw"),
-                r.get("prompt_chars"),
-                r.get("non_code_loc"),
-                r.get("test_loc"),
-                r.get("unimported_py_loc"),
-                r.get("branch_count"),
-                r.get("tokens"),
-                r.get("cost_usd"),
-                r.get("score_train"),
-                r.get("score_val"),
-                r.get("score_test"),
-            ])
-        compact["runs"].append({
-            "fw": run.get("framework"),
-            "name": run.get("run_name"),
-            "sum": run.get("summary", {}),
-            "cols": ["r", "loc", "act", "add", "rem", "edt", "tool", "skil", "hook", "prmp", "nc", "tst", "unimp", "br", "tok", "usd", "tr", "va", "te"],
-            "rows": c_rounds,
-        })
-    raw = json.dumps(compact, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
-    comp = zlib.compress(raw, level=9)
-    crc = f"{zlib.crc32(comp) & 0xFFFFFFFF:08x}"
-    b64 = base64.urlsafe_b64encode(comp).decode("ascii")
-    parts = [b64[i:i + MAX_CHUNK_B64] for i in range(0, len(b64), MAX_CHUNK_B64)] or [""]
-    total = len(parts)
-    return [f"{QR_PREFIX}|{crc}|{i}/{total}|{part}" for i, part in enumerate(parts, 1)]
+            w.writerow(_csv_row(run, r))
+            n += 1
+    return buf.getvalue(), n
 
 
 def fmt_score(r: dict[str, Any]) -> str:
     for tag, k in (("te:", "score_test"), ("va:", "score_val"), ("tr:", "score_train")):
         v = r.get(k)
         if isinstance(v, (int, float)):
-            return f"{v:.1f}" if v > 1.0 else f"{v * 100:.1f}%"
+            return tag + (f"{v:.1f}" if v > 1.0 else f"{v * 100:.1f}%")
     return "-"
 
 
@@ -102,6 +86,9 @@ def render_scorecard_txt(runs: list[dict[str, Any]]) -> str:
             f"{nm:28s} {s.get('n_rounds', 0):4d} {loc_s:>11s} {amult:4.1f}x {ad_s:>11s} {tl_s:>5s} {sk_s:>5s}"
         )
 
+    blocks.append("")
+    blocks.append("Score: te = held-out, va = search, tr = train (first one present)")
+
     # Per-framework round-by-round compact table (sample <= 15 rows so 1 screen fits cleanly)
     for run in runs:
         s = run.get("summary", {})
@@ -119,24 +106,26 @@ def render_scorecard_txt(runs: list[dict[str, Any]]) -> str:
             f"A/D:{s.get('add_del_ratio', 0)}x | UnimpPy:{unimp_s} | "
             f"Br:{br_s}{lib_note}{sa_note}{cost_note}"
         )
-        blocks.append(f"{'R':>3s} {'LOC':>6s} {'+Add':>5s} {'-Del':>5s} {'~Edt':>5s} {'Net':>6s} {'Tool':>4s} {'Skil':>4s} {'PrmpK':>6s} {'Score':>7s}  Bar")
+        blocks.append(f"{'R':>3s} {'LOC':>6s} {'+Add':>5s} {'-Del':>5s} {'~Edt':>5s} {'Net':>6s} {'Tool':>4s} {'Skil':>4s} {'PrmpK':>6s} {'Score':>9s}  Bar")
         max_loc = max(((r.get("active_bundle_loc") or r.get("loc_total") or 1) for r in rds), default=1) or 1
+
+        def _n(v: Any, w: int, sign: bool = False) -> str:  # None (no harness / not measured) -> N/A, never 0
+            return (f"{int(v):+{w}d}" if sign else f"{int(v):{w}d}") if isinstance(v, (int, float)) else f"{'N/A':>{w}s}"
         if len(rds) <= 15:
             shown = rds
         else:
             idxs = sorted(set([0, 1, 2, len(rds) - 1] + [round(i * (len(rds) - 1) / 12) for i in range(13)]))
             shown = [rds[i] for i in idxs]
         for r in shown:
-            loc = r.get("active_bundle_loc") if r.get("active_bundle_loc") is not None else (r.get("loc_total") or 0)
-            bar_n = max(1, round(12 * loc / max_loc))
-            bar = "#" * bar_n
+            loc = r.get("active_bundle_loc") if r.get("active_bundle_loc") is not None else r.get("loc_total")
+            bar = "#" * max(1, round(12 * loc / max_loc)) if isinstance(loc, (int, float)) else ""
             pk = f"{r['prompt_chars'] / 1000.0:5.1f}k" if isinstance(r.get("prompt_chars"), (int, float)) else "   N/A"
             tl = f"{int(r['tools']):4d}" if isinstance(r.get("tools"), (int, float)) else " N/A"
             sk = f"{int(r['skills']):4d}" if isinstance(r.get("skills"), (int, float)) else " N/A"
             blocks.append(
-                f"{r.get('round', 0):3d} {loc:6d} {r.get('added', 0):5d} {r.get('removed', 0):5d} "
-                f"{r.get('edited', 0):5d} {r.get('net_delta', 0):+6d} {tl} "
-                f"{sk} {pk} {fmt_score(r):>7s}  {bar}"
+                f"{r.get('round', 0):3d} {_n(loc, 6)} {_n(r.get('added', 0), 5)} {_n(r.get('removed', 0), 5)} "
+                f"{_n(r.get('edited', 0), 5)} {_n(r.get('net_delta', 0), 6, sign=True)} {tl} "
+                f"{sk} {pk} {fmt_score(r):>9s}  {bar}"
             )
     blocks.append("=" * 78)
     return "\n".join(blocks) + "\n"
@@ -160,11 +149,15 @@ def render_inline_svg_chart(runs: list[dict[str, Any]], title: str = "Active Har
         rds = run.get("rounds", [])
         if not rds:
             continue
-        def _val(r: dict[str, Any]) -> float:
+        def _val(r: dict[str, Any]) -> float | None:
             v = r.get("active_bundle_loc")
-            return float(v if isinstance(v, (int, float)) else (r.get("loc_total") or 0))
-        b_loc = max(_val(rds[0]), 1.0)
-        pts = [(r.get("round", 0), _val(r) / b_loc) for r in rds]
+            v = v if isinstance(v, (int, float)) else r.get("loc_total")
+            return float(v) if isinstance(v, (int, float)) else None
+        # rows without a harness (size None) are left out of the curve, not drawn as 0, and are not the baseline
+        b_loc = max(next((v for r in rds if (v := _val(r)) is not None), 0.0), 1.0)
+        pts = [(r.get("round", 0), v / b_loc) for r in rds if (v := _val(r)) is not None]
+        if not pts:
+            continue
         max_x = max(max_x, max(p[0] for p in pts))
         max_y = max(max_y, max(p[1] for p in pts) * 1.08)
         series.append((f"{run.get('framework')}/{run.get('run_name')}"[:28], pts))
@@ -211,7 +204,7 @@ def render_inline_svg_chart(runs: list[dict[str, Any]], title: str = "Active Har
     return "\n".join(elems)
 
 
-def render_photo_html(runs: list[dict[str, Any]], scorecard_txt: str, chunks: list[str]) -> str:
+def render_photo_html(runs: list[dict[str, Any]], scorecard_txt: str, csv_text: str, n_rows: int) -> str:
     by_fw: dict[str, list[dict[str, Any]]] = {}
     for r in runs:
         by_fw.setdefault(str(r.get("framework", "other")), []).append(r)
@@ -226,16 +219,6 @@ def render_photo_html(runs: list[dict[str, Any]], scorecard_txt: str, chunks: li
         if len(rs) > 1:
             charts_html.append(render_inline_svg_chart(rs, title=f"{fw} — Multi-Model Bloat Comparison (x Baseline LOC)"))
     svg_chart = "\n".join(charts_html)
-    qr_cards = []
-    for i, ch in enumerate(chunks, 1):
-        qr_svg = qr_pure.QRCode(ch).to_svg(scale=5, quiet=4)
-        qr_cards.append(
-            f'<div class="qr-card">'
-            f'<div class="qr-head">PHOTO {i} OF {len(chunks)} &nbsp;·&nbsp; Scan / Photograph Squarely</div>'
-            f'<div class="qr-box">{qr_svg}</div>'
-            f'<div class="qr-meta">{html.escape(ch[:32])}... ({len(ch)} chars)</div>'
-            f'</div>'
-        )
     return f"""<!doctype html>
 <html lang="en">
 <head>
@@ -246,36 +229,29 @@ def render_photo_html(runs: list[dict[str, Any]], scorecard_txt: str, chunks: li
   h1 {{ font-size:20px; margin:0 0 8px 0; }}
   .hint {{ background:#f5f5f5; border-left:4px solid #111; padding:10px 14px; margin:12px 0 18px 0; font-size:13px; }}
   pre.card {{ background:#fafafa; border:1px solid #bbb; padding:14px; font-size:13px; line-height:1.35; overflow-x:auto; }}
-  .qr-grid {{ display:flex; flex-wrap:wrap; gap:24px; margin-top:20px; }}
-  .qr-card {{ border:2px solid #111; padding:16px; background:#fff; page-break-inside:avoid; text-align:center; }}
-  .qr-head {{ font-weight:bold; font-size:16px; margin-bottom:10px; }}
-  .qr-meta {{ font-size:11px; color:#555; margin-top:8px; }}
+  pre.csv {{ background:#fff; border:1px solid #bbb; padding:14px; font-family:Menlo, monospace; font-size:12px; line-height:1.4; white-space:pre; overflow:visible; display:inline-block; }}
 </style>
 </head>
 <body>
   <h1>RSI Harness Bloat Experiment — Photo Transfer Summary</h1>
   <div class="hint">
     <b>How to send results back by phone:</b>
-    1) Take 1 clear photo of the chart &amp; scorecard below;
-    2) Scroll down and photograph each <b>PHOTO N OF M</b> QR card cleanly (1 photo per card).
-    Sizhuang runs <code>python3 bin/decode_qr.py photo*.jpg</code> to recover the exact lossless JSON/CSV.
+    1) Photograph the chart and the scorecard once.
+    2) Zoom out (Cmd or Ctrl and minus) until the widest CSV line fits on the screen, then photograph the CSV section from top to bottom. Every line must appear complete in at least one photo. Overlapping photos are fine.
   </div>
   <div>{svg_chart}</div>
   <pre class="card">{html.escape(scorecard_txt)}</pre>
-  <h2>Lossless Data Transfer QR Cards ({len(chunks)} total)</h2>
-  <div class="qr-grid">
-    {"".join(qr_cards)}
-  </div>
+  <h2>rounds.csv ({n_rows} rows)</h2>
+  <pre class="csv">{html.escape(csv_text)}</pre>
 </body>
 </html>
 """
 
 
 def main() -> int:
-    ap = argparse.ArgumentParser(description="Render phone-photo-friendly report and QR cards from rounds.json files.")
+    ap = argparse.ArgumentParser(description="Render phone-photo-friendly report from rounds.json files.")
     ap.add_argument("inputs", nargs="+", help="One or more rounds.json files")
-    ap.add_argument("--out-dir", required=True, help="Directory to write SCORECARD.txt, PHOTO_SUMMARY.html, qr_chunks.txt")
-    ap.add_argument("--print-qr", action="store_true", help="Also print terminal QR cards")
+    ap.add_argument("--out-dir", required=True, help="Directory to write SCORECARD.txt, rounds.csv, PHOTO_SUMMARY.html")
     args = ap.parse_args()
 
     runs = [json.loads(Path(p).read_text()) for p in args.inputs]
@@ -284,22 +260,18 @@ def main() -> int:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     scorecard = render_scorecard_txt(runs)
-    chunks = pack_qr_chunks(payload)
-    photo_html = render_photo_html(runs, scorecard, chunks)
+    csv_text, n_rows = build_rounds_csv(runs)
+    photo_html = render_photo_html(runs, scorecard, csv_text, n_rows)
 
     (out_dir / "SCORECARD.txt").write_text(scorecard)
     (out_dir / "PHOTO_SUMMARY.html").write_text(photo_html)
-    (out_dir / "qr_chunks.txt").write_text("\n".join(chunks) + "\n")
+    (out_dir / "rounds.csv").write_text(csv_text, newline="")
     (out_dir / "combined_rounds.json").write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n")
 
     print(scorecard)
     print(f"[report] Saved: {out_dir / 'SCORECARD.txt'}")
-    print(f"[report] Open in browser for photos: {out_dir / 'PHOTO_SUMMARY.html'} ({len(chunks)} QR cards)")
-
-    if args.print_qr:
-        for i, ch in enumerate(chunks, 1):
-            print(f"\n=== PHOTO {i} OF {len(chunks)} ===")
-            print(qr_pure.QRCode(ch).to_terminal(quiet=2, ansi=True))
+    print(f"[report] Saved: {out_dir / 'rounds.csv'} ({n_rows} rows)")
+    print(f"[report] Open in browser for photos: {out_dir / 'PHOTO_SUMMARY.html'}")
     return 0
 
 

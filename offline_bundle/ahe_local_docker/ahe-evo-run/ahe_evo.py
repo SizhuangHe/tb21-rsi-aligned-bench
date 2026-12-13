@@ -75,7 +75,11 @@ def build_config(a) -> dict:
     deviations listed in RUNBOOK.md. No api_key anywhere: keys come from the environment."""
     def llm_patch(api_type, effort, extra=None):
         d = {"stream": True, "api_type": api_type}
-        if effort:
+        if effort and api_type == "openai_chat_completion":
+            # Chat Completions has no `reasoning` argument: nexau passes llm_config keys straight to
+            # chat.completions.create, which raises TypeError for it. Chat's own effort knob is reasoning_effort.
+            d["reasoning_effort"] = effort
+        elif effort:
             d["reasoning"] = {"effort": effort, "summary": "detailed"}
         d.update(extra or {})
         return d
