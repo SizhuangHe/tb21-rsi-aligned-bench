@@ -54,7 +54,7 @@ def fmt_score(r: dict[str, Any]) -> str:
     for tag, k in (("te:", "score_test"), ("va:", "score_val"), ("tr:", "score_train")):
         v = r.get(k)
         if isinstance(v, (int, float)):
-            return f"{v:.1f}" if v > 1.0 else f"{v * 100:.1f}%"
+            return tag + (f"{v:.1f}" if v > 1.0 else f"{v * 100:.1f}%")
     return "-"
 
 
@@ -86,6 +86,9 @@ def render_scorecard_txt(runs: list[dict[str, Any]]) -> str:
             f"{nm:28s} {s.get('n_rounds', 0):4d} {loc_s:>11s} {amult:4.1f}x {ad_s:>11s} {tl_s:>5s} {sk_s:>5s}"
         )
 
+    blocks.append("")
+    blocks.append("Score: te = held-out, va = search, tr = train (first one present)")
+
     # Per-framework round-by-round compact table (sample <= 15 rows so 1 screen fits cleanly)
     for run in runs:
         s = run.get("summary", {})
@@ -103,7 +106,7 @@ def render_scorecard_txt(runs: list[dict[str, Any]]) -> str:
             f"A/D:{s.get('add_del_ratio', 0)}x | UnimpPy:{unimp_s} | "
             f"Br:{br_s}{lib_note}{sa_note}{cost_note}"
         )
-        blocks.append(f"{'R':>3s} {'LOC':>6s} {'+Add':>5s} {'-Del':>5s} {'~Edt':>5s} {'Net':>6s} {'Tool':>4s} {'Skil':>4s} {'PrmpK':>6s} {'Score':>7s}  Bar")
+        blocks.append(f"{'R':>3s} {'LOC':>6s} {'+Add':>5s} {'-Del':>5s} {'~Edt':>5s} {'Net':>6s} {'Tool':>4s} {'Skil':>4s} {'PrmpK':>6s} {'Score':>9s}  Bar")
         max_loc = max(((r.get("active_bundle_loc") or r.get("loc_total") or 1) for r in rds), default=1) or 1
 
         def _n(v: Any, w: int, sign: bool = False) -> str:  # None (no harness / not measured) -> N/A, never 0
@@ -122,7 +125,7 @@ def render_scorecard_txt(runs: list[dict[str, Any]]) -> str:
             blocks.append(
                 f"{r.get('round', 0):3d} {_n(loc, 6)} {_n(r.get('added', 0), 5)} {_n(r.get('removed', 0), 5)} "
                 f"{_n(r.get('edited', 0), 5)} {_n(r.get('net_delta', 0), 6, sign=True)} {tl} "
-                f"{sk} {pk} {fmt_score(r):>7s}  {bar}"
+                f"{sk} {pk} {fmt_score(r):>9s}  {bar}"
             )
     blocks.append("=" * 78)
     return "\n".join(blocks) + "\n"

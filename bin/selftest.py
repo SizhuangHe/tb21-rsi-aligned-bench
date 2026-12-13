@@ -1624,6 +1624,11 @@ def main() -> int:
         err_csv = [r for r in csv_rows[1:] if r[1] == "m_merged_err" and r[2] == "2"][0]
         assert err_csv[3:8] == ["", "", "", "", ""] and err_csv[-3:] != ["", "", ""], err_csv
         sc = render_photo_report.render_scorecard_txt(payloads)
+        # Score column says which score it shows: held-out first, then search, then train
+        fs = render_photo_report.fmt_score
+        assert fs({"score_test": 1.0, "score_val": 0.5}) == "te:100.0%" and fs({"score_test": None, "score_val": 0.5}) == "va:50.0%"
+        assert fs({"score_train": 0.25}) == "tr:25.0%" and fs({}) == "-"
+        assert "Score: te = held-out, va = search, tr = train" in sc
         assert any(ln.startswith("  2    N/A   N/A   N/A   N/A    N/A") for ln in sc.splitlines()), sc
         assert (rep_dir / "SCORECARD.txt").read_text() == sc
         html_out = (rep_dir / "PHOTO_SUMMARY.html").read_text()
