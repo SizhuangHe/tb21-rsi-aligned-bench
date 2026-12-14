@@ -1397,6 +1397,24 @@ def pluginrsi_chat_json_mode(cfg: dict[str, str], proposer_model: str) -> str | 
     raise ValueError(f"PLUGINRSI_CHAT_JSON_MODE must be auto, native or prompt, got {raw!r}")
 
 
+PLUGINRSI_PROPOSER_MODULES = {"json": "pluginrsi.search.json_proposer",
+                              "structured": "pluginrsi.search.structured_proposer"}
+
+
+def pluginrsi_proposer(cfg: dict[str, str], proposer_model: str) -> str | None:
+    """PLUGINRSI_PROPOSER -> upstream proposer.command module. Upstream runs json_proposer (response_format
+    json_object). Gemini 4 smoke: all 8 local proposals invalid with it on both models (turn 2 returned
+    MALFORMED_FUNCTION_CALL or an undeclared function_call, also with chat_json_mode prompt); upstream's
+    structured_proposer (json_schema) made working edits. auto (default) = structured for a gemini-* proposer,
+    else upstream's command (None = unchanged); json / structured force it."""
+    raw = (cfg.get("PLUGINRSI_PROPOSER", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return "structured" if strip_provider_prefix(proposer_model).lower().startswith("gemini") else None
+    if raw in PLUGINRSI_PROPOSER_MODULES:
+        return raw
+    raise ValueError(f"PLUGINRSI_PROPOSER must be auto, json or structured, got {raw!r}")
+
+
 PLUGINRSI_CLAUDE_SOLVER_MAX_OUTPUT_TOKENS = 32768
 PLUGINRSI_SECONDS_PER_32K_TOKENS = 360.0
 
@@ -1482,6 +1500,13 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     d["proposer"]["agent"]["model"] = p["proposer_model"]
     if p.get("proposer_chat_json_mode"):
         d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
+    if p.get("proposer_module"):
+        # pluginrsi_proposer; search/proposer.py:79-81 runs the command with the PluginRSI python
+        d["proposer"]["command"] = ["python3", "-m", PLUGINRSI_PROPOSER_MODULES[p["proposer_module"]]]
+        if p["proposer_module"] == "structured" and d["proposer"]["agent"].get("chat_json_mode") == "prompt":
+            # model_transports.py _chat_request: prompt mode emulates json_object only and refuses a JSON Schema
+            raise ValueError("PLUGINRSI_PROPOSER=structured needs chat_json_mode native; upstream's prompt mode "
+                             "refuses json_schema (set PLUGINRSI_CHAT_JSON_MODE=native)")
     # Solver output cap (pluginrsi_solver_max_output_tokens). solver.timeout_seconds is the per-request HTTP timeout
     # (model_transports.py); it grows with the cap at 360 s per 32768 tokens (upstream proposer: 16384 tokens /
     # 360 s; Haiku 5.5 measured ~205 tokens/s), never below upstream's 180 s.
@@ -1539,9 +1564,12 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         "solver_model": spec.solver_model, "proposer_model": spec.proposer_model, "worker_python": py,
         "proposer_chat_json_mode": pluginrsi_chat_json_mode(cfg, spec.proposer_model),
         "solver_max_output_tokens": pluginrsi_solver_max_output_tokens(cfg, spec.solver_model),
+        "proposer_module": pluginrsi_proposer(cfg, spec.proposer_model),
     }
     if d1_params["proposer_chat_json_mode"]:
         print(f"[pluginrsi] proposer chat_json_mode: {d1_params['proposer_chat_json_mode']} (PLUGINRSI_CHAT_JSON_MODE)")
+    if d1_params["proposer_module"]:
+        print(f"[pluginrsi] proposer: {PLUGINRSI_PROPOSER_MODULES[d1_params['proposer_module']]} (PLUGINRSI_PROPOSER)")
     if d1_params["solver_max_output_tokens"]:
         print(f"[pluginrsi] solver max_output_tokens: {d1_params['solver_max_output_tokens']} (upstream 8192; "
               f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS), per-request timeout scaled with it")

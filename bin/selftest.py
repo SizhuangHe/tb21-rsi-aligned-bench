@@ -360,6 +360,70 @@ def main() -> int:
         so0 = copy.deepcopy(so_up)
         runner.apply_pluginrsi_d1(so0, {**_pr_params(57), "solver_max_output_tokens": None})
         assert so0["solver"] == {**so_up["solver"], "model": "m"}
+        # PluginRSI proposer: structured_proposer (json_schema) for a gemini-* proposer (json_proposer: 8/8 local proposals
+        # invalid in the Gemini 4 smoke), else upstream's command untouched; json / structured force it
+        up_cmd = ["python3", "-m", "pluginrsi.search.json_proposer"]
+        assert "  - pluginrsi.search.json_proposer\n" in up_yaml or "- pluginrsi.search.json_proposer\n" in up_yaml
+        st_cmd = ["python3", "-m", "pluginrsi.search.structured_proposer"]
+        assert all((runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "src" / (c[2].replace(".", "/") + ".py")).is_file()
+                   for c in (up_cmd, st_cmd))
+        for gm in ("gemini-4-hydrogen", "gemini-4-neon", "gemini/gemini-4-carbon", "openai/gemini-4-neon", "models/gemini-4-neon"):
+            assert runner.pluginrsi_proposer({}, gm) == "structured", gm
+            assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": "auto"}, gm) == "structured", gm
+        for om in ("claude-haiku-5-5", "openai/claude-opus-5-5", "deepseek-v4-flash", "deepseek-v4-pro", "m"):
+            assert runner.pluginrsi_proposer({}, om) is None, om
+        assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": "json"}, "gemini-4-neon") == "json"
+        assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": "structured"}, "deepseek-v4-flash") == "structured"
+        assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": " Structured "}, "claude-haiku-5-5") == "structured"
+        for bad in ("text", "api", "yes"):
+            try:
+                runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": bad}, "m")
+                raise AssertionError(f"bad PLUGINRSI_PROPOSER {bad!r} must be refused")
+            except ValueError:
+                pass
+        pp_up = copy.deepcopy(pr_d_up)
+        pp_up["proposer"]["command"] = list(up_cmd)
+
+        def _model_params(cfg_m: dict, prop: str, solv: str, with_proposer: bool) -> dict:
+            # the model-dependent keys run_pluginrsi puts into d1_params (before this change: no proposer_module)
+            out = {**_pr_params(57), "solver_model": solv, "proposer_model": prop,
+                   "proposer_chat_json_mode": runner.pluginrsi_chat_json_mode(cfg_m, prop),
+                   "solver_max_output_tokens": runner.pluginrsi_solver_max_output_tokens(cfg_m, solv)}
+            if with_proposer:
+                out["proposer_module"] = runner.pluginrsi_proposer(cfg_m, prop)
+            return out
+        # Claude and DeepSeek: the generated config is byte-identical to the one built without the new key
+        for prop, solv in (("claude-haiku-5-5", "claude-haiku-5-5"), ("claude-sonnet-5-5", "claude-haiku-5-5"),
+                           ("deepseek-v4-flash", "deepseek-v4-flash"), ("deepseek-v4-pro", "deepseek-v4-flash")):
+            old_d, new_d = copy.deepcopy(pp_up), copy.deepcopy(pp_up)
+            runner.apply_pluginrsi_d1(old_d, _model_params({}, prop, solv, False))
+            runner.apply_pluginrsi_d1(new_d, _model_params({}, prop, solv, True))
+            assert json.dumps(new_d) == json.dumps(old_d) and new_d["proposer"]["command"] == up_cmd, (prop, new_d["proposer"])
+        # Gemini: only proposer.command changes
+        g_old, g_new = copy.deepcopy(pp_up), copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(g_old, _model_params({}, "gemini-4-hydrogen", "gemini-4-hydrogen", False))
+        runner.apply_pluginrsi_d1(g_new, _model_params({}, "gemini-4-hydrogen", "gemini-4-hydrogen", True))
+        assert g_new["proposer"]["command"] == st_cmd and "chat_json_mode" not in g_new["proposer"]["agent"]
+        g_new["proposer"]["command"] = up_cmd
+        assert json.dumps(g_new) == json.dumps(g_old)
+        # explicit override both ways
+        g_json = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(g_json, _model_params({"PLUGINRSI_PROPOSER": "json"}, "gemini-4-neon", "gemini-4-neon", True))
+        assert g_json["proposer"]["command"] == up_cmd
+        d_st = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(d_st, _model_params({"PLUGINRSI_PROPOSER": "structured"}, "deepseek-v4-flash", "deepseek-v4-flash", True))
+        assert d_st["proposer"]["command"] == st_cmd
+        # structured + prompt JSON mode is refused before the run (upstream prompt mode refuses json_schema)
+        try:
+            runner.apply_pluginrsi_d1(copy.deepcopy(pp_up), _model_params({"PLUGINRSI_PROPOSER": "structured"},
+                                                                            "claude-haiku-5-5", "claude-haiku-5-5", True))
+            raise AssertionError("structured proposer with chat_json_mode prompt must be refused")
+        except ValueError as exc:
+            assert "PLUGINRSI_CHAT_JSON_MODE=native" in str(exc)
+        c_st = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(c_st, _model_params({"PLUGINRSI_PROPOSER": "structured", "PLUGINRSI_CHAT_JSON_MODE": "native"},
+                                                      "claude-haiku-5-5", "claude-haiku-5-5", True))
+        assert c_st["proposer"]["command"] == st_cmd and c_st["proposer"]["agent"]["chat_json_mode"] == "native"
         # PluginRSI whole-evaluation / whole-branch wall-clock limits: off below upstream concurrency (their 3600 s
         # held-out limit includes the slot queue: 90 rows at 6 slots need ~10k-13.5k s); kept at upstream concurrency.
         # Per-trial and per-proposal limits are never touched.
