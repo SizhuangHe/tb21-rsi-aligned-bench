@@ -360,6 +360,70 @@ def main() -> int:
         so0 = copy.deepcopy(so_up)
         runner.apply_pluginrsi_d1(so0, {**_pr_params(57), "solver_max_output_tokens": None})
         assert so0["solver"] == {**so_up["solver"], "model": "m"}
+        # PluginRSI proposer: structured_proposer (json_schema) for a gemini-* proposer (json_proposer: 8/8 local proposals
+        # invalid in the Gemini 4 smoke), else upstream's command untouched; json / structured force it
+        up_cmd = ["python3", "-m", "pluginrsi.search.json_proposer"]
+        assert "  - pluginrsi.search.json_proposer\n" in up_yaml or "- pluginrsi.search.json_proposer\n" in up_yaml
+        st_cmd = ["python3", "-m", "pluginrsi.search.structured_proposer"]
+        assert all((runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "src" / (c[2].replace(".", "/") + ".py")).is_file()
+                   for c in (up_cmd, st_cmd))
+        for gm in ("gemini-4-hydrogen", "gemini-4-neon", "gemini/gemini-4-carbon", "openai/gemini-4-neon", "models/gemini-4-neon"):
+            assert runner.pluginrsi_proposer({}, gm) == "structured", gm
+            assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": "auto"}, gm) == "structured", gm
+        for om in ("claude-haiku-5-5", "openai/claude-opus-5-5", "deepseek-v4-flash", "deepseek-v4-pro", "m"):
+            assert runner.pluginrsi_proposer({}, om) is None, om
+        assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": "json"}, "gemini-4-neon") == "json"
+        assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": "structured"}, "deepseek-v4-flash") == "structured"
+        assert runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": " Structured "}, "claude-haiku-5-5") == "structured"
+        for bad in ("text", "api", "yes"):
+            try:
+                runner.pluginrsi_proposer({"PLUGINRSI_PROPOSER": bad}, "m")
+                raise AssertionError(f"bad PLUGINRSI_PROPOSER {bad!r} must be refused")
+            except ValueError:
+                pass
+        pp_up = copy.deepcopy(pr_d_up)
+        pp_up["proposer"]["command"] = list(up_cmd)
+
+        def _model_params(cfg_m: dict, prop: str, solv: str, with_proposer: bool) -> dict:
+            # the model-dependent keys run_pluginrsi puts into d1_params (before this change: no proposer_module)
+            out = {**_pr_params(57), "solver_model": solv, "proposer_model": prop,
+                   "proposer_chat_json_mode": runner.pluginrsi_chat_json_mode(cfg_m, prop),
+                   "solver_max_output_tokens": runner.pluginrsi_solver_max_output_tokens(cfg_m, solv)}
+            if with_proposer:
+                out["proposer_module"] = runner.pluginrsi_proposer(cfg_m, prop)
+            return out
+        # Claude and DeepSeek: the generated config is byte-identical to the one built without the new key
+        for prop, solv in (("claude-haiku-5-5", "claude-haiku-5-5"), ("claude-sonnet-5-5", "claude-haiku-5-5"),
+                           ("deepseek-v4-flash", "deepseek-v4-flash"), ("deepseek-v4-pro", "deepseek-v4-flash")):
+            old_d, new_d = copy.deepcopy(pp_up), copy.deepcopy(pp_up)
+            runner.apply_pluginrsi_d1(old_d, _model_params({}, prop, solv, False))
+            runner.apply_pluginrsi_d1(new_d, _model_params({}, prop, solv, True))
+            assert json.dumps(new_d) == json.dumps(old_d) and new_d["proposer"]["command"] == up_cmd, (prop, new_d["proposer"])
+        # Gemini: only proposer.command changes
+        g_old, g_new = copy.deepcopy(pp_up), copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(g_old, _model_params({}, "gemini-4-hydrogen", "gemini-4-hydrogen", False))
+        runner.apply_pluginrsi_d1(g_new, _model_params({}, "gemini-4-hydrogen", "gemini-4-hydrogen", True))
+        assert g_new["proposer"]["command"] == st_cmd and "chat_json_mode" not in g_new["proposer"]["agent"]
+        g_new["proposer"]["command"] = up_cmd
+        assert json.dumps(g_new) == json.dumps(g_old)
+        # explicit override both ways
+        g_json = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(g_json, _model_params({"PLUGINRSI_PROPOSER": "json"}, "gemini-4-neon", "gemini-4-neon", True))
+        assert g_json["proposer"]["command"] == up_cmd
+        d_st = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(d_st, _model_params({"PLUGINRSI_PROPOSER": "structured"}, "deepseek-v4-flash", "deepseek-v4-flash", True))
+        assert d_st["proposer"]["command"] == st_cmd
+        # structured + prompt JSON mode is refused before the run (upstream prompt mode refuses json_schema)
+        try:
+            runner.apply_pluginrsi_d1(copy.deepcopy(pp_up), _model_params({"PLUGINRSI_PROPOSER": "structured"},
+                                                                            "claude-haiku-5-5", "claude-haiku-5-5", True))
+            raise AssertionError("structured proposer with chat_json_mode prompt must be refused")
+        except ValueError as exc:
+            assert "PLUGINRSI_CHAT_JSON_MODE=native" in str(exc)
+        c_st = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(c_st, _model_params({"PLUGINRSI_PROPOSER": "structured", "PLUGINRSI_CHAT_JSON_MODE": "native"},
+                                                      "claude-haiku-5-5", "claude-haiku-5-5", True))
+        assert c_st["proposer"]["command"] == st_cmd and c_st["proposer"]["agent"]["chat_json_mode"] == "native"
         # PluginRSI whole-evaluation / whole-branch wall-clock limits: off below upstream concurrency (their 3600 s
         # held-out limit includes the slot queue: 90 rows at 6 slots need ~10k-13.5k s); kept at upstream concurrency.
         # Per-trial and per-proposal limits are never touched.
@@ -1042,6 +1106,11 @@ def main() -> int:
         assert [r["score_test"] for r in pr_r] == [0.40, 0.30, None, None], [r["score_test"] for r in pr_r]
         assert [r["score_val"] for r in pr_r] == [0.45, 0.40, 0.72, None]
         assert pr_r[1]["incumbent"] == "c000000" and pr_r[2]["incumbent"] == "c000003"
+        # candidate_status = the slot status; accepted = the candidate is the incumbent after the round
+        assert [(r["candidate_status"], r["accepted"]) for r in pr_r] == [
+            ("seed", True), ("evaluated", False), ("evaluated", True), ("rejected", False)], [(r["candidate_status"], r["accepted"]) for r in pr_r]
+        # c000004 was rejected before evaluation: its on-disk tree is not a harness of the run (size / LOC / diff None)
+        assert all(pr_r[3][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS) and pr_r[2]["loc_total"] is not None, pr_r[3]
         assert pr_r[2]["heldout_status"] == "infra_error" and pr_r[2]["heldout_valid_rows"] == 80 and pr_r[1]["heldout_rows"] == 90
         assert pr_r[2]["tools"] == 1 and pr_r[2]["skills"] == 1, f"decoy plugin falsely matched or missing: {pr_r[2]}"
         # R3b: rows excluded from PluginRSI's held-out mean, and a held-out status other than completed
@@ -1065,12 +1134,81 @@ def main() -> int:
         assert [r["round"] for r in pr_part] == [0, 1, 2, 3, 4], pr_part
         assert pr_part[4]["label"] is None and pr_part[4]["score_test"] is None and pr_part[4]["score_val"] is None, pr_part[4]
         assert pr_part[4]["candidate_status"] == "no_recomposition_candidate", pr_part[4]
-        # F4: that row has no harness: size / LOC / diff None (not copied from round 3); *_end values skip it
+        assert pr_part[4]["accepted"] is False, pr_part[4]
+        # F4: that row has no harness: size / LOC / diff None (not copied from round 3); *_end values skip it (and round 3,
+        # whose candidate was rejected before evaluation, so the end is round 2)
         assert all(pr_part[4][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), pr_part[4]
         pr_part_sum = snapshot_collector.summarize_rounds("pluginrsi", "pr_part", pr_part)["summary"]
-        assert pr_part_sum["loc_end"] == pr_part[3]["loc_total"] and pr_part_sum["n_rounds"] == 4, pr_part_sum
+        assert pr_part_sum["loc_end"] == pr_part[2]["loc_total"] and pr_part_sum["n_rounds"] == 4, pr_part_sum
         assert pr_part[3]["score_test"] == 0.11
         payloads.append(snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_1r", pr_r))
+
+        # 2b. Gemini 4 smoke (2 train tasks, 1 round). hydrogen: recomposition candidate c000009 used up max_calls=40
+        # (BudgetExceeded -> proposal_failed -> rejected, never evaluated); its unfinished tree on disk is 188 LOC, the
+        # incumbent c000000 199 LOC. neon: 8/8 local proposals invalid -> no recomposition phase at all.
+        def _gm_run(root: Path, init_tok: int, it_tok: int, it_rollouts: int, recomp: bool) -> list[dict]:
+            run = root / "run"
+            for cid, n_loc in (("c000000", 199), ("c000009", 188) if recomp else ("c000000", 199)):
+                hd = run / "candidates" / cid / "harness"
+                hd.mkdir(parents=True, exist_ok=True)
+                (hd / "harness.yaml").write_text("schema_version: 1\nplugins: {}\n")
+                (hd / "workflow.py").write_text("x = 1\n" * (n_loc - 2))
+            (run / "state.json").write_text(json.dumps({
+                "archive": {"c000000": {"mean_score": 1.0}}, "beam": ["c000000"],
+                "stop_reason": "iterations_completed" if recomp else "all_local_proposals_invalid",
+                "evaluation_keys": {"seed:selection": "e000001", "final:heldout:c000000": "e000002"}}))
+            (run / "evaluations" / "e000002").mkdir(parents=True)
+            (run / "evaluations" / "e000002" / "evaluation.json").write_text(json.dumps({
+                "id": "e000002", "candidate_id": "c000000", "purpose": "heldout", "status": "completed",
+                "task_ids": ["adaptive-rejection-sampler"], "scores": [], "mean_score": 1.0, "valid_task_count": 1}))
+            (run / "iteration_usage.json").write_text(json.dumps({
+                "initialization": {"solver": {"total_tokens": init_tok, "rollouts": 2}, "evolver": {"total_tokens": 0, "rollouts": 0}},
+                "iterations": [{"iteration": 1, "solver": {"total_tokens": 0, "rollouts": it_rollouts},
+                                "evolver": {"total_tokens": it_tok, "rollouts": 0}}]}))
+            it_dir = run / "iterations" / "iter_0001"
+            it_dir.mkdir(parents=True)
+            scores = {"c000001": 0.5, "c000002": 1.0, "c000003": 1.0, "c000005": 1.0, "c000006": 1.0} if recomp else {}
+            (it_dir / "plugin_mutation.json").write_text(json.dumps({
+                "iteration": 1, "phase": "plugin_mutation", "completed": recomp, "parent": "c000000", "published_plugins": [],
+                "slots": [{"id": f"c00000{i}", "status": "evaluated" if f"c00000{i}" in scores else "rejected",
+                           **({"evaluation_id": f"e1{i:05d}", "mean_score": scores[f"c00000{i}"]} if f"c00000{i}" in scores
+                              else {"reason": "proposal_failed"})} for i in range(1, 9)],
+                **({"beam": ["c000000"]} if recomp else {})}))
+            if recomp:
+                (it_dir / "harness_recomposition.json").write_text(json.dumps({
+                    "iteration": 1, "phase": "harness_recomposition", "completed": True, "parent": "c000000",
+                    "slots": [{"id": "c000009", "parent": "c000000", "status": "rejected", "reason": "proposal_failed",
+                               "detail": "proposer exited with status 1; see proposer.log", "proposal_attempts": 1}],
+                    "beam": ["c000000"]}))
+            return snapshot_collector.collect_pluginrsi(root)
+        gm_h = _gm_run(tmp / "gm_hydrogen", 303861, 18536704, 12, True)
+        gm_n = _gm_run(tmp / "gm_neon", 265130, 416178, 0, False)
+        gm_payloads = [snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-hydrogen_tb21_m2_1r", gm_h),
+                       snapshot_collector.summarize_rounds("pluginrsi", "gemini-4-neon_tb21_m2_1r", gm_n)]
+        assert gm_h[0]["loc_total"] == 199 and gm_h[0]["label"] == "c000000 (seed)", gm_h[0]
+        assert gm_h[1]["label"] == "c000009 (rejected)" and gm_h[1]["candidate_reason"] == "proposal_failed", gm_h[1]
+        assert (gm_h[1]["candidate_status"], gm_h[1]["accepted"], gm_h[1]["incumbent"]) == ("rejected", False, "c000000")
+        # not 188 / -11: the rejected candidate's unfinished tree is not reported as round 1's harness
+        assert all(gm_h[1][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), gm_h[1]
+        assert (gm_n[1]["candidate_status"], gm_n[1]["accepted"]) == ("no_recomposition_candidate", False), gm_n[1]
+        assert all(gm_n[1][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), gm_n[1]
+        gm_s = gm_payloads[0]["summary"]
+        assert (gm_s["loc_start"], gm_s["loc_end"], gm_s["total_removed"], gm_s["net_shrink_steps"]) == (199, 199, 0, 0), gm_s
+        gm_csv, gm_n_rows = render_photo_report.build_rounds_csv(gm_payloads)
+        gm_lines = gm_csv.splitlines()
+        assert gm_lines[0].endswith(",cum_search_trials,cum_search_tokens,cum_search_cost_usd,candidate_status,accepted"), gm_lines[0]
+        assert gm_n_rows == 4 and gm_lines[1:] == [
+            "pluginrsi,gemini-4-hydrogen_tb21_m2_1r,0,199,199,0,0,0,0,0,0,30,2,0,0,0,303861,,,1.0,1.0,2,303861,,seed,True",
+            "pluginrsi,gemini-4-hydrogen_tb21_m2_1r,1,,,,,,,,,,,,,,18536704,,,,,14,18840565,,rejected,False",
+            "pluginrsi,gemini-4-neon_tb21_m2_1r,0,199,199,0,0,0,0,0,0,30,2,0,0,0,265130,,,1.0,1.0,2,265130,,seed,True",
+            "pluginrsi,gemini-4-neon_tb21_m2_1r,1,,,,,,,,,,,,,,416178,,,,,2,681308,,no_recomposition_candidate,False",
+        ], gm_lines
+        gm_sc = render_photo_report.render_scorecard_txt(gm_payloads)
+        assert "199->199" in gm_sc and "188" not in gm_sc and "-11" not in gm_sc, gm_sc
+        assert any(ln.startswith("  1    N/A   N/A   N/A   N/A    N/A") for ln in gm_sc.splitlines()), gm_sc
+        gm_html = render_photo_report.render_photo_html(gm_payloads, gm_sc, gm_csv, gm_n_rows)
+        assert f'<pre class="csv">{html.escape(gm_csv)}</pre>' in gm_html and ",rejected,False" in gm_html
+        payloads.extend(gm_payloads)
 
         # 3. modularrsi REAL upstream layout: gen_used path + nested summary tokens + <modules_root>/active_bundle.json + archive status (KC-2, KC-5, MR-6)
         mr_dir = tmp / "mr_live"
@@ -1619,7 +1757,7 @@ def main() -> int:
         expect_header = ["framework", "run_name", "round", "loc_total", "active_bundle_loc", "added", "removed", "edited",
                          "tools", "skills", "hooks_or_mw", "prompt_chars", "non_code_loc", "test_loc", "unimported_py_loc",
                          "branch_count", "tokens", "cost_usd", "score_train", "score_val", "score_test",
-                         "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"]
+                         "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd", "candidate_status", "accepted"]
         assert header == expect_header, header
         n_src = sum(len(pl["rounds"]) for pl in payloads)
         assert len(csv_rows) - 1 == n_src, (len(csv_rows) - 1, n_src)
@@ -1629,7 +1767,7 @@ def main() -> int:
             for r in pl["rounds"]:
                 row = csv_rows[k]
                 k += 1
-                assert len(row) == 24, row
+                assert len(row) == 26, row
                 assert row[0] == str(pl["framework"]) and row[1] == str(pl["run_name"]), row
                 for col, cell in zip(expect_header[2:], row[2:]):
                     v = r.get(col, defaults.get(col))
@@ -1642,7 +1780,7 @@ def main() -> int:
 
         # R4: a row without a harness keeps empty size / diff cells in rounds.csv (not 0)
         err_csv = [r for r in csv_rows[1:] if r[1] == "m_merged_err" and r[2] == "2"][0]
-        assert err_csv[3:8] == ["", "", "", "", ""] and err_csv[-3:] != ["", "", ""], err_csv
+        assert err_csv[3:8] == ["", "", "", "", ""] and err_csv[21:24] != ["", "", ""], err_csv
         sc = render_photo_report.render_scorecard_txt(payloads)
         # Score column says which score it shows: held-out first, then search, then train
         fs = render_photo_report.fmt_score
@@ -1660,7 +1798,7 @@ def main() -> int:
 
         print(
             f"[selftest] PASS: v5 real-schema fixtures ({len(payloads)} runs, killpg timeout, custom GW, "
-            f"+++ /dev/null deletions, 24-col CSV aligned, rounds.csv {n_src} rows)"
+            f"+++ /dev/null deletions, 26-col CSV aligned, rounds.csv {n_src} rows)"
         )
     return 0
 

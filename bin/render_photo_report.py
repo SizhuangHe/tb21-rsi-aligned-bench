@@ -20,6 +20,9 @@ CSV_COLUMNS = [
     "unimported_py_loc", "branch_count", "tokens", "cost_usd",
     "score_train", "score_val", "score_test",
     "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd",
+    # PluginRSI: candidate_status = the round's candidate status (seed / evaluated / rejected / ...); accepted = it is
+    # the incumbent after the round. Size cells are empty when the candidate was not evaluated. Empty for others.
+    "candidate_status", "accepted",
 ]
 CSV_HEADER = ["framework", "run_name", *CSV_COLUMNS]
 

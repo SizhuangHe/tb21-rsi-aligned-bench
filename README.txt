@@ -66,6 +66,7 @@
    - AHE 的 proposer temperature：evolve agent 发 0.7，ADB 调试 agent 发 0.4。`AHE_EVOLVE_DROP_SAMPLING=auto`（默认）在 proposer 是 `claude-*` 时两项都去掉。设 `1` 或 `0` 可以覆盖。
    - AHE 的 effort：`AHE_API_TYPE=openai_chat_completion`（默认）时，`SOLVER_EFFORT` / `EVOLVE_EFFORT` 以 `reasoning_effort` 发出（Chat Completions 没有 `reasoning` 参数）；`openai_responses` 时按上游的 `reasoning: {effort}` 发。
    - PluginRSI 的 JSON 模式：上游 proposer 要求 `response_format: json_object`，Anthropic 的 OpenAI 兼容端点不接受。`PLUGINRSI_CHAT_JSON_MODE=auto`（默认）在 proposer 是 `claude-*` 时用上游的 `chat_json_mode: prompt`。设 `native` 或 `prompt` 可以覆盖。
+   - PluginRSI 的 proposer：上游用 `json_proposer`（`response_format: json_object`）。Gemini 4 冒烟测试里两个模型用它都是 8 个本地提案全部无效；上游的 `structured_proposer`（`json_schema`）能正常改代码。`PLUGINRSI_PROPOSER=auto`（默认）在 proposer 是 `gemini-*` 时用 `structured_proposer`，其他模型保持上游的命令。设 `json` 或 `structured` 可以覆盖。proposer 是 `claude-*` 时用 `structured` 还要设 `PLUGINRSI_CHAT_JSON_MODE=native`。
    - PluginRSI 的 solver 输出上限：上游每次 solver 调用最多输出 8192 token。Claude solver 有时一次工具调用就超过这个长度，端点于是既不返回文字也不返回工具调用，这次 attempt 记为 infra error。`PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS=auto`（默认）在 solver 是 `claude-*` 时用 32768，其他模型保持上游的 8192；设 `upstream` 或一个数字可以覆盖。单次请求超时随之放宽（每 32768 token 360 秒，不低于上游的 180 秒）。
    - PluginRSI 的整体时限：上游给一次评测（feedback、selection、held-out 3600 秒，筛选 7200 秒）和一个变异分支（9000 秒）设了总时限，按 128 个并发槽位定的，时间里包括排队等槽位。`CONCURRENCY` 低于 128 时排队变长（6 个槽位评 90 行 held-out 要约 10000–13500 秒），所以这三个总时限关掉（上游 schema 的默认值 None）。每个试验和每次提案自己的时限不变（初始化 600、求解 1200、验证 600、infra 600 秒；提案 1800 秒）。
    - AHE 的目标通过率：搜索通过率达到上游的 0.95 后，AHE 不做 evolve 就结束。`AHE_TARGET_PASS_RATE`（空 = 上游值）可以改；冒烟测试的几道题都做对时设 1.01，让 evolve 照常运行。
@@ -116,4 +117,4 @@
    ```
 4. **手机拍屏幕回传给 Sizhuang**：
    - 打开 `work/report/PHOTO_SUMMARY.html`：先拍一次趋势图和汇总表，再把浏览器缩小（Cmd 或 Ctrl 加减号），直到最宽的一行 CSV 能整行显示在屏幕上，然后从上到下拍 **`rounds.csv`** 这一节，保证每一行都至少在一张照片里完整出现；照片可以互相重叠。
-   - 数字由 Sizhuang 从照片里读回。`rounds.csv` 是 24 列，最后 3 列是累计搜索计算量；同一份文件也在 `work/report/rounds.csv`。
+   - 数字由 Sizhuang 从照片里读回。`rounds.csv` 是 26 列：倒数第 3–5 列是累计搜索计算量，最后 2 列是 PluginRSI 的 `candidate_status`（本轮候选的状态，如 `seed`、`evaluated`、`rejected`、`no_recomposition_candidate`）和 `accepted`（本轮结束后它是否成为当前最好的候选），其他方法这两列为空。没评测就被拒的候选（比如 proposer 用完 `max_calls`）体积、LOC 和增删列为空：磁盘上的文件是没做完的半成品，不是这次运行的 harness。同一份文件也在 `work/report/rounds.csv`。
