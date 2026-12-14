@@ -1,7 +1,9 @@
 # Local config with API keys (created by START.sh) — never commit
 /config.env
+/config.smoke.env
 # Run outputs, venvs, caches
 /work/
+/work-smoke/
 .venv/
 __pycache__/
 *.pyc
