@@ -95,6 +95,43 @@ cd tb21-rsi-aligned-bench
 
 Without GitHub access, carry in a git bundle file instead of cloning from GitHub. Later updates can come in the same way (`git fetch <new>.bundle main && git merge FETCH_HEAD`).
 
+## Apptainer backend (HPC clusters without Docker)
+
+`CONTAINER_BACKEND=apptainer` runs the task containers with Apptainer (Singularity) through harbor's `singularity` environment. Only ModularRSI supports it for now; `run` skips the other methods.
+
+Harbor's plain singularity environment does not work as is on clusters where `--fakeroot` maps only one uid (no `/etc/subuid` entry): apt cannot download, there is no DNS, and every container installs Python, uvicorn and tmux at start (about 10 minutes, longer than the task's build timeout). It also apt-installs `python3` into images that have none, so the agent would see a different image than under Docker. The kit's environment class `bin/harbor_apptainer/kit_singularity_env.py` fixes this without changing harbor:
+
+- Harbor's in-container server runs on a standalone Python (uvicorn, fastapi) bound read-only at `/opt/harbor-python`; it is not on `PATH`. The kit's `kit_bootstrap.sh` replaces harbor's `bootstrap.sh` and never installs `python3`.
+- `prepare-apptainer` builds that Python once (`uv python install`), pulls each task image once to `.sif`, and installs tmux once per image into an overlay dir. A bake that would change `python3` in the image fails.
+- Each trial container gets that overlay read-only (writes go to memory), an apt config (apt runs as root and downloads to `/tmp`) and the host `/etc/resolv.conf`.
+- On stop, or when a start fails or times out, all processes of the container are killed.
+
+Setup in `config.env`:
+
+```bash
+CONTAINER_BACKEND=apptainer
+APPTAINER_ROOT=/path/on/scratch/tb21-apptainer      # .sif images, overlays, server Python, logs
+SLURM_PARTITION=day
+SLURM_ACCOUNT=                                       # if your cluster needs one
+SLURM_TIME=1-00:00:00
+SLURM_CPUS=8
+SLURM_MEM=64G
+SLURM_SETUP=export PATH=$HOME/.conda/envs/<env>/bin:$PATH   # Python >= 3.12 as python3
+```
+
+Apptainer is often only on compute nodes, so do the heavy steps in Slurm jobs. `slurm-script` writes a job script under `work/slurm/` and prints the `sbatch` command; it does not submit.
+
+```bash
+./rsi_kit.sh slurm-script download modularrsi    # then: sbatch <printed path>
+./rsi_kit.sh slurm-script prepare-apptainer      # pulls + bakes the images of the configured task list
+./rsi_kit.sh slurm-script check
+./rsi_kit.sh slurm-script run modularrsi
+```
+
+`prepare-apptainer` needs `uv` on `PATH` and refuses to run outside a Slurm job. It skips images that are already baked and records failures in `APPTAINER_ROOT/prepare/status-*.json` (logs in `prepare/logs/`). A failed bake leaves its overlay dir as `overlays/<image>.bake-<time>`; nothing is deleted. A run stops before it starts if any task image of the run has no baked overlay.
+
+Apptainer does not limit memory or CPUs per container. Harbor's watchdog kills a container above its `memory_mb`; ask Slurm for enough memory for `CONCURRENCY` containers at once.
+
 ## Notes
 
 - Keep this repo private. The TB2.1 tasks carry the benchmark canary string and private test archives. Each source under `offline_bundle/repos/` keeps its own license files (ModularRSI: Apache 2.0 for the Harbor base, CC BY-NC 4.0 for its own parts, see `LICENSE-MODULARRSI.md`).

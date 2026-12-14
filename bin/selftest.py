@@ -24,6 +24,140 @@ import runner  # noqa: E402
 import snapshot_collector  # noqa: E402
 
 
+def apptainer_checks(tmp: Path) -> None:
+    """CONTAINER_BACKEND=apptainer: config, image -> .sif / overlay names, container command, ModularRSI patch."""
+    al = runner.al
+    # Config validation
+    assert runner.container_backend({}) == "docker" and runner.container_backend({"CONTAINER_BACKEND": " Apptainer "}) == "apptainer"
+    for bad_cfg, fn in (({"CONTAINER_BACKEND": "podman"}, runner.container_backend), ({}, runner.apptainer_root)):
+        try:
+            fn(bad_cfg)
+            raise AssertionError(f"expected ValueError for {bad_cfg}")
+        except ValueError:
+            pass
+    root = tmp / "appt_root"
+    cfg = {"CONTAINER_BACKEND": "apptainer", "APPTAINER_ROOT": str(root), "ALIGNED_TRAIN_IDS": "filter-js-from-html,bn-fit-modify",
+           "ALIGNED_HELDOUT_TASKS": "1"}
+    assert runner.apptainer_root(cfg) == root.resolve()
+    # image -> names (harbor's .sif cache naming)
+    img = "alexgshaw/bn-fit-modify:20251031"
+    assert al.image_name(img) == "alexgshaw_bn-fit-modify_20251031" and al.image_name("ubuntu") == "ubuntu_latest"
+    try:
+        al.image_name("/x/y.sif")
+        raise AssertionError(".sif paths are not supported")
+    except ValueError:
+        pass
+    assert al.sif_path(root, img) == root / "sif" / "alexgshaw_bn-fit-modify_20251031.sif"
+    assert al.overlay_dir(root, img) == root / "overlays" / "alexgshaw_bn-fit-modify_20251031"
+    # Task list of the run (no files written) and its images
+    ids = runner.run_task_ids(cfg)
+    assert ids == ["bn-fit-modify", "filter-js-from-html", "adaptive-rejection-sampler"], ids
+    assert runner.task_images(cfg, ids) == {f"alexgshaw/{t}:20251031": [t] for t in ids}
+    assert len(runner.run_task_ids({})) == 87
+    # Baked = marker + overlay dir + .sif; preflight names what is missing
+    assert runner.apptainer_missing_bakes(cfg) == [f"alexgshaw/{t}:20251031" for t in ids]
+    for t in ids:
+        im = f"alexgshaw/{t}:20251031"
+        al.overlay_dir(root, im).mkdir(parents=True)
+        al.sif_path(root, im).parent.mkdir(parents=True, exist_ok=True)
+        al.sif_path(root, im).write_text("")
+        if t != "bn-fit-modify":
+            al.bake_marker(root, im).write_text("{}")
+    assert runner.apptainer_missing_bakes(cfg) == [img]
+    saved_which = runner.shutil.which
+    runner.shutil.which = lambda *a, **k: "/usr/bin/singularity"
+    try:
+        for want in ("no server python", "1 task image(s) have no baked overlay"):
+            try:
+                runner.apptainer_preflight(cfg)
+                raise AssertionError("expected preflight failure")
+            except RuntimeError as err:
+                assert want in str(err), err
+            (al.server_python_dir(root) / "bin").mkdir(parents=True, exist_ok=True)
+            (al.server_python_dir(root) / "bin" / "python3").write_text("")
+            al.server_python_marker(root).write_text("{}")
+        al.bake_marker(root, img).write_text("{}")
+        runner.apptainer_preflight(cfg)
+    finally:
+        runner.shutil.which = saved_which
+    # Env for harbor: kit env class importable, root passed on
+    env = runner.apptainer_env(cfg, {"PYTHONPATH": "/a"})
+    assert env["PYTHONPATH"] == f"{runner.HARBOR_APPTAINER_DIR}{os.pathsep}/a" and env[al.ROOT_ENV] == str(root.resolve())
+    assert (runner.HARBOR_APPTAINER_DIR / (runner.KIT_APPTAINER_ENV.split(":")[0] + ".py")).is_file()
+    assert env["APPTAINER_CACHEDIR"] == str(root.resolve() / "cache")
+    # Trial command: kit flags right after `exec`, kit bootstrap instead of harbor's, harbor's flags kept
+    sing_src = (runner.KIT_DIR / "offline_bundle/repos/modularrsi/src/harbor/environments/singularity/singularity.py").read_text()
+    assert f"'{al.HARBOR_BOOTSTRAP_CMD}'" in sing_src, "bundled harbor no longer runs /staging/bootstrap.sh this way"
+    extra = al.trial_exec_args(root, img, "tag1")
+    assert extra[:2] == ["--overlay", f"{al.overlay_dir(root, img)}:ro"] and extra[-2:] == ["--env", "RSI_KIT_TRIAL=tag1"]
+    binds = [extra[i + 1] for i, a in enumerate(extra) if a == "-B"]
+    assert binds == [f"{root}/apt/99harbor-apt:/etc/apt/apt.conf.d/99harbor-apt", "/etc/resolv.conf:/etc/resolv.conf",
+                     f"{root}/server-python:/opt/harbor-python:ro", f"{al.KIT_BOOTSTRAP}:/opt/harbor-kit/bootstrap.sh:ro"]
+    harbor_args = ("exec", "--no-mount", "home", "--pwd", "/app", "--writable-tmpfs", "--fakeroot", "--containall", "--pid",
+                   "-B", "/s:/staging", "/c/x.sif", "bash", "-c", al.HARBOR_BOOTSTRAP_CMD, "bash", "/app",
+                   "/staging/_hbexec.py", "--port", "1")
+    new = al.trial_argv(harbor_args, extra)
+    assert new == ("exec", *extra, *harbor_args[1:14], al.KIT_BOOTSTRAP_CMD, *harbor_args[15:]), new
+    try:
+        al.trial_argv(("exec", "x.sif", "bash", "-c", "true"), extra)
+        raise AssertionError("an unknown harbor command must be refused")
+    except RuntimeError:
+        pass
+    # Bake: writable overlay, same binds, kit bootstrap, probe; probe output parsing
+    bc = al.bake_cmd("apptainer", root, img, root / "ov.bake", "/root")
+    assert bc[:5] == ["apptainer", "exec", "--fakeroot", "--overlay", str(root / "ov.bake")] and "--writable-tmpfs" not in bc
+    assert bc[bc.index(str(al.sif_path(root, img))) + 1:] == ["bash", al.KIT_BOOTSTRAP_MOUNT, "/root", "-c", al.PROBE_PY]
+    assert all(b in bc for b in binds)
+    assert al.parse_probe("x\nKIT_PROBE tmux=/usr/bin/tmux python3=None usr_bin_python3=False\n") == {
+        "tmux": "/usr/bin/tmux", "python3": "None", "usr_bin_python3": "False"}
+    assert al.parse_probe("no probe") is None
+    assert subprocess.run(["bash", "-n", str(al.KIT_BOOTSTRAP)]).returncode == 0
+    assert "apt-get install -y -qq python3" not in al.KIT_BOOTSTRAP.read_text()
+    tdir = runner.KIT_DIR / "offline_bundle" / "tb21-tasks"
+    assert al.dockerfile_workdir(tdir / "bn-fit-modify" / "environment") == "/app"
+    assert al.dockerfile_workdir(tmp / "no_such_env") == "/app"
+    # Held-out command: import path -> --environment-import-path, default stays -e docker
+    hc = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"),
+                                              environment=runner.KIT_APPTAINER_ENV)
+    assert hc[hc.index("--environment-import-path") + 1] == runner.KIT_APPTAINER_ENV and "-e" not in hc
+    hd = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"))
+    assert hd[hd.index("-e") + 1] == "docker" and "--environment-import-path" not in hd and len(hd) == len(hc)
+    # ModularRSI patch on a copy of the bundled files: applied once, idempotent, files still parse
+    mr_src = runner.KIT_DIR / "offline_bundle" / "repos" / "modularrsi"
+    mr = tmp / "mr_patch"
+    for rel, _, _ in runner.MODULARRSI_ENV_PATCHES:
+        (mr / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(mr_src / rel, mr / rel)
+    runner._patch_modularrsi_env(mr)
+    first = {rel: (mr / rel).read_text() for rel, _, _ in runner.MODULARRSI_ENV_PATCHES}
+    runner._patch_modularrsi_env(mr)
+    for rel, old, new_txt in runner.MODULARRSI_ENV_PATCHES:
+        assert (mr / rel).read_text() == first[rel] and new_txt in first[rel] and old not in first[rel], rel
+        if rel.endswith(".py"):
+            compile(first[rel], rel, "exec")
+    assert subprocess.run(["bash", "-n", str(mr / "scripts" / "evolve.sh")]).returncode == 0
+    case_line = next(ln for ln in first["scripts/evolve.sh"].splitlines() if ln.startswith('case "$ENVIRONMENT"'))
+    for val, ok in ((runner.KIT_APPTAINER_ENV, 0), ("docker", 0), ("e2b", 0), ("podman", 2)):
+        rc = subprocess.run(["bash", "-c", f'fail() {{ exit 2; }}; ENVIRONMENT={val}; {case_line}']).returncode
+        assert rc == ok, (val, rc)
+    # Slurm job script
+    sl_cfg = {"WORK_ROOT": str(tmp / "sl_wr"), "SLURM_PARTITION": "day", "SLURM_ACCOUNT": "acct", "SLURM_MEM": "32G",
+              "SLURM_SETUP": "export PATH=$HOME/env/bin:$PATH"}
+    fp = runner.slurm_script(sl_cfg, ["run", "modularrsi", "--iters", "2"])
+    txt = fp.read_text()
+    for want in ("#SBATCH -p day", "#SBATCH -A acct", "#SBATCH --mem=32G", "#SBATCH -c 8", "#SBATCH -t 1-00:00:00",
+                 "export PATH=$HOME/env/bin:$PATH", "exec ./rsi_kit.sh run modularrsi --iters 2"):
+        assert want in txt.splitlines(), (want, txt)
+    assert fp.name == "rsi-kit-run-modularrsi.sbatch" and subprocess.run(["bash", "-n", str(fp)]).returncode == 0
+    assert "#SBATCH -A" not in runner.slurm_script({**sl_cfg, "SLURM_ACCOUNT": ""}, ["check"]).read_text()
+    try:
+        runner.slurm_script({**sl_cfg, "SLURM_PARTITION": ""}, ["check"])
+        raise AssertionError("SLURM_PARTITION is required")
+    except ValueError:
+        pass
+    print("[selftest] apptainer backend checks passed")
+
+
 def main() -> int:
     # 0a. Multi-model parser: symmetric default (SAME_SOLVER=1) + asymmetric override + custom gateway routing (KF-7)
     cfg = {
@@ -1638,6 +1772,7 @@ def main() -> int:
         assert "Zoom out" in html_out
         assert "N/A" in sc  # unmeasured metrics display N/A instead of fabricated 0
 
+        apptainer_checks(tmp)
         print(
             f"[selftest] PASS: v5 real-schema fixtures ({len(payloads)} runs, killpg timeout, custom GW, "
             f"+++ /dev/null deletions, 24-col CSV aligned, rounds.csv {n_src} rows)"

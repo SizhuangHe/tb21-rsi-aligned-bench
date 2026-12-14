@@ -9,6 +9,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -24,6 +25,7 @@ KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
 sys.path.insert(0, str(BIN_DIR))
 from harbor_scoring import harbor_task_id, score_harbor_trials  # noqa: E402,F401
+from harbor_apptainer import apptainer_layout as al  # noqa: E402
 
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
 ANTHROPIC_OPENAI_BASE = "https://api.anthropic.com/v1/"
@@ -417,12 +419,27 @@ def list_frameworks() -> int:
 def check_env(cfg: dict[str, str], cli_models: str | None = None) -> int:
     print("=== Environment & Live Model Check (TB2.1-Only 4-Framework Suite) ===")
     ok = True
-    for tool in ("python3", "git", "docker"):
+    backend = container_backend(cfg)
+    for tool in ("python3", "git", "docker" if backend == "docker" else "singularity"):
         p = shutil.which(tool)
         print(f"  {tool:10s}: {'OK -> ' + p if p else 'MISSING (required for TB2.1 Harbor containers)'}")
         if not p:
             ok = False
     fws = [x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()]
+    if backend == "apptainer":
+        print(f"  {'backend':10s}: apptainer (supports {', '.join(APPTAINER_FRAMEWORKS)} only)")
+        if set(fws) - set(APPTAINER_FRAMEWORKS):
+            print(f"  [ERR] CONTAINER_BACKEND=apptainer does not support: {sorted(set(fws) - set(APPTAINER_FRAMEWORKS))}")
+            ok = False
+        try:
+            missing = apptainer_missing_bakes(cfg)
+            n_img = len(task_images(cfg, run_task_ids(cfg)))
+            print(f"  {'overlays':10s}: {n_img - len(missing)}/{n_img} task images baked under {apptainer_root(cfg)}"
+                  + (" (run ./rsi_kit.sh prepare-apptainer in a Slurm job)" if missing else ""))
+            ok = ok and not missing
+        except (ValueError, OSError) as err:
+            print(f"  [ERR] apptainer: {err}")
+            ok = False
     uv_p = shutil.which("uv")
     if "meta-harness" in fws:
         # Upstream run_eval.sh and validate_candidate call `uv run` unconditionally.
@@ -555,6 +572,26 @@ def copy_task_without_package_name(src: Path, dst: Path) -> None:
     (dst / "task.toml").write_text(new)
 
 
+def select_tb21_ids(split: dict[str, Any], split_name: str, m_tasks: int, h_tasks: int,
+                    train_pick: tuple[str, ...]) -> tuple[list[str], list[str]]:
+    """(train ids, held-out ids) of a run; see build_aligned_tb21_views for the rules."""
+    all_train: list[str] = list(split["train"])
+    heldout_ids: list[str] = list(split["heldout"])
+    if set(all_train) & set(heldout_ids):
+        raise ValueError("tb21_split.json has overlap between train and heldout!")
+    if train_pick:
+        bad = [t for t in train_pick if t not in all_train]
+        if bad:
+            raise ValueError(f"ALIGNED_TRAIN_IDS must be train ids of {split_name}; not train: {bad}"
+                             + (" (held-out ids)" if set(bad) <= set(heldout_ids) else ""))
+        train_ids = [t for t in all_train if t in set(train_pick)]
+    else:
+        train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
+    if 0 < h_tasks < len(heldout_ids):
+        heldout_ids = heldout_ids[:h_tasks]
+    return train_ids, heldout_ids
+
+
 def build_aligned_tb21_views(
     wr: Path,
     tb21_tasks_dir: Path,
@@ -585,22 +622,8 @@ def build_aligned_tb21_views(
             "Set TB21_TASKS_DIR in config.env (e.g. ~/Code/rsi-baselines/tb21-tasks prepared via common/prepare_tb21_tasks.sh)."
         )
     split = json.loads(split_path.read_text())
-    all_train: list[str] = list(split["train"])
-    heldout_ids: list[str] = list(split["heldout"])
     digests: dict[str, str] = split.get("digests") or {}
-    if set(all_train) & set(heldout_ids):
-        raise ValueError("tb21_split.json has overlap between train and heldout!")
-
-    if train_pick:
-        bad = [t for t in train_pick if t not in all_train]
-        if bad:
-            raise ValueError(f"ALIGNED_TRAIN_IDS must be train ids of {split_path.name}; not train: {bad}"
-                             + (" (held-out ids)" if set(bad) <= set(heldout_ids) else ""))
-        train_ids = [t for t in all_train if t in set(train_pick)]
-    else:
-        train_ids = all_train[:m_tasks] if (0 < m_tasks < len(all_train)) else list(all_train)
-    if 0 < h_tasks < len(heldout_ids):
-        heldout_ids = heldout_ids[:h_tasks]
+    train_ids, heldout_ids = select_tb21_ids(split, split_path.name, m_tasks, h_tasks, train_pick)
     for tid in train_ids + heldout_ids:
         tdir = tb_root / tid
         if not (tdir / "task.toml").is_file():
@@ -703,6 +726,236 @@ def _resolve_tb21_views(cfg: dict[str, str], wr: Path) -> dict[str, Any]:
 def aligned_train_pick(cfg: dict[str, str]) -> tuple[str, ...]:
     """ALIGNED_TRAIN_IDS (smoke tests only): comma-separated train ids; overrides ALIGNED_TRAIN_TASKS."""
     return tuple(dict.fromkeys(t.strip() for t in cfg.get("ALIGNED_TRAIN_IDS", "").split(",") if t.strip()))
+
+
+def run_task_ids(cfg: dict[str, str]) -> list[str]:
+    """Train + held-out task ids of the configured run, as _resolve_tb21_views picks them (writes no files)."""
+    split = json.loads(DEFAULT_SPLIT_PATH.read_text())
+    train_ids, heldout_ids = select_tb21_ids(split, DEFAULT_SPLIT_PATH.name,
+                                             int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57"),
+                                             int(cfg.get("ALIGNED_HELDOUT_TASKS", "0") or "0"), aligned_train_pick(cfg))
+    return train_ids + heldout_ids
+
+
+# ---------------------------------------------------------------------------
+# Apptainer backend (CONTAINER_BACKEND=apptainer; ModularRSI only for now)
+# ---------------------------------------------------------------------------
+
+HARBOR_APPTAINER_DIR = BIN_DIR / "harbor_apptainer"
+KIT_APPTAINER_ENV = "kit_singularity_env:KitSingularityEnvironment"
+APPTAINER_FRAMEWORKS = ("modularrsi",)
+
+
+def container_backend(cfg: dict[str, str]) -> str:
+    b = (cfg.get("CONTAINER_BACKEND", "docker") or "docker").strip().lower()
+    if b not in ("docker", "apptainer"):
+        raise ValueError(f"CONTAINER_BACKEND must be docker or apptainer, got {b!r}")
+    return b
+
+
+def apptainer_root(cfg: dict[str, str]) -> Path:
+    raw = cfg.get("APPTAINER_ROOT", "").strip()
+    if not raw:
+        raise ValueError("CONTAINER_BACKEND=apptainer needs APPTAINER_ROOT (a dir on scratch for .sif files and overlays)")
+    return Path(raw).expanduser().resolve()
+
+
+def apptainer_env(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
+    """Env for processes that start apptainer containers: harbor finds the kit env class and APPTAINER_ROOT."""
+    root = apptainer_root(cfg)
+    env[al.ROOT_ENV] = str(root)
+    env["PYTHONPATH"] = str(HARBOR_APPTAINER_DIR) + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+    env.setdefault("APPTAINER_CACHEDIR", str(root / "cache"))
+    env.setdefault("APPTAINER_TMPDIR", str(root / "tmp"))
+    return env
+
+
+def task_images(cfg: dict[str, str], task_ids: list[str]) -> dict[str, list[str]]:
+    """docker_image -> task ids (task.toml [environment] docker_image)."""
+    import tomllib
+    tb_dir = default_tb21_tasks_dir(cfg)
+    out: dict[str, list[str]] = {}
+    for tid in task_ids:
+        image = tomllib.loads((tb_dir / tid / "task.toml").read_text()).get("environment", {}).get("docker_image")
+        if not image:
+            raise ValueError(f"{tb_dir / tid / 'task.toml'} has no [environment] docker_image")
+        out.setdefault(image, []).append(tid)
+    return out
+
+
+def apptainer_missing_bakes(cfg: dict[str, str]) -> list[str]:
+    """Images of the configured run that have no good baked overlay under APPTAINER_ROOT."""
+    root = apptainer_root(cfg)
+    return [im for im in task_images(cfg, run_task_ids(cfg)) if not al.is_baked(root, im)]
+
+
+def apptainer_preflight(cfg: dict[str, str]) -> None:
+    """Before a run: harbor calls `singularity` by that name; every task image needs a baked overlay."""
+    if not shutil.which("singularity"):
+        raise RuntimeError("CONTAINER_BACKEND=apptainer: `singularity` is not on PATH (harbor calls it by that name; "
+                           "apptainer installs it as a link). Run on a compute node.")
+    if not al.server_python_ready(apptainer_root(cfg)):
+        raise RuntimeError(f"CONTAINER_BACKEND=apptainer: no server python under {apptainer_root(cfg)}. "
+                           "Run `./rsi_kit.sh prepare-apptainer` on a compute node.")
+    missing = apptainer_missing_bakes(cfg)
+    if missing:
+        raise RuntimeError(f"CONTAINER_BACKEND=apptainer: {len(missing)} task image(s) have no baked overlay under "
+                           f"{apptainer_root(cfg)} (e.g. {missing[0]}). Run `./rsi_kit.sh prepare-apptainer` on a compute node.")
+
+
+def _prepare_server_python(root: Path, env: dict[str, str]) -> None:
+    """Build APPTAINER_ROOT/server-python once: a standalone CPython (uv python install) with uvicorn + fastapi.
+    Bound read-only into every container; it is relocatable, so it is built here and renamed into place."""
+    if al.server_python_ready(root):
+        return
+    uv = shutil.which("uv")
+    if not uv:
+        raise RuntimeError("`uv` is needed once to fetch a standalone Python for the harbor server (https://docs.astral.sh/uv/)")
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    build = root / f"server-python.build-{stamp}"
+    uv_env = {**env, "UV_CACHE_DIR": env.get("UV_CACHE_DIR") or str(root / "cache" / "uv")}
+    run_cmd([uv, "python", "install", al.SERVER_PYTHON_VERSION, "--install-dir", str(build), "--no-bin"], env=uv_env)
+    found = [d for d in build.iterdir() if d.is_dir() and not d.is_symlink() and (d / "bin" / "python3").exists()]
+    if len(found) != 1:
+        raise RuntimeError(f"expected one Python under {build}, found {found}")
+    dest = al.server_python_dir(root)
+    if dest.exists():  # an earlier attempt without marker: keep it aside, never delete
+        dest.rename(dest.with_name(f"{dest.name}.stale-{stamp}"))
+    found[0].rename(dest)
+    py = dest / "bin" / "python3"
+    run_cmd([uv, "pip", "install", "--python", str(py), "--system", "--break-system-packages", "--link-mode", "copy",
+             "uvicorn", "fastapi"], env=uv_env)
+    rc, out = run_cmd([str(py), "-c", "import sys, uvicorn, fastapi; print(sys.version.split()[0], uvicorn.__version__, "
+                       "fastapi.__version__)"], env=uv_env, capture_output=True)
+    al.server_python_marker(root).write_text(json.dumps({"python": str(py), "versions": out.strip(),
+                                                         "built_at": time.strftime("%Y-%m-%dT%H:%M:%S")}, indent=1) + "\n")
+    print(f"[apptainer] server python ready: {dest} ({out.strip()})")
+
+
+def _bake_one(binary: str, root: Path, image: str, task_dir: Path, env: dict[str, str], boot_sha: str) -> dict[str, Any]:
+    """Pull one image to .sif (if missing) and bake its overlay dir. Returns a status row; never raises.
+    The bake fails if it would add python3 to the image (the raw image is probed first)."""
+    name = al.image_name(image)
+    log_fp = root / "prepare" / "logs" / f"{name}.log"
+    row: dict[str, Any] = {"image": image, "log": str(log_fp)}
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+
+    def run_logged(cmd: list[str], timeout: int) -> tuple[int, str]:
+        with log_fp.open("a") as lf:
+            lf.write(f"[cmd] {' '.join(cmd)}\n")
+            proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+            lf.write(proc.stdout)
+        return proc.returncode, proc.stdout
+
+    try:
+        sif = al.sif_path(root, image)
+        if not sif.is_file():
+            tmp_sif = sif.with_name(f"{sif.name}.tmp.{os.getpid()}.{stamp}")
+            t0 = time.time()
+            rc, _ = run_logged(al.pull_cmd(binary, tmp_sif, image), 1800)
+            if rc != 0 or not tmp_sif.is_file():
+                raise RuntimeError(f"pull failed (rc={rc})")
+            tmp_sif.rename(sif)
+            row["pull_s"] = round(time.time() - t0, 1)
+        rc, out = run_logged(al.raw_probe_cmd(binary, root, image), 600)
+        raw = al.parse_probe(out)
+        if raw is None:
+            raise RuntimeError(f"probe of the raw image failed (rc={rc})")
+        ov = al.overlay_dir(root, image)
+        tmp_ov = ov.with_name(f"{ov.name}.bake-{stamp}")
+        tmp_ov.mkdir(parents=True)
+        t0 = time.time()
+        rc, out = run_logged(al.bake_cmd(binary, root, image, tmp_ov, al.dockerfile_workdir(task_dir / "environment")), 3600)
+        row["bake_s"] = round(time.time() - t0, 1)
+        baked = al.parse_probe(out)
+        if rc != 0 or baked is None:
+            raise RuntimeError(f"bake failed (rc={rc}); overlay left at {tmp_ov}")
+        if baked["tmux"] == "None":
+            raise RuntimeError(f"bake left no tmux in the image; overlay left at {tmp_ov}")
+        if (baked["python3"], baked["usr_bin_python3"]) != (raw["python3"], raw["usr_bin_python3"]):
+            raise RuntimeError(f"bake changed python3 in the image (raw {raw}, baked {baked}); overlay left at {tmp_ov}")
+        if ov.exists():  # an earlier bake without marker: keep it aside, never delete
+            ov.rename(ov.with_name(f"{ov.name}.stale-{stamp}"))
+        tmp_ov.rename(ov)
+        row.update({"status": "ok", "overlay": str(ov), "sif": str(sif), "raw_probe": raw, "baked_probe": baked,
+                    "kit_bootstrap_sha256": boot_sha, "baked_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+        al.bake_marker(root, image).write_text(json.dumps(row, indent=1) + "\n")
+    except Exception as err:
+        row.update({"status": "failed", "error": f"{type(err).__name__}: {err}"})
+    return row
+
+
+def prepare_apptainer(cfg: dict[str, str]) -> int:
+    """Pull every task image of the configured run to .sif and bake one overlay dir per image (skips done ones)."""
+    import concurrent.futures
+    if container_backend(cfg) != "apptainer":
+        print("[apptainer] CONTAINER_BACKEND is not apptainer in config.env; nothing to do")
+        return 2
+    root = apptainer_root(cfg)
+    if not os.environ.get("SLURM_JOB_ID"):
+        print("[apptainer] refusing to run outside a Slurm job (SLURM_JOB_ID unset): pulls and bakes are heavy.\n"
+              "  Make a job script with `./rsi_kit.sh slurm-script prepare-apptainer` and submit it with sbatch.")
+        return 2
+    binary = shutil.which("apptainer") or shutil.which("singularity")
+    if not binary:
+        print("[apptainer] neither `apptainer` nor `singularity` is on PATH")
+        return 2
+    for sub in ("sif", "overlays", "prepare/logs", "cache", "tmp"):
+        (root / sub).mkdir(parents=True, exist_ok=True)
+    al.write_apt_conf(root)
+    env = apptainer_env(cfg, os.environ.copy())
+    _prepare_server_python(root, env)
+    boot_sha = hashlib.sha256(al.KIT_BOOTSTRAP.read_bytes()).hexdigest()
+    images = task_images(cfg, run_task_ids(cfg))
+    tb_dir = default_tb21_tasks_dir(cfg)
+    todo = {im: tids for im, tids in images.items() if not al.is_baked(root, im)}
+    print(f"[apptainer] {len(images)} image(s) in the run's task list; {len(images) - len(todo)} already baked; "
+          f"{len(todo)} to do -> {root}")
+    jobs = max(1, int(cfg.get("APPTAINER_PREPARE_JOBS", "4") or "4"))
+    rows: list[dict[str, Any]] = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = {pool.submit(_bake_one, binary, root, im, tb_dir / tids[0], env, boot_sha): im for im, tids in todo.items()}
+        for fut in concurrent.futures.as_completed(futs):
+            row = fut.result()
+            row["tasks"] = todo[futs[fut]]
+            rows.append(row)
+            print(f"[apptainer] {row['status']:6s} {row['image']} pull={row.get('pull_s', '-')}s "
+                  f"bake={row.get('bake_s', '-')}s" + (f" -> {row['error']}" if row.get("error") else ""))
+    failed = [r for r in rows if r["status"] != "ok"]
+    status_fp = root / "prepare" / f"status-{time.strftime('%Y%m%d_%H%M%S')}.json"
+    status_fp.write_text(json.dumps({"n_images": len(images), "n_skipped": len(images) - len(todo),
+                                     "n_ok": len(rows) - len(failed), "n_failed": len(failed), "rows": rows}, indent=1) + "\n")
+    print(f"[apptainer] done: {len(rows) - len(failed)} baked, {len(failed)} failed, "
+          f"{len(images) - len(todo)} skipped -> {status_fp}")
+    return 1 if failed else 0
+
+
+def slurm_script(cfg: dict[str, str], kit_args: list[str]) -> Path:
+    """Write a job script that runs `./rsi_kit.sh <kit_args>` in one Slurm job; returns its path (not submitted)."""
+    if not kit_args:
+        raise ValueError("usage: ./rsi_kit.sh slurm-script <rsi_kit.sh command and args>, e.g. run modularrsi --iters 20")
+    part = cfg.get("SLURM_PARTITION", "").strip()
+    if not part:
+        raise ValueError("set SLURM_PARTITION in config.env")
+    out_dir = work_root(cfg) / "slurm"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    name = "rsi-kit-" + "-".join(re.sub(r"[^A-Za-z0-9._-]+", "", a) for a in kit_args[:2] if not a.startswith("-"))
+    lines = ["#!/bin/bash", f"#SBATCH -J {name}", f"#SBATCH -p {part}"]
+    if cfg.get("SLURM_ACCOUNT", "").strip():
+        lines.append(f"#SBATCH -A {cfg['SLURM_ACCOUNT'].strip()}")
+    lines += [f"#SBATCH -t {cfg.get('SLURM_TIME', '').strip() or '1-00:00:00'}",
+              f"#SBATCH -c {cfg.get('SLURM_CPUS', '').strip() or '8'}",
+              f"#SBATCH --mem={cfg.get('SLURM_MEM', '').strip() or '64G'}",
+              f"#SBATCH -o {out_dir}/%x-%j.out",
+              "set -eo pipefail"]
+    if cfg.get("SLURM_SETUP", "").strip():
+        lines.append(cfg["SLURM_SETUP"].strip())
+    lines += ['echo "job $SLURM_JOB_ID on $(hostname) at $(date)"; python3 --version',
+              f"cd {shlex.quote(str(KIT_DIR))}",
+              "exec ./rsi_kit.sh " + " ".join(shlex.quote(a) for a in kit_args)]
+    fp = out_dir / f"{name}.sbatch"
+    fp.write_text("\n".join(lines) + "\n")
+    return fp
 
 
 def _pip_cmd(py: Path, args: list[str], bundle: Path | None) -> list[str]:
@@ -1026,6 +1279,36 @@ def _patch_meta_harness_tb2(tb2: Path) -> None:
             os.chmod(re_sh, 0o755)
         except OSError:
             pass
+
+
+MODULARRSI_ENV_PATCHES = [
+    # (file, upstream text, patched text): ENVIRONMENT may also be a harbor environment import path (module:Class)
+    ("scripts/evolve.sh",
+     'case "$ENVIRONMENT" in docker|e2b) ;; *) fail "ENVIRONMENT must be docker or e2b" ;; esac',
+     'case "$ENVIRONMENT" in docker|e2b|*:*) ;; *) fail "ENVIRONMENT must be docker, e2b or module:Class" ;; esac'),
+    ("src/harbor/agents/terminus_2_modular/self_evo/phase0.py",
+     'parser.add_argument("--environment", choices=("docker", "e2b"), default="docker")',
+     'parser.add_argument("--environment", default="docker")  # rsi kit: docker | e2b | module:Class'),
+    ("src/harbor/agents/terminus_2_modular/self_evo/task_runner.py",
+     '    if environment:\n        cmd += ["-e", environment]\n',
+     '    if environment and ":" in environment:  # rsi kit: harbor environment class by import path\n'
+     '        cmd += ["--environment-import-path", environment]\n'
+     '    elif environment:\n        cmd += ["-e", environment]\n'),
+]
+
+
+def _patch_modularrsi_env(mr: Path) -> None:
+    """Idempotently let ModularRSI's search pass ENVIRONMENT=<module:Class> to `harbor run` (apptainer backend).
+    Each file is rebuilt from its .orig copy, like _patch_meta_harness_tb2."""
+    for rel, old, new in MODULARRSI_ENV_PATCHES:
+        fp = mr / rel
+        bkp = fp.with_name(fp.name + ".orig")
+        if not bkp.exists():
+            shutil.copy2(fp, bkp)
+        src = bkp.read_text()
+        if src.count(old) != 1:
+            raise RuntimeError(f"ModularRSI patch: expected text not found once in {bkp}: {old.splitlines()[0]!r}")
+        fp.write_text(src.replace(old, new))
 
 
 MH_BASELINE_IMPORTS = {"agents.baseline_kira:AgentHarness", "agents.baseline_terminus2:AgentHarness"}
@@ -1992,7 +2275,8 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
             if sc is None:
                 cmd = mrr.harbor_heldout_cmd(py, views["heldout_tasks_dir"], env["MODEL"], env["API_BASE"], conc, k_h,
                                              jobs_dir, jname, lib / "gen_0" / "modules", ho_env["HARBOR_MODEL_INFO"],
-                                             temperature=solver_temp if solver_temp is not None else "0")
+                                             temperature=solver_temp if solver_temp is not None else "0",
+                                             environment=env.get("ENVIRONMENT", "docker"))
                 n_run += 1
                 try:
                     run_cmd(cmd, cwd=mr, env=ho_env, timeout=max_run_seconds(cfg), check=False)
@@ -2019,7 +2303,11 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     mr = wr / "repos" / "modularrsi"
     if not mr.exists():
         raise FileNotFoundError(f"Run `./rsi_kit.sh download modularrsi` first ({mr} missing)")
-    if not shutil.which("docker"):
+    apptainer = container_backend(cfg) == "apptainer"
+    if apptainer:
+        apptainer_preflight(cfg)
+        _patch_modularrsi_env(mr)
+    elif not shutil.which("docker"):
         raise RuntimeError("modularrsi (TB2.1) requires Docker")
 
     views = _resolve_tb21_views(cfg, wr)
@@ -2042,7 +2330,9 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     env["API_BASE"] = p_base.rstrip("/")
     env["HARBOR_EVO_API_KEY"] = p_key
     env["OPENAI_API_KEY"] = p_key
-    env["ENVIRONMENT"] = "docker"
+    env["ENVIRONMENT"] = KIT_APPTAINER_ENV if apptainer else "docker"
+    if apptainer:
+        apptainer_env(cfg, env)
     solver_temp = modularrsi_solver_temperature(cfg, spec.proposer_model)
     if solver_temp is not None:
         env["HARBOR_SOLVER_TEMPERATURE"] = solver_temp
@@ -2199,7 +2489,7 @@ def build_combined_report(cfg: dict[str, str]) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Mai RSI Bloat Kit runner (4 core Agent-Harness RSI frameworks x multi-model sweep)")
-    ap.add_argument("action", choices=["list", "check", "download", "run", "report"])
+    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "prepare-apptainer", "slurm-script"])
     ap.add_argument("frameworks", nargs="*", help=f"Optional framework subset: {', '.join(ALL_FRAMEWORKS)}")
     ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
@@ -2207,12 +2497,20 @@ def main() -> int:
     ap.add_argument("--max-cost-usd", type=float, default=None, help="Override MAX_COST_USD outer budget stop")
     ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS (0 = no limit; one command wraps a whole search)")
     ap.add_argument("--skip-done", action="store_true", help="Skip (framework, model) pairs that already have rounds.json")
+    if sys.argv[1:2] == ["slurm-script"]:  # everything after it is the rsi_kit.sh command for the job
+        cfg = load_config(KIT_DIR / "config.env")
+        fp = slurm_script(cfg, sys.argv[2:])
+        print(f"[slurm] wrote {fp}\n  submit with: sbatch {fp}")
+        return 0
     args = ap.parse_args()
 
     if args.action == "list":
         return list_frameworks()
 
     cfg = load_config(Path(args.config))
+    container_backend(cfg)  # fail early on a bad CONTAINER_BACKEND
+    if args.action == "prepare-apptainer":
+        return prepare_apptainer(cfg)
     targets = args.frameworks or [
         x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()
     ]
@@ -2257,6 +2555,9 @@ def main() -> int:
                 break
             if fw not in RUNNERS:
                 print(f"[warn] Unknown framework: {fw} (run ./rsi_kit.sh list)")
+                continue
+            if container_backend(cfg) == "apptainer" and fw not in APPTAINER_FRAMEWORKS:
+                print(f"[skip] {fw}: CONTAINER_BACKEND=apptainer supports {', '.join(APPTAINER_FRAMEWORKS)} only")
                 continue
             for spec in specs:
                 eff_prop, eff_solv, eff_slug = effective_pair_for(fw, spec, cfg)
