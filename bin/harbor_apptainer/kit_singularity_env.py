@@ -6,6 +6,8 @@ PYTHONPATH (bin/runner.py sets both). Harbor's source is not changed. Per trial 
     at /opt/harbor-python, so the image's python3 stays as it is (harbor's script apt-installs python3);
   - adds --overlay <APPTAINER_ROOT>/overlays/<image>:ro: tmux, baked once by `./rsi_kit.sh prepare-apptainer`;
   - binds an apt config and /etc/resolv.conf: apt and DNS under --fakeroot / --no-mount bind-paths;
+  - removes harbor's "/usr/bin:/usr/local/bin:" PATH prefix from the staged server copy, so commands run with the
+    image's PATH as under `docker exec` (apptainer_layout.SERVER_PATH_PREFIX);
   - adds --env RSI_KIT_TRIAL=<tag>, which marks the container's processes.
 The .sif cache dir is fixed to <APPTAINER_ROOT>/sif. On stop and on a failed or cancelled start, every process in
 the container's PID namespace is killed (harbor itself only kills the `singularity` process, which can leave the
@@ -36,6 +38,7 @@ async def _create_subprocess_exec(program, *args, **kwargs):
     extra = _EXTRA_EXEC_ARGS.get()
     if extra and args[:1] == ("exec",) and os.path.basename(str(program)) in ("singularity", "apptainer"):
         args = L.trial_argv(args, extra)
+        L.use_image_path(L.staged_server_path(args))
     return await _real_create_subprocess_exec(program, *args, **kwargs)
 
 
@@ -92,7 +95,8 @@ class KitSingularityEnvironment(SingularityEnvironment):
         image = self._docker_image or ""
         if not (L.is_baked(self._kit_root, image) and L.server_python_ready(self._kit_root)):
             raise RuntimeError(f"No baked overlay or server python for {image} under {self._kit_root}. "
-                               "Run `./rsi_kit.sh prepare-apptainer` on a compute node first.")
+                               "Run `./rsi_kit.sh prepare-apptainer` on a compute node first (it also redoes bakes made "
+                               "with an older kit_bootstrap.sh).")
 
     def _kit_kill_container(self) -> None:
         proc = getattr(self, "_server_process", None)

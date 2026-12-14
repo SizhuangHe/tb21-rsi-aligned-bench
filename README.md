@@ -104,6 +104,7 @@ Harbor's plain singularity environment does not work as is on clusters where `--
 - Harbor's in-container server runs on a standalone Python (uvicorn, fastapi) bound read-only at `/opt/harbor-python`; it is not on `PATH`. The kit's `kit_bootstrap.sh` replaces harbor's `bootstrap.sh` and never installs `python3`.
 - `prepare-apptainer` builds that Python once (`uv python install`), pulls each task image once to `.sif`, and installs tmux once per image into an overlay dir. A bake that would change `python3` in the image fails.
 - Each trial container gets that overlay read-only (writes go to memory), an apt config (apt runs as root and downloads to `/tmp`) and the host `/etc/resolv.conf`.
+- Commands run with the image's `PATH` (harbor's server puts `/usr/bin` first; the kit removes that from the server copy it stages), and the agent's `~/.bashrc` / `~/.bash_profile` are left as in the image, as under Docker.
 - On stop, or when a start fails or times out, all processes of the container are killed.
 
 Setup in `config.env`:
@@ -128,7 +129,7 @@ Apptainer is often only on compute nodes, so do the heavy steps in Slurm jobs. `
 ./rsi_kit.sh slurm-script run modularrsi
 ```
 
-`prepare-apptainer` needs `uv` on `PATH` and refuses to run outside a Slurm job. It skips images that are already baked and records failures in `APPTAINER_ROOT/prepare/status-*.json` (logs in `prepare/logs/`). A failed bake leaves its overlay dir as `overlays/<image>.bake-<time>`; nothing is deleted. A run stops before it starts if any task image of the run has no baked overlay.
+`prepare-apptainer` needs `uv` on `PATH` and refuses to run outside a Slurm job. It skips images that are already baked with the current `kit_bootstrap.sh` (an older bake is redone; the old overlay is kept as `overlays/<image>.stale-<time>`) and records failures in `APPTAINER_ROOT/prepare/status-*.json` (logs in `prepare/logs/`). A failed bake leaves its overlay dir as `overlays/<image>.bake-<time>`; nothing is deleted. A run stops before it starts if any task image of the run has no baked overlay.
 
 Apptainer does not limit memory or CPUs per container. Harbor's watchdog kills a container above its `memory_mb`; ask Slurm for enough memory for `CONCURRENCY` containers at once.
 

@@ -905,7 +905,7 @@ def prepare_apptainer(cfg: dict[str, str]) -> int:
     al.write_apt_conf(root)
     env = apptainer_env(cfg, os.environ.copy())
     _prepare_server_python(root, env)
-    boot_sha = hashlib.sha256(al.KIT_BOOTSTRAP.read_bytes()).hexdigest()
+    boot_sha = al.bootstrap_sha256()
     images = task_images(cfg, run_task_ids(cfg))
     tb_dir = default_tb21_tasks_dir(cfg)
     todo = {im: tids for im, tids in images.items() if not al.is_baked(root, im)}

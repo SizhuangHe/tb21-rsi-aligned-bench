@@ -62,8 +62,13 @@ def apptainer_checks(tmp: Path) -> None:
         al.sif_path(root, im).parent.mkdir(parents=True, exist_ok=True)
         al.sif_path(root, im).write_text("")
         if t != "bn-fit-modify":
-            al.bake_marker(root, im).write_text("{}")
+            al.bake_marker(root, im).write_text(json.dumps({"kit_bootstrap_sha256": al.bootstrap_sha256()}))
     assert runner.apptainer_missing_bakes(cfg) == [img]
+    # a bake made with another kit_bootstrap.sh counts as not baked
+    im_old = "alexgshaw/filter-js-from-html:20251031"
+    al.bake_marker(root, im_old).write_text(json.dumps({"kit_bootstrap_sha256": "0" * 64}))
+    assert runner.apptainer_missing_bakes(cfg) == [img, im_old]
+    al.bake_marker(root, im_old).write_text(json.dumps({"kit_bootstrap_sha256": al.bootstrap_sha256()}))
     saved_which = runner.shutil.which
     runner.shutil.which = lambda *a, **k: "/usr/bin/singularity"
     try:
@@ -76,7 +81,7 @@ def apptainer_checks(tmp: Path) -> None:
             (al.server_python_dir(root) / "bin").mkdir(parents=True, exist_ok=True)
             (al.server_python_dir(root) / "bin" / "python3").write_text("")
             al.server_python_marker(root).write_text("{}")
-        al.bake_marker(root, img).write_text("{}")
+        al.bake_marker(root, img).write_text(json.dumps({"kit_bootstrap_sha256": al.bootstrap_sha256()}))
         runner.apptainer_preflight(cfg)
     finally:
         runner.shutil.which = saved_which
@@ -103,6 +108,30 @@ def apptainer_checks(tmp: Path) -> None:
         raise AssertionError("an unknown harbor command must be refused")
     except RuntimeError:
         pass
+    # Staged server copy: harbor's PATH prefix removed (exec uses the image's PATH), idempotent, still valid Python
+    assert al.staged_server_path(new) == Path("/s") / "_hbexec.py"
+    try:
+        al.staged_server_path(("exec", "x.sif"))
+        raise AssertionError("a command without the /staging bind must be refused")
+    except RuntimeError:
+        pass
+    srv_src = (runner.KIT_DIR / "offline_bundle/repos/modularrsi/src/harbor/environments/singularity/server.py").read_text()
+    assert srv_src.count(al.SERVER_PATH_PREFIX) == 2, "bundled harbor server.py changed its PATH handling"
+    staged = tmp / "staging_x" / al.STAGED_SERVER
+    staged.parent.mkdir()
+    staged.write_text(srv_src)
+    al.use_image_path(staged)
+    patched = staged.read_text()
+    assert patched.startswith(al.KIT_SERVER_MARK) and "/usr/bin:/usr/local/bin:" not in patched
+    assert 'env["PATH"] = env.get("PATH", "/bin")' in patched and '"PATH": os.environ.get("PATH", "/bin"),' in patched
+    compile(patched, "server.py", "exec")
+    al.use_image_path(staged)  # harbor retries the start with the same staged file
+    assert staged.read_text() == patched
+    try:
+        al.server_source_with_image_path("print('other server')\n")
+        raise AssertionError("an unknown server source must be refused")
+    except RuntimeError:
+        pass
     # Bake: writable overlay, same binds, kit bootstrap, probe; probe output parsing
     bc = al.bake_cmd("apptainer", root, img, root / "ov.bake", "/root")
     assert bc[:5] == ["apptainer", "exec", "--fakeroot", "--overlay", str(root / "ov.bake")] and "--writable-tmpfs" not in bc
@@ -112,7 +141,11 @@ def apptainer_checks(tmp: Path) -> None:
         "tmux": "/usr/bin/tmux", "python3": "None", "usr_bin_python3": "False"}
     assert al.parse_probe("no probe") is None
     assert subprocess.run(["bash", "-n", str(al.KIT_BOOTSTRAP)]).returncode == 0
-    assert "apt-get install -y -qq python3" not in al.KIT_BOOTSTRAP.read_text()
+    boot_txt = al.KIT_BOOTSTRAP.read_text()
+    assert "apt-get install -y -qq python3" not in boot_txt
+    # docker parity: the agent's home and the server's environment are left as the image has them
+    boot_code = [ln for ln in boot_txt.splitlines() if not ln.lstrip().startswith("#")]
+    assert not any(w in ln for ln in boot_code for w in ("export ", ".bashrc", ".bash_profile", "TMUX_TMPDIR")), boot_code
     tdir = runner.KIT_DIR / "offline_bundle" / "tb21-tasks"
     assert al.dockerfile_workdir(tdir / "bn-fit-modify" / "environment") == "/app"
     assert al.dockerfile_workdir(tmp / "no_such_env") == "/app"

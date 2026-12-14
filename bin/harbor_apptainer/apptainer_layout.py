@@ -6,7 +6,8 @@ harbor process) both use it, so the .sif / overlay names always match.
 Layout under APPTAINER_ROOT:
   sif/<name>.sif         task image; <name> is harbor's .sif cache name (singularity.py _convert_docker_to_sif)
   overlays/<name>/       kit_bootstrap.sh run once into this overlay dir (installs tmux; never python3)
-  overlays/<name>.json   written after a good bake; trials use the overlay only when this file exists
+  overlays/<name>.json   written after a good bake; trials use the overlay only when this file exists and records
+                         the sha256 of the current kit_bootstrap.sh (a bake with an older script is redone)
   server-python/         standalone CPython with uvicorn + fastapi for harbor's in-container server;
                          bound read-only at /opt/harbor-python in every container
   server-python.json     written after server-python/ is ready
@@ -16,6 +17,7 @@ Layout under APPTAINER_ROOT:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,6 +39,13 @@ KIT_BOOTSTRAP_MOUNT = "/opt/harbor-kit/bootstrap.sh"
 # The command harbor's _start_server runs (bundled harbor and harbor 0.18.0); trial_argv swaps in the kit script.
 HARBOR_BOOTSTRAP_CMD = 'exec /staging/bootstrap.sh "$@"'
 KIT_BOOTSTRAP_CMD = f'exec {KIT_BOOTSTRAP_MOUNT} "$@"'
+# harbor's server.py puts "/usr/bin:/usr/local/bin:" in front of the image's PATH for every exec and for its tmux
+# server. `docker exec` uses the image's PATH, which on python images has /usr/local/bin first; with the prefix,
+# python3 and pip become Debian's /usr/bin ones once apt has pulled in python3. The kit removes the prefix from
+# harbor's staged copy of server.py (STAGED_SERVER in the staging dir); harbor's own file is not changed.
+SERVER_PATH_PREFIX = '"/usr/bin:/usr/local/bin:" + '
+STAGED_SERVER = "_hbexec.py"
+KIT_SERVER_MARK = "# tb21 kit: harbor's PATH prefix removed; commands run with the image's PATH\n"
 
 
 def image_name(docker_image: str) -> str:
@@ -88,9 +97,16 @@ def server_python_ready(root: Path) -> bool:
     return server_python_marker(root).is_file() and (server_python_dir(root) / "bin" / "python3").exists()
 
 
+def bootstrap_sha256() -> str:
+    return hashlib.sha256(KIT_BOOTSTRAP.read_bytes()).hexdigest()
+
+
 def is_baked(root: Path, docker_image: str) -> bool:
+    """Marker + overlay dir + .sif, and the overlay was baked by the current kit_bootstrap.sh (the bake leaves the
+    script's changes to the image in the overlay)."""
     return (bake_marker(root, docker_image).is_file() and overlay_dir(root, docker_image).is_dir()
-            and sif_path(root, docker_image).is_file())
+            and sif_path(root, docker_image).is_file()
+            and read_json(bake_marker(root, docker_image)).get("kit_bootstrap_sha256") == bootstrap_sha256())
 
 
 def read_json(fp: Path) -> dict:
@@ -119,6 +135,28 @@ def trial_argv(args: tuple[str, ...], extra: list[str]) -> tuple[str, ...]:
     if args[:1] != ("exec",) or args.count(HARBOR_BOOTSTRAP_CMD) != 1:
         raise RuntimeError(f"kit apptainer backend: unexpected harbor singularity command (no {HARBOR_BOOTSTRAP_CMD!r})")
     return ("exec", *extra, *(KIT_BOOTSTRAP_CMD if a == HARBOR_BOOTSTRAP_CMD else a for a in args[1:]))
+
+
+def staged_server_path(args: tuple[str, ...]) -> Path:
+    """Host path of harbor's staged server copy, from the `-B <staging dir>:/staging` bind of harbor's command."""
+    for flag, val in zip(args, args[1:]):
+        if flag == "-B" and val.endswith(":/staging"):
+            return Path(val[: -len(":/staging")]) / STAGED_SERVER
+    raise RuntimeError("kit apptainer backend: no -B <dir>:/staging bind in harbor's singularity command")
+
+
+def server_source_with_image_path(text: str) -> str:
+    """harbor's server.py source -> the same without the PATH prefix (see SERVER_PATH_PREFIX). Idempotent; raises
+    when the source is neither harbor's (prefix present) nor already changed."""
+    if text.startswith(KIT_SERVER_MARK):
+        return text
+    if SERVER_PATH_PREFIX not in text:
+        raise RuntimeError(f"kit apptainer backend: harbor's server.py has no {SERVER_PATH_PREFIX!r}; check the PATH handling")
+    return KIT_SERVER_MARK + text.replace(SERVER_PATH_PREFIX, "")
+
+
+def use_image_path(staged_server: Path) -> None:
+    staged_server.write_text(server_source_with_image_path(staged_server.read_text()))
 
 
 # Printed by the bake: server deps import, tmux found, and whether python3 is on PATH / at /usr/bin/python3.
