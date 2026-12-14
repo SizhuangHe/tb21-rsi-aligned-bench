@@ -24,8 +24,9 @@ ROOT_ENV = "RSI_KIT_APPTAINER_ROOT"  # how the harbor process gets APPTAINER_ROO
 TRIAL_TAG_VAR = "RSI_KIT_TRIAL"  # set in every trial container; used to find its processes on stop
 APT_CONF_NAME = "99harbor-apt"
 # With --fakeroot and no /etc/subuid entry only uid 0 is mapped. apt's sandbox user _apt (uid 42) and the image's
-# _apt-owned /var/cache/apt/archives/partial are then unusable, so apt runs as root and downloads into /tmp.
-APT_CONF_TEXT = 'APT::Sandbox::User "root";\nDir::Cache::Archives "/tmp/";\n'
+# _apt-owned dirs are then unusable: /var/cache/apt/archives/partial (all images) and /var/lib/apt/lists/partial
+# (Debian images). So apt runs as root, downloads into /tmp and keeps package lists in /var/tmp.
+APT_CONF_TEXT = 'APT::Sandbox::User "root";\nDir::Cache::Archives "/tmp/";\nDir::State::Lists "/var/tmp/";\n'
 # harbor passes --no-mount bind-paths, which also drops the host /etc/resolv.conf (no DNS in the container).
 RESOLV_CONF = "/etc/resolv.conf"
 NO_MOUNT = "home,tmp,bind-paths"  # harbor's default singularity_no_mount
