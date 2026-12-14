@@ -360,6 +360,26 @@ def main() -> int:
         so0 = copy.deepcopy(so_up)
         runner.apply_pluginrsi_d1(so0, {**_pr_params(57), "solver_max_output_tokens": None})
         assert so0["solver"] == {**so_up["solver"], "model": "m"}
+        # PluginRSI whole-evaluation / whole-branch wall-clock limits: off below upstream concurrency (their 3600 s
+        # held-out limit includes the slot queue: 90 rows at 6 slots need ~10k-13.5k s); kept at upstream concurrency.
+        # Per-trial and per-proposal limits are never touched.
+        assert (_yv("concurrency"), _yv("evaluation_timeout_seconds"), _yv("local_timeout_seconds"),
+                _yv("local_branch_timeout_seconds")) == ("128", "3600", "7200", "9000")
+        to_up = copy.deepcopy(pr_d_up)
+        to_up["evaluation"].update(evaluation_timeout_seconds=3600, local_timeout_seconds=7200, task_timeout_seconds=1200,
+                                   verifier_timeout_seconds=600, worker_initialization_timeout_seconds=600)
+        to_up["search"]["local_branch_timeout_seconds"] = 9000
+        to_up["proposer"]["timeout_seconds"] = 1800
+        for conc, want in ((6, (None, None, None)), (127, (None, None, None)), (128, (3600, 7200, 9000)), (256, (3600, 7200, 9000))):
+            to = copy.deepcopy(to_up)
+            runner.apply_pluginrsi_d1(to, {**_pr_params(57), "concurrency": conc})
+            ev_t = to["evaluation"]
+            assert (ev_t["evaluation_timeout_seconds"], ev_t["local_timeout_seconds"],
+                    to["search"]["local_branch_timeout_seconds"]) == want, (conc, ev_t)
+            assert (ev_t["task_timeout_seconds"], ev_t["verifier_timeout_seconds"], ev_t["worker_initialization_timeout_seconds"],
+                    to["proposer"]["timeout_seconds"], ev_t["concurrency"]) == (1200, 600, 600, 1800, conc), (conc, ev_t)
+        # keys absent upstream stay absent (schema default None)
+        assert "evaluation_timeout_seconds" not in so0["evaluation"] and "local_branch_timeout_seconds" not in so0["search"]
         # per-trial compose project: the adapter (loaded with a stub harbor) and runner.pluginrsi_compose_project
         # give the same project name; cleanup removes only containers of this run's attempts
         import importlib.util, types

@@ -1423,7 +1423,8 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     Search settings stay upstream (feedback_batch_size 20, local_failure_tasks 10, offspring_per_phase 8,
     recomposition_offspring 1, parallel_heldout true, proposer concurrency 20 and reasoning_effort xhigh) except:
     iterations = p["iters"] (user: 20, upstream 15); task files = the aligned 57 train rows (k=1) and the 30 held-out
-    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; local Docker with a per-trial compose project; models.
+    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY, and below upstream's 128 the three whole-evaluation /
+    whole-branch wall-clock limits are off; local Docker with a per-trial compose project; models.
     max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
     errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
     Smoke tests with fewer train rows than feedback_batch_size (S2): upstream refuses such a config
@@ -1451,6 +1452,18 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     ev["feedback_tasks"] = p["train_jsonl"]
     ev["selection_tasks"] = p["train_jsonl"]
     ev["heldout_tasks"] = p["heldout_jsonl"]
+    # Wall-clock limits on a whole evaluation (screening: local_timeout_seconds; feedback, selection and held-out:
+    # evaluation_timeout_seconds; evaluation/runner.py:140) and on a whole mutation branch (proposal + screening:
+    # search.local_branch_timeout_seconds; search/mutation.py:133) include the wait for one of the
+    # evaluation.concurrency worker slots. Upstream sized them for its 128 slots. With fewer slots the wait grows with
+    # the queue (90 held-out rows at 6 slots: ~10k-13.5k s, limit 3600 s) and with whatever else runs in parallel, so
+    # no fixed value fits. Below upstream concurrency they are off (None, the schema default). Each trial (worker
+    # phase limits) and each proposal (proposer.timeout_seconds) keep their own upstream limits.
+    if int(p["concurrency"]) < int(ev["concurrency"]):
+        for sect, key in ((ev, "evaluation_timeout_seconds"), (ev, "local_timeout_seconds"),
+                          (se, "local_branch_timeout_seconds")):
+            if key in sect:
+                sect[key] = None
     ev["concurrency"] = int(p["concurrency"])
     bo = ev.setdefault("benchmark_options", {})
     # Local Docker with one compose project per trial. PluginRSI names every Harbor trial "trial"
@@ -2204,7 +2217,6 @@ def main() -> int:
     ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
     ap.add_argument("--iters", type=int, default=None, help="Override ITERATIONS")
-    ap.add_argument("--max-cost-usd", type=float, default=None, help="Override MAX_COST_USD outer budget stop")
     ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS (0 = no limit; one command wraps a whole search)")
     ap.add_argument("--skip-done", action="store_true", help="Skip (framework, model) pairs that already have rounds.json")
     args = ap.parse_args()
@@ -2217,8 +2229,6 @@ def main() -> int:
         x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()
     ]
     iters = args.iters if args.iters is not None else int(cfg.get("ITERATIONS", "20"))
-    max_cost = args.max_cost_usd if args.max_cost_usd is not None else float(cfg.get("MAX_COST_USD", "50.0"))
-    cfg["MAX_COST_USD"] = str(max_cost)
     if args.max_run_seconds is not None:
         cfg["MAX_RUN_SECONDS"] = str(args.max_run_seconds)
     if args.skip_done:
@@ -2239,7 +2249,7 @@ def main() -> int:
 
         print(
             f"=== Planned Sweep: {len(targets)} framework(s) x {len(specs)} model(s) = {len(targets) * len(specs)} runs "
-            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
+            f"({iters} rounds each | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
         )
         if "modularrsi" in targets:
             m_tasks = len(aligned_train_pick(cfg)) or int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
@@ -2251,10 +2261,7 @@ def main() -> int:
             print(f"[note] modularrsi TB2.1 paper setup: {n_slots} slot(s) x {m_tasks} tasks x {ep} epochs x {k_att} attempts = {n_slots * m_tasks * ep * k_att} Docker trials/model (REFLECT_EVERY={ref_ev})")
 
         cumulative_cost_usd = 0.0
-        budget_stopped = False
         for fw in targets:
-            if budget_stopped:
-                break
             if fw not in RUNNERS:
                 print(f"[warn] Unknown framework: {fw} (run ./rsi_kit.sh list)")
                 continue
@@ -2270,13 +2277,6 @@ def main() -> int:
                 if args.skip_done and all(fp.exists() for fp in done_fps):
                     print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in done_fps)}")
                     continue
-                if max_cost > 0 and cumulative_cost_usd >= max_cost:
-                    print(
-                        f"[BUDGET STOP] Cumulative logged sweep cost (${cumulative_cost_usd:.2f}) >= "
-                        f"MAX_COST_USD (${max_cost:.2f}); stopping before {pair_id}."
-                    )
-                    budget_stopped = True
-                    break
                 print(f"\n================ RUNNING {fw} | proposer={eff_prop} | solver={eff_solv} | {iters}r ================")
                 t0 = time.time()
                 try:

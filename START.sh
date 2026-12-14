@@ -107,7 +107,6 @@ EVOLVE_EFFORT=high
 MODELS=$MODELS
 META_HARNESS_PROPOSER_BACKEND=litellm
 ITERATIONS=$ITERS
-MAX_COST_USD=50.0
 MAX_RUN_SECONDS=0
 SAME_SOLVER=1
 GEMINI_SOLVER_MODEL=gemini-4-hydrogen
@@ -123,8 +122,8 @@ chmod 600 "$CFG"
 echo ""
 echo "Saved $CFG (chmod 600)."
 echo "[IMPORTANT — Cost & Safety]"
-echo "  1. None of the 4 core frameworks enforce an in-loop USD cap. Set a spend cap in your Gemini/Anthropic console BEFORE launching 20-round sweeps."
-echo "  2. Run a 2-3 round smoke test first to measure actual per-round spend: ./rsi_kit.sh run --iters 3 meta-harness"
+echo "  1. Neither the 4 core frameworks nor this kit stop a run on USD spend. Set a spend cap in your Gemini/Anthropic console BEFORE launching 20-round sweeps."
+echo "  2. Run the small smoke test first (README.txt section 3, step 2: own config and work dir) to check the setup and measure spend."
 echo "  3. meta-harness (default litellm proposer) runs model-written bash and Python on the host; its file tools stay inside the tb2 workspace, its bash tool does not; AHE/ModularRSI execute agent code in Docker (AHE uses bwrap for evolve agent). Run in a dedicated VM or non-privileged account."
 echo ""
 echo "Checking environment & querying live available Gemini 4 / Claude 5 models..."

@@ -39,7 +39,7 @@ Trials per model (one run of each method):
 | AHE | 20 x 57 x 2 = 2,280 | (20 + 1) x 30 x 3 = 1,890 |
 | ModularRSI | 5 slots x 57 x 4 epochs x 2 = 2,280, plus sanity-gate trials | at most (21 + 1) x 30 x 3 = 1,980; identical rounds are reused |
 
-PluginRSI `max_task_rollouts` = (4,397 + 1,890) x (1 + infra_retry_attempts 1) = 12,574. Note: upstream `evaluation_timeout_seconds` is 3600 per evaluation, and the selection (57 rows) and held-out (90 rows) evaluations share `CONCURRENCY` slots; with 6 slots, rows not done within 3600 s count as invalid.
+PluginRSI `max_task_rollouts` = (4,397 + 1,890) x (1 + infra_retry_attempts 1) = 12,574. Upstream's 3600 s limit per evaluation was sized for 128 slots; below `CONCURRENCY` 128 it is off (see Setup and smoke-test notes).
 
 The upstream sources and the TB2.1 tasks are in this repo, so `download` does not clone them from GitHub. Still needed from the network: Python packages (PyPI, unless an `offline_bundle/wheels/` dir is added; Meta-Harness `uv sync` gets terminal-bench 0.2.18 from PyPI, because `download` drops the upstream git pin whose commit is gone from GitHub); GitHub for the AHE agent install inside each task container; Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub); apt and the astral.sh uv installer inside the task containers during tests (86 of 87 tasks install packages at test time); Hugging Face for 2 train tasks; and the model APIs. Details with file references: README.txt section 2.
 
@@ -55,6 +55,7 @@ The upstream sources and the TB2.1 tasks are in this repo, so `download` does no
 - AHE effort: with `AHE_API_TYPE=openai_chat_completion` (default) `SOLVER_EFFORT` / `EVOLVE_EFFORT` are sent as `reasoning_effort`; Chat Completions has no `reasoning` argument. With `openai_responses` they are sent as upstream's `reasoning: {effort}`.
 - PluginRSI JSON mode: upstream's proposer asks for `response_format: json_object`, which Anthropic's OpenAI-compatible endpoint rejects. `PLUGINRSI_CHAT_JSON_MODE=auto` (default) sets upstream's `chat_json_mode: prompt` for a `claude-*` proposer. `native` or `prompt` overrides.
 - PluginRSI solver output cap: upstream allows 8192 output tokens per solver call. A Claude solver sometimes writes one tool call longer than that; the endpoint then returns no text and no tool call, and the attempt counts as an infra error. `PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS=auto` (default) uses 32768 for a `claude-*` solver and upstream's 8192 for other models. `upstream` or a number overrides. The per-request timeout grows with it (360 s per 32768 tokens, at least upstream's 180 s).
+- PluginRSI whole-run time limits: upstream limits one evaluation (3600 s for feedback, selection and held-out; 7200 s for screening) and one mutation branch (9000 s). They were sized for 128 concurrent slots and include the wait for a slot. Below `CONCURRENCY` 128 the queue is longer (90 held-out rows at 6 slots take about 10,000-13,500 s), so these three limits are off (None, the upstream schema default). Each trial and each proposal keep their own limits (init 600, solve 1200, verify 600, infra 600 s; proposal 1800 s).
 - AHE target pass rate: AHE stops before its evolve step once the search pass rate reaches upstream's 0.95. `AHE_TARGET_PASS_RATE` (empty = upstream) can set it; smoke tests whose few tasks all pass use 1.01 so the evolve step runs.
 - Not changed: AHE's evolve agent (`evolve_agent.yaml`, 0.7), agent debugger (0.4), explore agents (0.2) and its context-compaction summary call (0) also send a temperature to the proposer model. Upstream has no switch for them. The Meta-Harness proposer, the ModularRSI editor and composer, and PluginRSI send no temperature.
 - Meta-Harness: before each search, the run's own earlier `logs/<run>/`, `jobs/<run>/` and non-baseline `agents/*.py` are moved (not deleted) to `work/mh_archive/<run>.prev<N>/`.
@@ -83,17 +84,17 @@ README.txt              full kit guide (Chinese)
 ## Start
 
 ```bash
-git clone git@github.com:SizhuangHe/tb21-rsi-aligned-bench.git   # or: git clone tb21-rsi-aligned-bench.bundle
+git clone git@github.com:SizhuangHe/tb21-rsi-aligned-bench.git   # or: git clone tb21-rsi-aligned-bench.bundle tb21-rsi-aligned-bench
 cd tb21-rsi-aligned-bench
 ./rsi_kit.sh selftest        # no API calls, no Docker
 ./START.sh                   # writes config.env (API keys, models)
 ./rsi_kit.sh check
+# smoke test first, with its own config.smoke.env and work-smoke/: README.txt section 3, step 2
 ./rsi_kit.sh download        # copies sources from offline_bundle/, builds venvs
-./rsi_kit.sh run --iters 2 --models claude-haiku-5-5 meta-harness   # smoke test first
 ./rsi_kit.sh run
 ```
 
-Without GitHub access, carry in a git bundle file instead of cloning from GitHub. Later updates can come in the same way (`git fetch <new>.bundle main && git merge FETCH_HEAD`).
+Without GitHub access, carry in a git bundle file instead of cloning from GitHub. Make it from a local `main` branch: `git bundle create tb21-rsi-aligned-bench.bundle main` (a bundle of `origin/main` clones as an empty repo). Later updates come in the same way (`git fetch <new>.bundle main && git merge --ff-only FETCH_HEAD`).
 
 ## Notes
 
