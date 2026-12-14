@@ -30,6 +30,8 @@ ModularRSI: a sidecar copies each slot's `archive.json` at every reflection (`wo
 
 Each row of `rounds.json` also has `cum_search_trials`, `cum_search_tokens`, `cum_search_cost_usd`: all search work up to the end of iteration r (held-out runs not included). `cum_search_missing` lists what the method does not log; those sums are then lower bounds.
 
+PluginRSI rows also have `candidate_status` (the round candidate's slot status: `seed`, `evaluated`, `rejected`, `no_recomposition_candidate`, ...) and `accepted` (the candidate is the incumbent after the round). A candidate rejected before evaluation (for example its proposer ran out of `max_calls`) has empty size, LOC and diff cells: its files on disk are unfinished work, not a harness of the run. Both columns are the last two of `rounds.csv` (26 columns) and are empty for the other methods.
+
 Trials per model (one run of each method):
 
 | Method | Search trials | Held-out trials |

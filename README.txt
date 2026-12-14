@@ -117,4 +117,4 @@
    ```
 4. **手机拍屏幕回传给 Sizhuang**：
    - 打开 `work/report/PHOTO_SUMMARY.html`：先拍一次趋势图和汇总表，再把浏览器缩小（Cmd 或 Ctrl 加减号），直到最宽的一行 CSV 能整行显示在屏幕上，然后从上到下拍 **`rounds.csv`** 这一节，保证每一行都至少在一张照片里完整出现；照片可以互相重叠。
-   - 数字由 Sizhuang 从照片里读回。`rounds.csv` 是 24 列，最后 3 列是累计搜索计算量；同一份文件也在 `work/report/rounds.csv`。
+   - 数字由 Sizhuang 从照片里读回。`rounds.csv` 是 26 列：倒数第 3–5 列是累计搜索计算量，最后 2 列是 PluginRSI 的 `candidate_status`（本轮候选的状态，如 `seed`、`evaluated`、`rejected`、`no_recomposition_candidate`）和 `accepted`（本轮结束后它是否成为当前最好的候选），其他方法这两列为空。没评测就被拒的候选（比如 proposer 用完 `max_calls`）体积、LOC 和增删列为空：磁盘上的文件是没做完的半成品，不是这次运行的 harness。同一份文件也在 `work/report/rounds.csv`。
