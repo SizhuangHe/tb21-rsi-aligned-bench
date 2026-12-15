@@ -822,6 +822,17 @@ def refresh_ahe_evo_run(repos_dir: Path, bundle: Path | None) -> None:
                         ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
 
 
+def refresh_modularrsi(repos_dir: Path, bundle: Path | None) -> None:
+    """Copy the bundled ModularRSI source over a reused repos/modularrsi checkout (not .venv), so a work dir set up
+    before a `git pull` runs the current code. The venv has it as an editable install (`pip install -e .`, a .pth
+    pointing at src/), so no reinstall is needed."""
+    src = bundle / "repos" / "modularrsi" if bundle else None
+    dest = repos_dir / "modularrsi"
+    if src and src.is_dir() and dest.is_dir():
+        shutil.copytree(src, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".venv", "__pycache__"))
+        print(f"[modularrsi] refreshed {dest} from {src}")
+
+
 def framework_ready(wr: Path, fw: str) -> bool:
     """True when download_frameworks already set up fw in this work dir: the interpreter the run_* function uses exists.
     AHE with the staged ahe-evo-run adapter runs from ahe-evo-run/.venv (repos/ahe/.venv only without the adapter)."""
@@ -2367,6 +2378,7 @@ def main() -> int:
         specs = parse_model_specs(cfg, args.models)
         wr = work_root(cfg)
         wr.mkdir(parents=True, exist_ok=True)
+        missing: list[str] = []
         if args.action == "smoke":
             print(f"[smoke] WORK_ROOT={wr} train ids={cfg['ALIGNED_TRAIN_IDS']}")
             missing = [fw for fw in targets if fw in FRAMEWORK_META and not framework_ready(wr, fw)]
@@ -2374,6 +2386,8 @@ def main() -> int:
                 download_frameworks(cfg, missing)
             if "ahe" in targets and "ahe" not in missing:
                 refresh_ahe_evo_run(wr / "repos", offline_bundle_dir(cfg))
+        if "modularrsi" in targets and "modularrsi" not in missing:
+            refresh_modularrsi(wr / "repos", offline_bundle_dir(cfg))
         status_path = wr / "run_status.json"
         status: dict[str, Any] = json.loads(status_path.read_text()) if status_path.exists() else {}
 

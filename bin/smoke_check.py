@@ -54,6 +54,72 @@ def _budget_exceeded(wr: Path, run_name: str, cid: str) -> bool | None:
     return False
 
 
+# ModularRSI writes "[agent_loop:<variant>] run → finished success=... failure_tag=<tag>" at the end of every agent
+# session: to trial.log for a solver trial, and to agent.extra.module_trace in trajectory.json (tracing.py).
+RUN_END_RE = re.compile(r"\[agent_loop:[^\]]*\] run \S+ finished success=\w+ failure_tag=(\S+)")
+SOLVER_FAIL_TAGS = ("parse_error", "llm_call_failed")
+
+
+def _solver_trial_tags(root: Path) -> list[str]:
+    """failure_tag ('None' = finished fine) of each ModularRSI solver trial under root, read from trial.log."""
+    tags = []
+    for tl in sorted(root.rglob("trial.log")) if root.is_dir() else []:
+        found = RUN_END_RE.findall(tl.read_text(errors="ignore"))
+        if found:
+            tags.append(found[-1])
+    return tags
+
+
+def _editor_errors(arch_root: Path) -> tuple[int, list[str]]:
+    """(number of editor sessions, one line per session that ended with an LLM error). Sessions are the dirs in
+    editor_logs/. Error text: first line of editor_errors.log (run_editor.py); else failure_tag=llm_call_failed at the
+    end of the session's module_trace in trajectory.json."""
+    ed = arch_root / "editor_logs"
+    sessions = sorted(d for d in ed.iterdir() if d.is_dir()) if ed.is_dir() else []
+    errs = []
+    for d in sessions:
+        elog = d / "editor_errors.log"
+        lines = [ln for ln in elog.read_text(errors="ignore").splitlines() if " ERROR " in ln] if elog.is_file() else []
+        if lines:
+            errs.append(f"{d.name}: {lines[0].split(' ERROR ', 1)[1][:200]}")
+            continue
+        try:
+            trace = json.loads((d / "trajectory.json").read_text())["agent"]["extra"]["module_trace"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        ends = [RUN_END_RE.search(f"[{t.get('module')}] {t.get('call')} {t.get('summary')}") for t in trace
+                if isinstance(t, dict)]
+        tags = [m.group(1) for m in ends if m]
+        if tags and tags[-1] == "llm_call_failed":
+            errs.append(f"{d.name}: failure_tag=llm_call_failed (no editor_errors.log)")
+    return len(sessions), errs
+
+
+def modularrsi_artifact_fails(wr: Path, run_name: str, merged: bool) -> tuple[list[str], list[str]]:
+    """(fails, notes) from the ModularRSI work files that rounds.json does not cover. A slot run
+    (modularrsi_out/<run_name>): FAIL when an editor session ended with an LLM error (e.g. HTTP 400), or when every
+    solver trial ended with failure_tag parse_error / llm_call_failed. __merged (modularrsi_heldout/<run without
+    _merged>): FAIL when every held-out trial ended that way."""
+    fails: list[str] = []
+    notes: list[str] = []
+    root = wr / "modularrsi_heldout" / run_name.replace("_merged_", "_", 1) if merged else wr / "modularrsi_out" / run_name
+    if not root.is_dir():
+        return fails, notes
+    if not merged:
+        n_sess, errs = _editor_errors(root)
+        if errs:
+            fails.append(f"editor LLM error in {len(errs)}/{n_sess} session(s), first: {errs[0]}")
+    tags = _solver_trial_tags(root)
+    bad = [t for t in tags if t in SOLVER_FAIL_TAGS]
+    what = "held-out" if merged else "solver"
+    if tags and len(bad) == len(tags):
+        counts = ", ".join(f"{t}={bad.count(t)}" for t in SOLVER_FAIL_TAGS if t in bad)
+        fails.append(f"all {len(tags)} {what} trials ended with failure_tag {counts}")
+    elif bad:
+        notes.append(f"{len(bad)}/{len(tags)} {what} trials ended with failure_tag parse_error or llm_call_failed")
+    return fails, notes
+
+
 def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list[list[str]],
               slot: bool = False) -> tuple[bool, list[str]]:
     """slot=True: a ModularRSI slot run. Held-out runs only on <pair>__merged, and a slot without a promotion has
@@ -136,6 +202,10 @@ def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list
                     fails.append(f"round {r.get('round')}: all {ne} held-out trials crashed")
                 else:
                     notes.append(f"round {r.get('round')}: {ne} held-out trial(s) crashed")
+    if fw == "modularrsi":
+        art_fails, art_notes = modularrsi_artifact_fails(wr, str(run_name), merged=not slot)
+        fails += art_fails
+        notes += art_notes
     for k in CUM_KEYS:
         a, b = _num(summ.get(k + "_end")), _num(cell(last, k))
         if a != b:

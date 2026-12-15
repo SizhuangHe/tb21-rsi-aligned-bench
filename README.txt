@@ -67,6 +67,7 @@
    - AHE 的 effort：`AHE_API_TYPE=openai_chat_completion`（默认）时，`SOLVER_EFFORT` / `EVOLVE_EFFORT` 以 `reasoning_effort` 发出（Chat Completions 没有 `reasoning` 参数）；`openai_responses` 时按上游的 `reasoning: {effort}` 发。
    - PluginRSI 的 JSON 模式：上游 proposer 要求 `response_format: json_object`，Anthropic 的 OpenAI 兼容端点不接受。`PLUGINRSI_CHAT_JSON_MODE=auto`（默认）在 proposer 是 `claude-*` 时用上游的 `chat_json_mode: prompt`。设 `native` 或 `prompt` 可以覆盖。
    - PluginRSI 的 proposer：上游用 `json_proposer`（`response_format: json_object`）。Gemini 4 冒烟测试里两个模型用它都是 8 个本地提案全部无效；上游的 `structured_proposer`（`json_schema`）能正常改代码。`PLUGINRSI_PROPOSER=auto`（默认）在 proposer 是 `gemini-*` 时用 `structured_proposer`，其他模型保持上游的命令。设 `json` 或 `structured` 可以覆盖。proposer 是 `claude-*` 时用 `structured` 还要设 `PLUGINRSI_CHAT_JSON_MODE=native`。
+   - ModularRSI 用 Gemini：Gemini 4 冒烟里 editor 每次都报 HTTP 400（"Requests ending with a model turn are not supported"）。editor 某次回复没有动作时，下一条 user 消息是空的；模型名含 `gemini` 时，自带的 `harbor/llms/lite_llm.py` 改发 `(no output)`。同样只对这些模型：回复是多段文字的列表时拼成一段，开头的 `<thought>...</thought>` 移到 reasoning 里再解析。其他模型的请求和回复不变。editor 的报错另写到 `editor_logs/<session>/editor_errors.log`。
    - PluginRSI 的 proposer 调用预算：Gemini 4 冒烟里 8 个变异分支全是只读、没有 `write_file`，一半撞 `BudgetExceeded`。`PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS`（上游 0）和 `PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES`（上游配置 196608）：`auto` 对 gemini-* proposer 取 8 和 524288，其他模型不变；可填 `upstream` 或整数。
    - PluginRSI 的 solver 输出上限：上游每次 solver 调用最多输出 8192 token。Claude solver 有时一次工具调用就超过这个长度，端点于是既不返回文字也不返回工具调用，这次 attempt 记为 infra error。`PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS=auto`（默认）在 solver 是 `claude-*` 时用 32768，其他模型保持上游的 8192；设 `upstream` 或一个数字可以覆盖。单次请求超时随之放宽（每 32768 token 360 秒，不低于上游的 180 秒）。
    - PluginRSI 的整体时限：上游给一次评测（feedback、selection、held-out 3600 秒，筛选 7200 秒）和一个变异分支（9000 秒）设了总时限，按 128 个并发槽位定的，时间里包括排队等槽位。`CONCURRENCY` 低于 128 时排队变长（6 个槽位评 90 行 held-out 要约 10000–13500 秒），所以这三个总时限关掉（上游 schema 的默认值 None）。每个试验和每次提案自己的时限不变（初始化 600、求解 1200、验证 600、infra 600 秒；提案 1800 秒）。
@@ -105,6 +106,7 @@
    ./rsi_kit.sh smoke --models claude-haiku-5-5 ahe    # 只测某个模型 / 某几个方法
    ./rsi_kit.sh smoke-check                            # 只重新检查已跑完的 work-smoke/，不重跑
    ```
+   `smoke` 和 `run` 会把 `offline_bundle/repos/modularrsi/` 复制到已有的 `repos/modularrsi/`（不动 `.venv`），`git pull` 之后用的是新代码。smoke-check 另外读 ModularRSI 的日志：editor 有一次 LLM 报错，或 solver / held-out 的 trial 全部以 `parse_error` / `llm_call_failed` 结束，都算 FAIL。
    train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改；ModularRSI 的 `MODULARRSI_REFLECT_EVERY` 自动等于 train 题数（1 个 epoch），可用 `SMOKE_MODULARRSI_REFLECT_EVERY` 改。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
 3. **全量 20 轮**：
    ```bash
