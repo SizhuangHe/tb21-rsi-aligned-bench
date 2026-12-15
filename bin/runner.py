@@ -249,6 +249,8 @@ def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
 
     SMOKE_TRAIN_IDS and SMOKE_WORK_ROOT: environment first, then the config file, then the default
     (SMOKE_TRAIN_IDS above; <kit>/work-smoke). WORK_ROOT of the config is the full run's dir and is ignored.
+    SMOKE_MODULARRSI_REFLECT_EVERY (same rule; default = number of smoke train ids) sets MODULARRSI_REFLECT_EVERY, so
+    ModularRSI runs 1 epoch (ceil(iters * reflect_every / tasks)) instead of 5 with the full run's 10.
     """
     out = dict(cfg)
     pick = lambda k, default: (env.get(k, "").strip() or cfg.get(k, "").strip() or default)  # noqa: E731
@@ -257,6 +259,8 @@ def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
         "ALIGNED_TRAIN_IDS": pick("SMOKE_TRAIN_IDS", SMOKE_TRAIN_IDS),
         "WORK_ROOT": pick("SMOKE_WORK_ROOT", str(KIT_DIR / "work-smoke")),
     })
+    n_ids = len([t for t in out["ALIGNED_TRAIN_IDS"].split(",") if t.strip()])
+    out["MODULARRSI_REFLECT_EVERY"] = pick("SMOKE_MODULARRSI_REFLECT_EVERY", str(n_ids))
     return out
 
 
@@ -809,6 +813,29 @@ def ahe_adb_use_local_nexau(adb_src: Path, bundle: Path | None = None) -> bool:
     return True
 
 
+def refresh_ahe_evo_run(repos_dir: Path, bundle: Path | None) -> None:
+    """ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
+    gets the current ahe_evo.py and install_nexau_evo.sh.j2."""
+    evo_src = bundle / "ahe_local_docker" / "ahe-evo-run" if bundle else None
+    if evo_src and evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
+        shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+
+
+def framework_ready(wr: Path, fw: str) -> bool:
+    """True when download_frameworks already set up fw in this work dir: the interpreter the run_* function uses exists.
+    AHE with the staged ahe-evo-run adapter runs from ahe-evo-run/.venv (repos/ahe/.venv only without the adapter)."""
+    r = wr / "repos"
+    py = {"meta-harness": r / "meta-harness" / "reference_examples" / "terminal_bench_2" / ".venv" / "bin" / "python",
+          "pluginrsi": r / "pluginrsi" / ".venv" / "bin" / "python",
+          "modularrsi": r / "modularrsi" / ".venv" / "bin" / "python"}
+    if fw == "ahe":
+        evo = r / "ahe-evo-run"
+        return (r / "ahe").is_dir() and ((evo / ".venv" / "bin" / "python").exists() if evo.is_dir()
+                                         else (r / "ahe" / ".venv" / "bin" / "python").exists())
+    return py[fw].exists()
+
+
 def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
     wr = work_root(cfg)
     repos_dir = wr / "repos"
@@ -849,12 +876,7 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
                     if src_sub.is_dir() and not dst_sub.exists():
                         print(f"[offline] Staging {sub_nm} -> {dst_sub}")
                         shutil.copytree(src_sub, dst_sub)
-                # ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
-                # gets the current ahe_evo.py and install_nexau_evo.sh.j2.
-                evo_src = bundle / "ahe_local_docker" / "ahe-evo-run"
-                if evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
-                    shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
-                                    ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+                refresh_ahe_evo_run(repos_dir, bundle)
             evo_dir = repos_dir / "ahe-evo-run"
             if evo_dir.is_dir():
                 py = ensure_venv(evo_dir / ".venv")
@@ -2303,9 +2325,11 @@ def main() -> int:
         wr.mkdir(parents=True, exist_ok=True)
         if args.action == "smoke":
             print(f"[smoke] WORK_ROOT={wr} train ids={cfg['ALIGNED_TRAIN_IDS']}")
-            missing = [fw for fw in targets if fw in FRAMEWORK_META and not (wr / "repos" / fw).is_dir()]
+            missing = [fw for fw in targets if fw in FRAMEWORK_META and not framework_ready(wr, fw)]
             if missing:
                 download_frameworks(cfg, missing)
+            if "ahe" in targets and "ahe" not in missing:
+                refresh_ahe_evo_run(wr / "repos", offline_bundle_dir(cfg))
         status_path = wr / "run_status.json"
         status: dict[str, Any] = json.loads(status_path.read_text()) if status_path.exists() else {}
 

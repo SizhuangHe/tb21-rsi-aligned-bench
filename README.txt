@@ -104,7 +104,7 @@
    ./rsi_kit.sh smoke --models claude-haiku-5-5 ahe    # 只测某个模型 / 某几个方法
    ./rsi_kit.sh smoke-check                            # 只重新检查已跑完的 work-smoke/，不重跑
    ```
-   train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
+   train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改；ModularRSI 的 `MODULARRSI_REFLECT_EVERY` 自动等于 train 题数（1 个 epoch），可用 `SMOKE_MODULARRSI_REFLECT_EVERY` 改。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
 3. **全量 20 轮**：
    ```bash
    ./rsi_kit.sh download

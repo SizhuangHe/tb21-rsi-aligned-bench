@@ -95,6 +95,9 @@ def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list
             fails.append(f"round {n}: score_test empty")
         else:
             no_harness.append(n)
+    no_h1 = not slot and "1" in no_harness  # round 1 must be an evaluated harness; other rows may lack one
+    if no_h1:
+        no_harness.remove("1")
     if no_harness:
         notes.append("no harness, score_test empty: round " + ",".join(no_harness))
     if fw == "pluginrsi" and "1" in by_round:
@@ -108,7 +111,11 @@ def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list
             be = _budget_exceeded(wr, str(run_name), cid) if cid else None
             why.append("BudgetExceeded" if be else "run dir not found" if be is None else "no BudgetExceeded")
             msg += f" ({', '.join(why)})"
-        notes.append(f"{msg}, accepted={acc or 'None'}")
+        msg += f", accepted={acc or 'None'}"
+        (fails if no_h1 else notes).append(msg + (", no evaluated harness" if no_h1 else ""))
+        no_h1 = False
+    if no_h1:
+        fails.append("round 1: no evaluated harness (loc_total or score_test empty)")
     last = rows[-1]
     summ = payload.get("summary") or {}
     for k in CUM_KEYS:
@@ -129,6 +136,7 @@ def check_workdir(wr: Path, pairs: list[str] | None = None) -> int:
         # a ModularRSI dir <fw>__<slug>__<slot> belongs to pair <fw>__<slug>
         pair_of = lambda n: "__".join(n.split("__")[:2]) if n.startswith("modularrsi__") else n  # noqa: E731
         pairs += sorted({pair_of(d.name) for d in all_dirs if not any(d.name == p or d.name.startswith(p + "__") for p in pairs)})
+    st = json.loads((wr / "run_status.json").read_text()) if (wr / "run_status.json").is_file() else {}
     csv_data = _read_csv(wr / "report" / "rounds.csv")
     header, csv_rows = csv_data if csv_data else (None, [])
     n_pass = n_fail = 0
@@ -136,6 +144,11 @@ def check_workdir(wr: Path, pairs: list[str] | None = None) -> int:
         print("FAIL: no runs found (no snapshots/ dirs or run_status.json entries)")
         n_fail = 1
     for p in pairs:
+        entry = st.get(p) if isinstance(st.get(p), dict) else None
+        if entry and entry.get("status") != "ok":  # snapshot dirs of a failed run may be stale
+            print(f"FAIL {p}: run status {entry.get('status')}: {str(entry.get('error') or '')[:120]}")
+            n_fail += 1
+            continue
         # ModularRSI writes one dir per slot (<pair>__<slot>) and <pair>__merged
         dirs = [d for d in all_dirs if d.name == p or (p.startswith("modularrsi__") and d.name.startswith(p + "__"))]
         mr = p.startswith("modularrsi__")
