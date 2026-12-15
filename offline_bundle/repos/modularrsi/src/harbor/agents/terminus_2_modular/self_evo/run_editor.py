@@ -47,6 +47,10 @@ def _editor_slot() -> asyncio.Semaphore:
     return sem
 
 
+# Written only when the session logs an error (see run_editor).
+EDITOR_ERROR_LOG = "editor_errors.log"
+
+
 @dataclass
 class EditorRunOutcome:
     success: bool  # True iff: no exception AND editor emitted commit_patch
@@ -170,7 +174,10 @@ async def run_editor(
     logs_dir = logs_dir or Path("editor_logs") / "run"
     logs_dir.mkdir(parents=True, exist_ok=True)
 
-    logger = logging.getLogger("terminus-2-modular-editor")
+    # [rsi-kit patch] One child logger per session, so this session's errors
+    # (e.g. the HTTP error of a failed LLM call) are also kept in
+    # logs_dir/editor_errors.log. Before they reached only the console.
+    logger = logging.getLogger(f"terminus-2-modular-editor.{logs_dir.name}")
 
     resolved_model_info = resolve_model_info(model_info)
     model_name, api_base, api_key, reasoning_effort = editor_endpoint(
@@ -207,6 +214,10 @@ async def run_editor(
     context = AgentContext()
     error_msg: str | None = None
     ran_clean = False
+    error_log = logging.FileHandler(logs_dir / EDITOR_ERROR_LOG, delay=True)
+    error_log.setLevel(logging.ERROR)
+    error_log.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    logger.addHandler(error_log)
     sem = _editor_slot()
     if sem.locked():
         logger.debug(
@@ -226,6 +237,9 @@ async def run_editor(
 
         error_msg = f"{type(exc).__name__}: {exc}\n{traceback.format_exc()}"
         logger.error("editor run failed: %s", error_msg)
+    finally:
+        logger.removeHandler(error_log)
+        error_log.close()
 
     traj_path = logs_dir / "trajectory.json"
     if not traj_path.exists():
