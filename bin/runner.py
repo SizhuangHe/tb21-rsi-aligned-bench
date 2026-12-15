@@ -24,6 +24,8 @@ from typing import Any, Callable
 KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
 sys.path.insert(0, str(BIN_DIR))
+
+import smoke_check  # noqa: E402
 from harbor_scoring import harbor_task_id, score_harbor_trials  # noqa: E402,F401
 from harbor_apptainer import apptainer_layout as al  # noqa: E402
 
@@ -235,6 +237,33 @@ def load_config(path: Path) -> dict[str, str]:
 def work_root(cfg: dict[str, str]) -> Path:
     wr = cfg.get("WORK_ROOT", "").strip()
     return Path(wr).expanduser().resolve() if wr else (KIT_DIR / "work").resolve()
+
+
+# Smoke test: 1 round on 2 train tasks, 1 held-out task. Train ids chosen from lab runs: train tasks where the seed
+# solver failed (cancel-async-tasks: Haiku 1/2 pass, DeepSeek 3/6 pass, median 114-163 s; chess-best-move: DeepSeek
+# 4/6 pass, median 747 s), so PluginRSI has failures to fix, ModularRSI reflects and AHE evolves.
+SMOKE_TRAIN_IDS = "cancel-async-tasks,chess-best-move"
+SMOKE_FRAMEWORKS = ["pluginrsi", "modularrsi", "ahe", "meta-harness"]
+
+
+def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
+    """Config for `smoke`: the user's config plus forced 1-round settings.
+
+    SMOKE_TRAIN_IDS and SMOKE_WORK_ROOT: environment first, then the config file, then the default
+    (SMOKE_TRAIN_IDS above; <kit>/work-smoke). WORK_ROOT of the config is the full run's dir and is ignored.
+    SMOKE_MODULARRSI_REFLECT_EVERY (same rule; default = number of smoke train ids) sets MODULARRSI_REFLECT_EVERY, so
+    ModularRSI runs 1 epoch (ceil(iters * reflect_every / tasks)) instead of 5 with the full run's 10.
+    """
+    out = dict(cfg)
+    pick = lambda k, default: (env.get(k, "").strip() or cfg.get(k, "").strip() or default)  # noqa: E731
+    out.update({
+        "ITERATIONS": "1", "MAX_RUN_SECONDS": "0", "ALIGNED_HELDOUT_TASKS": "1", "AHE_TARGET_PASS_RATE": "1.01",
+        "ALIGNED_TRAIN_IDS": pick("SMOKE_TRAIN_IDS", SMOKE_TRAIN_IDS),
+        "WORK_ROOT": pick("SMOKE_WORK_ROOT", str(KIT_DIR / "work-smoke")),
+    })
+    n_ids = len([t for t in out["ALIGNED_TRAIN_IDS"].split(",") if t.strip()])
+    out["MODULARRSI_REFLECT_EVERY"] = pick("SMOKE_MODULARRSI_REFLECT_EVERY", str(n_ids))
+    return out
 
 
 def offline_bundle_dir(cfg: dict[str, str]) -> Path | None:
@@ -1037,6 +1066,29 @@ def ahe_adb_use_local_nexau(adb_src: Path, bundle: Path | None = None) -> bool:
     return True
 
 
+def refresh_ahe_evo_run(repos_dir: Path, bundle: Path | None) -> None:
+    """ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
+    gets the current ahe_evo.py and install_nexau_evo.sh.j2."""
+    evo_src = bundle / "ahe_local_docker" / "ahe-evo-run" if bundle else None
+    if evo_src and evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
+        shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+
+
+def framework_ready(wr: Path, fw: str) -> bool:
+    """True when download_frameworks already set up fw in this work dir: the interpreter the run_* function uses exists.
+    AHE with the staged ahe-evo-run adapter runs from ahe-evo-run/.venv (repos/ahe/.venv only without the adapter)."""
+    r = wr / "repos"
+    py = {"meta-harness": r / "meta-harness" / "reference_examples" / "terminal_bench_2" / ".venv" / "bin" / "python",
+          "pluginrsi": r / "pluginrsi" / ".venv" / "bin" / "python",
+          "modularrsi": r / "modularrsi" / ".venv" / "bin" / "python"}
+    if fw == "ahe":
+        evo = r / "ahe-evo-run"
+        return (r / "ahe").is_dir() and ((evo / ".venv" / "bin" / "python").exists() if evo.is_dir()
+                                         else (r / "ahe" / ".venv" / "bin" / "python").exists())
+    return py[fw].exists()
+
+
 def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
     wr = work_root(cfg)
     repos_dir = wr / "repos"
@@ -1077,12 +1129,7 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
                     if src_sub.is_dir() and not dst_sub.exists():
                         print(f"[offline] Staging {sub_nm} -> {dst_sub}")
                         shutil.copytree(src_sub, dst_sub)
-                # ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
-                # gets the current ahe_evo.py and install_nexau_evo.sh.j2.
-                evo_src = bundle / "ahe_local_docker" / "ahe-evo-run"
-                if evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
-                    shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
-                                    ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+                refresh_ahe_evo_run(repos_dir, bundle)
             evo_dir = repos_dir / "ahe-evo-run"
             if evo_dir.is_dir():
                 py = ensure_venv(evo_dir / ".venv")
@@ -1680,6 +1727,24 @@ def pluginrsi_chat_json_mode(cfg: dict[str, str], proposer_model: str) -> str | 
     raise ValueError(f"PLUGINRSI_CHAT_JSON_MODE must be auto, native or prompt, got {raw!r}")
 
 
+PLUGINRSI_PROPOSER_MODULES = {"json": "pluginrsi.search.json_proposer",
+                              "structured": "pluginrsi.search.structured_proposer"}
+
+
+def pluginrsi_proposer(cfg: dict[str, str], proposer_model: str) -> str | None:
+    """PLUGINRSI_PROPOSER -> upstream proposer.command module. Upstream runs json_proposer (response_format
+    json_object). Gemini 4 smoke: all 8 local proposals invalid with it on both models (turn 2 returned
+    MALFORMED_FUNCTION_CALL or an undeclared function_call, also with chat_json_mode prompt); upstream's
+    structured_proposer (json_schema) made working edits. auto (default) = structured for a gemini-* proposer,
+    else upstream's command (None = unchanged); json / structured force it."""
+    raw = (cfg.get("PLUGINRSI_PROPOSER", "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return "structured" if strip_provider_prefix(proposer_model).lower().startswith("gemini") else None
+    if raw in PLUGINRSI_PROPOSER_MODULES:
+        return raw
+    raise ValueError(f"PLUGINRSI_PROPOSER must be auto, json or structured, got {raw!r}")
+
+
 PLUGINRSI_CLAUDE_SOLVER_MAX_OUTPUT_TOKENS = 32768
 PLUGINRSI_SECONDS_PER_32K_TOKENS = 360.0
 
@@ -1706,7 +1771,8 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     Search settings stay upstream (feedback_batch_size 20, local_failure_tasks 10, offspring_per_phase 8,
     recomposition_offspring 1, parallel_heldout true, proposer concurrency 20 and reasoning_effort xhigh) except:
     iterations = p["iters"] (user: 20, upstream 15); task files = the aligned 57 train rows (k=1) and the 30 held-out
-    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY; local Docker with a per-trial compose project; models.
+    tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY, and below upstream's 128 the three whole-evaluation /
+    whole-branch wall-clock limits are off; local Docker with a per-trial compose project; models.
     max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
     errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
     Smoke tests with fewer train rows than feedback_batch_size (S2): upstream refuses such a config
@@ -1734,6 +1800,18 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     ev["feedback_tasks"] = p["train_jsonl"]
     ev["selection_tasks"] = p["train_jsonl"]
     ev["heldout_tasks"] = p["heldout_jsonl"]
+    # Wall-clock limits on a whole evaluation (screening: local_timeout_seconds; feedback, selection and held-out:
+    # evaluation_timeout_seconds; evaluation/runner.py:140) and on a whole mutation branch (proposal + screening:
+    # search.local_branch_timeout_seconds; search/mutation.py:133) include the wait for one of the
+    # evaluation.concurrency worker slots. Upstream sized them for its 128 slots. With fewer slots the wait grows with
+    # the queue (90 held-out rows at 6 slots: ~10k-13.5k s, limit 3600 s) and with whatever else runs in parallel, so
+    # no fixed value fits. Below upstream concurrency they are off (None, the schema default). Each trial (worker
+    # phase limits) and each proposal (proposer.timeout_seconds) keep their own upstream limits.
+    if int(p["concurrency"]) < int(ev["concurrency"]):
+        for sect, key in ((ev, "evaluation_timeout_seconds"), (ev, "local_timeout_seconds"),
+                          (se, "local_branch_timeout_seconds")):
+            if key in sect:
+                sect[key] = None
     ev["concurrency"] = int(p["concurrency"])
     bo = ev.setdefault("benchmark_options", {})
     # Local Docker with one compose project per trial. PluginRSI names every Harbor trial "trial"
@@ -1752,6 +1830,13 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     d["proposer"]["agent"]["model"] = p["proposer_model"]
     if p.get("proposer_chat_json_mode"):
         d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
+    if p.get("proposer_module"):
+        # pluginrsi_proposer; search/proposer.py:79-81 runs the command with the PluginRSI python
+        d["proposer"]["command"] = ["python3", "-m", PLUGINRSI_PROPOSER_MODULES[p["proposer_module"]]]
+        if p["proposer_module"] == "structured" and d["proposer"]["agent"].get("chat_json_mode") == "prompt":
+            # model_transports.py _chat_request: prompt mode emulates json_object only and refuses a JSON Schema
+            raise ValueError("PLUGINRSI_PROPOSER=structured needs chat_json_mode native; upstream's prompt mode "
+                             "refuses json_schema (set PLUGINRSI_CHAT_JSON_MODE=native)")
     # Solver output cap (pluginrsi_solver_max_output_tokens). solver.timeout_seconds is the per-request HTTP timeout
     # (model_transports.py); it grows with the cap at 360 s per 32768 tokens (upstream proposer: 16384 tokens /
     # 360 s; Haiku 5.5 measured ~205 tokens/s), never below upstream's 180 s.
@@ -1809,9 +1894,12 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         "solver_model": spec.solver_model, "proposer_model": spec.proposer_model, "worker_python": py,
         "proposer_chat_json_mode": pluginrsi_chat_json_mode(cfg, spec.proposer_model),
         "solver_max_output_tokens": pluginrsi_solver_max_output_tokens(cfg, spec.solver_model),
+        "proposer_module": pluginrsi_proposer(cfg, spec.proposer_model),
     }
     if d1_params["proposer_chat_json_mode"]:
         print(f"[pluginrsi] proposer chat_json_mode: {d1_params['proposer_chat_json_mode']} (PLUGINRSI_CHAT_JSON_MODE)")
+    if d1_params["proposer_module"]:
+        print(f"[pluginrsi] proposer: {PLUGINRSI_PROPOSER_MODULES[d1_params['proposer_module']]} (PLUGINRSI_PROPOSER)")
     if d1_params["solver_max_output_tokens"]:
         print(f"[pluginrsi] solver max_output_tokens: {d1_params['solver_max_output_tokens']} (upstream 8192; "
               f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS), per-request timeout scaled with it")
@@ -2489,12 +2577,11 @@ def build_combined_report(cfg: dict[str, str]) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Mai RSI Bloat Kit runner (4 core Agent-Harness RSI frameworks x multi-model sweep)")
-    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "prepare-apptainer", "slurm-script"])
+    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "prepare-apptainer", "slurm-script", "smoke"])
     ap.add_argument("frameworks", nargs="*", help=f"Optional framework subset: {', '.join(ALL_FRAMEWORKS)}")
     ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
     ap.add_argument("--iters", type=int, default=None, help="Override ITERATIONS")
-    ap.add_argument("--max-cost-usd", type=float, default=None, help="Override MAX_COST_USD outer budget stop")
     ap.add_argument("--max-run-seconds", type=int, default=None, help="Override MAX_RUN_SECONDS (0 = no limit; one command wraps a whole search)")
     ap.add_argument("--skip-done", action="store_true", help="Skip (framework, model) pairs that already have rounds.json")
     if sys.argv[1:2] == ["slurm-script"]:  # everything after it is the rsi_kit.sh command for the job
@@ -2515,12 +2602,14 @@ def main() -> int:
         x.strip() for x in cfg.get("FRAMEWORKS", ",".join(CORE_HARNESS_ALL)).split(",") if x.strip()
     ]
     iters = args.iters if args.iters is not None else int(cfg.get("ITERATIONS", "20"))
-    max_cost = args.max_cost_usd if args.max_cost_usd is not None else float(cfg.get("MAX_COST_USD", "50.0"))
-    cfg["MAX_COST_USD"] = str(max_cost)
     if args.max_run_seconds is not None:
         cfg["MAX_RUN_SECONDS"] = str(args.max_run_seconds)
     if args.skip_done:
         cfg["SKIP_DONE"] = "1"
+    if args.action == "smoke":
+        cfg = smoke_settings(cfg, dict(os.environ))
+        targets = args.frameworks or list(SMOKE_FRAMEWORKS)
+        iters = 1
     run_timeout = max_run_seconds(cfg)
 
     if args.action == "check":
@@ -2528,16 +2617,23 @@ def main() -> int:
     if args.action == "download":
         download_frameworks(cfg, targets)
         return 0
-    if args.action == "run":
+    if args.action in ("run", "smoke"):
         specs = parse_model_specs(cfg, args.models)
         wr = work_root(cfg)
         wr.mkdir(parents=True, exist_ok=True)
+        if args.action == "smoke":
+            print(f"[smoke] WORK_ROOT={wr} train ids={cfg['ALIGNED_TRAIN_IDS']}")
+            missing = [fw for fw in targets if fw in FRAMEWORK_META and not framework_ready(wr, fw)]
+            if missing:
+                download_frameworks(cfg, missing)
+            if "ahe" in targets and "ahe" not in missing:
+                refresh_ahe_evo_run(wr / "repos", offline_bundle_dir(cfg))
         status_path = wr / "run_status.json"
         status: dict[str, Any] = json.loads(status_path.read_text()) if status_path.exists() else {}
 
         print(
             f"=== Planned Sweep: {len(targets)} framework(s) x {len(specs)} model(s) = {len(targets) * len(specs)} runs "
-            f"({iters} rounds each | outer logged-cost stop=${max_cost:.2f} | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
+            f"({iters} rounds each | per-command timeout={f'{run_timeout}s' if run_timeout else 'none'}) ==="
         )
         if "modularrsi" in targets:
             m_tasks = len(aligned_train_pick(cfg)) or int(cfg.get("ALIGNED_TRAIN_TASKS", "57") or "57")
@@ -2549,10 +2645,7 @@ def main() -> int:
             print(f"[note] modularrsi TB2.1 paper setup: {n_slots} slot(s) x {m_tasks} tasks x {ep} epochs x {k_att} attempts = {n_slots * m_tasks * ep * k_att} Docker trials/model (REFLECT_EVERY={ref_ev})")
 
         cumulative_cost_usd = 0.0
-        budget_stopped = False
         for fw in targets:
-            if budget_stopped:
-                break
             if fw not in RUNNERS:
                 print(f"[warn] Unknown framework: {fw} (run ./rsi_kit.sh list)")
                 continue
@@ -2571,13 +2664,6 @@ def main() -> int:
                 if args.skip_done and all(fp.exists() for fp in done_fps):
                     print(f"[skip] {pair_id} already has snapshot(s): {', '.join(str(fp) for fp in done_fps)}")
                     continue
-                if max_cost > 0 and cumulative_cost_usd >= max_cost:
-                    print(
-                        f"[BUDGET STOP] Cumulative logged sweep cost (${cumulative_cost_usd:.2f}) >= "
-                        f"MAX_COST_USD (${max_cost:.2f}); stopping before {pair_id}."
-                    )
-                    budget_stopped = True
-                    break
                 print(f"\n================ RUNNING {fw} | proposer={eff_prop} | solver={eff_solv} | {iters}r ================")
                 t0 = time.time()
                 try:
@@ -2628,7 +2714,11 @@ def main() -> int:
         for pid, st in status.items():
             c_s = f" | ${st['logged_cost_usd']:.2f}" if isinstance(st.get("logged_cost_usd"), (int, float)) else ""
             print(f"  {pid:42s}: {st['status']:6s} ({st.get('elapsed_s', 0)}s{c_s})" + (f" -> {st.get('error', '')[:70]}" if st['status'] != 'ok' else ""))
-        return build_combined_report(cfg)
+        rc = build_combined_report(cfg)
+        if args.action == "smoke":
+            pairs = [f"{fw}__{effective_pair_for(fw, sp, cfg)[2]}" for fw in targets if fw in RUNNERS for sp in specs]
+            return 1 if smoke_check.check_workdir(wr, pairs) or rc else 0
+        return rc
 
     if args.action == "report":
         return build_combined_report(cfg)

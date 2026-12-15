@@ -30,6 +30,8 @@ ModularRSI: a sidecar copies each slot's `archive.json` at every reflection (`wo
 
 Each row of `rounds.json` also has `cum_search_trials`, `cum_search_tokens`, `cum_search_cost_usd`: all search work up to the end of iteration r (held-out runs not included). `cum_search_missing` lists what the method does not log; those sums are then lower bounds.
 
+PluginRSI rows also have `candidate_status` (the round candidate's slot status: `seed`, `evaluated`, `rejected`, `no_recomposition_candidate`, ...) and `accepted` (the candidate is the incumbent after the round). A candidate rejected before evaluation (for example its proposer ran out of `max_calls`) has empty size, LOC and diff cells: its files on disk are unfinished work, not a harness of the run. Both columns are the last two of `rounds.csv` (26 columns) and are empty for the other methods.
+
 Trials per model (one run of each method):
 
 | Method | Search trials | Held-out trials |
@@ -39,9 +41,15 @@ Trials per model (one run of each method):
 | AHE | 20 x 57 x 2 = 2,280 | (20 + 1) x 30 x 3 = 1,890 |
 | ModularRSI | 5 slots x 57 x 4 epochs x 2 = 2,280, plus sanity-gate trials | at most (21 + 1) x 30 x 3 = 1,980; identical rounds are reused |
 
-PluginRSI `max_task_rollouts` = (4,397 + 1,890) x (1 + infra_retry_attempts 1) = 12,574. Note: upstream `evaluation_timeout_seconds` is 3600 per evaluation, and the selection (57 rows) and held-out (90 rows) evaluations share `CONCURRENCY` slots; with 6 slots, rows not done within 3600 s count as invalid.
+PluginRSI `max_task_rollouts` = (4,397 + 1,890) x (1 + infra_retry_attempts 1) = 12,574. Upstream's 3600 s limit per evaluation was sized for 128 slots; below `CONCURRENCY` 128 it is off (see Setup and smoke-test notes).
 
 The upstream sources and the TB2.1 tasks are in this repo, so `download` does not clone them from GitHub. Still needed from the network: Python packages (PyPI, unless an `offline_bundle/wheels/` dir is added; Meta-Harness `uv sync` gets terminal-bench 0.2.18 from PyPI, because `download` drops the upstream git pin whose commit is gone from GitHub); GitHub for the AHE agent install inside each task container; Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub); apt and the astral.sh uv installer inside the task containers during tests (86 of 87 tasks install packages at test time); Hugging Face for 2 train tasks; and the model APIs. Details with file references: README.txt section 2.
+
+## Smoke test
+
+`./rsi_kit.sh smoke [--config FILE] [--models a,b] [framework ...]` runs 1 round for the 4 frameworks (or the ones named), on `config.env` plus forced settings: `ITERATIONS=1`, `MAX_RUN_SECONDS=0`, `ALIGNED_HELDOUT_TASKS=1`, `AHE_TARGET_PASS_RATE=1.01`, `ALIGNED_TRAIN_IDS` = `SMOKE_TRAIN_IDS` (default `cancel-async-tasks,chess-best-move`, train tasks the seed solver failed in lab runs; environment variable first, then config file). It uses `work-smoke/` (`SMOKE_WORK_ROOT`, environment first, then config file); `WORK_ROOT` of the config is ignored. `MODULARRSI_REFLECT_EVERY` is set to the number of smoke train ids (override: `SMOKE_MODULARRSI_REFLECT_EVERY`), so ModularRSI runs 1 epoch (4 trials per slot with 2 tasks) instead of 5. A framework whose interpreter is missing in the smoke dir (`.venv/bin/python`; for AHE `ahe-evo-run/.venv`) is set up first; AHE's `ahe-evo-run` code is refreshed from the bundle on every smoke.
+
+After the runs (also when some fail) it runs `./rsi_kit.sh smoke-check [--config FILE]`, which can also re-check a finished `work-smoke/`. One `PASS` / `FAIL` line per run, exit code 1 if any FAIL. Checks, from `snapshots/*/rounds.json` and that run's rows in `report/rounds.csv`: rounds 0 and 1 exist; the CSV header is the 26 canonical columns and every row has 26 cells; `score_test` is filled on round 0 and on every row with a harness; `summary.cum_search_*_end` equal the last row's `cum_search_*`. Round 1 must be an evaluated harness (`loc_total` and `score_test` filled): a PluginRSI round 1 rejected before evaluation or without a recomposition candidate FAILs, with the reason and `BudgetExceeded` in the line. Other rows without a harness are listed only. A pair whose `run_status.json` status is not `ok` FAILs even if old snapshots exist. ModularRSI: held-out runs on `<pair>__merged`, so only that run needs rounds 0 and 1 with `score_test`; a slot run gets the CSV and `cum_search` checks. For PluginRSI, round 1's candidate status and `accepted` are printed, with the reason and `BudgetExceeded` when the candidate was rejected (reported, not a failure).
 
 ## Setup and smoke-test notes
 
@@ -54,7 +62,9 @@ The upstream sources and the TB2.1 tasks are in this repo, so `download` does no
 - AHE proposer temperature: the evolve agent sends 0.7 and the ADB debugger agent sends 0.4. `AHE_EVOLVE_DROP_SAMPLING=auto` (default) removes both for a `claude-*` proposer. `1` or `0` overrides.
 - AHE effort: with `AHE_API_TYPE=openai_chat_completion` (default) `SOLVER_EFFORT` / `EVOLVE_EFFORT` are sent as `reasoning_effort`; Chat Completions has no `reasoning` argument. With `openai_responses` they are sent as upstream's `reasoning: {effort}`.
 - PluginRSI JSON mode: upstream's proposer asks for `response_format: json_object`, which Anthropic's OpenAI-compatible endpoint rejects. `PLUGINRSI_CHAT_JSON_MODE=auto` (default) sets upstream's `chat_json_mode: prompt` for a `claude-*` proposer. `native` or `prompt` overrides.
+- PluginRSI proposer: upstream runs `json_proposer` (`response_format: json_object`). In the Gemini 4 smoke all 8 local proposals were invalid with it, on both models; upstream's `structured_proposer` (`json_schema`) made working edits. `PLUGINRSI_PROPOSER=auto` (default) uses `structured_proposer` for a `gemini-*` proposer and upstream's command for other models. `json` or `structured` overrides. `structured` with a `claude-*` proposer also needs `PLUGINRSI_CHAT_JSON_MODE=native`.
 - PluginRSI solver output cap: upstream allows 8192 output tokens per solver call. A Claude solver sometimes writes one tool call longer than that; the endpoint then returns no text and no tool call, and the attempt counts as an infra error. `PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS=auto` (default) uses 32768 for a `claude-*` solver and upstream's 8192 for other models. `upstream` or a number overrides. The per-request timeout grows with it (360 s per 32768 tokens, at least upstream's 180 s).
+- PluginRSI whole-run time limits: upstream limits one evaluation (3600 s for feedback, selection and held-out; 7200 s for screening) and one mutation branch (9000 s). They were sized for 128 concurrent slots and include the wait for a slot. Below `CONCURRENCY` 128 the queue is longer (90 held-out rows at 6 slots take about 10,000-13,500 s), so these three limits are off (None, the upstream schema default). Each trial and each proposal keep their own limits (init 600, solve 1200, verify 600, infra 600 s; proposal 1800 s).
 - AHE target pass rate: AHE stops before its evolve step once the search pass rate reaches upstream's 0.95. `AHE_TARGET_PASS_RATE` (empty = upstream) can set it; smoke tests whose few tasks all pass use 1.01 so the evolve step runs.
 - Not changed: AHE's evolve agent (`evolve_agent.yaml`, 0.7), agent debugger (0.4), explore agents (0.2) and its context-compaction summary call (0) also send a temperature to the proposer model. Upstream has no switch for them. The Meta-Harness proposer, the ModularRSI editor and composer, and PluginRSI send no temperature.
 - Meta-Harness: before each search, the run's own earlier `logs/<run>/`, `jobs/<run>/` and non-baseline `agents/*.py` are moved (not deleted) to `work/mh_archive/<run>.prev<N>/`.
@@ -83,17 +93,17 @@ README.txt              full kit guide (Chinese)
 ## Start
 
 ```bash
-git clone git@github.com:SizhuangHe/tb21-rsi-aligned-bench.git   # or: git clone tb21-rsi-aligned-bench.bundle
+git clone git@github.com:SizhuangHe/tb21-rsi-aligned-bench.git   # or: git clone tb21-rsi-aligned-bench.bundle tb21-rsi-aligned-bench
 cd tb21-rsi-aligned-bench
 ./rsi_kit.sh selftest        # no API calls, no Docker
 ./START.sh                   # writes config.env (API keys, models)
 ./rsi_kit.sh check
+./rsi_kit.sh smoke           # 1-round smoke test in work-smoke/, then the acceptance check
 ./rsi_kit.sh download        # copies sources from offline_bundle/, builds venvs
-./rsi_kit.sh run --iters 2 --models claude-haiku-5-5 meta-harness   # smoke test first
 ./rsi_kit.sh run
 ```
 
-Without GitHub access, carry in a git bundle file instead of cloning from GitHub. Later updates can come in the same way (`git fetch <new>.bundle main && git merge FETCH_HEAD`).
+Without GitHub access, carry in a git bundle file instead of cloning from GitHub. Make it from a local `main` branch: `git bundle create tb21-rsi-aligned-bench.bundle main` (a bundle of `origin/main` clones as an empty repo). Later updates come in the same way (`git fetch <new>.bundle main && git merge --ff-only FETCH_HEAD`).
 
 ## Apptainer backend (HPC clusters without Docker)
 

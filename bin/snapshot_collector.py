@@ -22,6 +22,8 @@ Scanned File Extensions & Clutter Metrics:
   - tokens / cost_usd : per-round total token & total API cost when logged by the framework (None/null if absent)
   - cum_search_*      : D3 cumulative search trials / tokens / cost up to the round (held-out excluded);
                         cum_search_missing lists what the framework does not log (sums are then lower bounds)
+  - candidate_status / accepted : PluginRSI round candidate's slot status, and whether it is the incumbent after the
+                        round; a candidate rejected before evaluation has no size / LOC / diff (None). Others: absent
 
 Pure Python stdlib (zero external dependencies).
 """
@@ -742,11 +744,13 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
 
     # Load state.json archive scores, heldout_report.json, and iteration_usage.json tokens
     archive_scores: dict[str, float] = {}
+    archive_ids: set[str] | None = None
     eval_keys: dict[str, str] = {}
     state_fp = sdir / "state.json"
     if state_fp.is_file():
         try:
             st = json.loads(state_fp.read_text(errors="ignore"))
+            archive_ids = set(st.get("archive") or {})
             for cid, entry in (st.get("archive") or {}).items():
                 if isinstance(entry, dict) and isinstance(entry.get("mean_score"), (int, float)):
                     archive_scores[cid] = float(entry["mean_score"])
@@ -910,6 +914,8 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
             "added": 0, "removed": 0, "edited": 0, "net_delta": 0,
             "tokens": init_tokens, "cost_usd": None,
             "score_train": None, "score_val": archive_scores.get("c000000"), **heldout_of("c000000"),
+            # the seed is the first incumbent once its selection evaluation is admitted (loop.py:107-114)
+            "candidate_status": "seed", "accepted": None if archive_ids is None else "c000000" in archive_ids,
         })
 
     if iters_dir.is_dir():
@@ -937,18 +943,28 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                     return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else eval_score(sl.get("evaluation_id"))
                 sl0 = hr_slots[0]
                 cid = sl0["id"]
-                tot, fls = resolve_candidate_tree(cands_dir / cid)
-                add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
-                prev_files = fls
                 beam = hr.get("beam")
+                incumbent = beam[0] if isinstance(beam, list) and beam and isinstance(beam[0], str) else None
+                if sl0.get("evaluation_id"):
+                    tot, fls = resolve_candidate_tree(cands_dir / cid)
+                    add, rem, ed = diff_trees(prev_files, fls) if prev_files else (0, 0, 0)
+                    prev_files = fls
+                    size: dict[str, Any] = {**tot, "active_bundle_loc": tot["loc_total"],
+                                            "added": add, "removed": rem, "edited": ed, "net_delta": add - rem}
+                else:
+                    # Rejected before evaluation (proposal_failed, e.g. BudgetExceeded at max_calls; invalid_candidate;
+                    # skipped) or not evaluated yet: candidates/<cid>/harness is the proposer's unfinished work, never a
+                    # harness of the run. Size / LOC / diff None (F4/R4 rule); the last evaluated tree stays the diff base.
+                    size = no_harness_fields()
                 rounds.append({
-                    "round": iter_num, "label": cid + ("" if sl0.get("status") == "evaluated" else f" ({sl0.get('status')})"), **tot,
-                    "active_bundle_loc": tot["loc_total"],
-                    "added": add, "removed": rem, "edited": ed, "net_delta": add - rem,
+                    "round": iter_num, "label": cid + ("" if sl0.get("status") == "evaluated" else f" ({sl0.get('status')})"),
+                    **size,
                     "tokens": tok, "cost_usd": usd,
                     "score_train": None, "score_val": _sel(sl0), **heldout_of(cid),
-                    "candidate_status": sl0.get("status"),
-                    "incumbent": beam[0] if isinstance(beam, list) and beam and isinstance(beam[0], str) else None,
+                    "candidate_status": sl0.get("status"), "candidate_reason": sl0.get("reason"),
+                    # accepted = the candidate is the incumbent after this iteration (beam[0] of the completed phase)
+                    "accepted": None if incumbent is None else incumbent == cid,
+                    "incumbent": incumbent,
                     "heldout_candidates": [
                         {"label": sl["id"], "score_val": _sel(sl), "score_test": heldout_of(sl["id"])["score_test"]}
                         for sl in hr_slots
@@ -1017,7 +1033,8 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                     "tokens": tok, "cost_usd": usd, "score_train": None, "score_val": None, "score_test": None,
                     "heldout_valid_rows": None, "heldout_rows": None, "heldout_status": None,
                     "heldout_n_missing": None, "heldout_error": None,
-                    "candidate_status": "no_recomposition_candidate", "incumbent": None, "heldout_candidates": [],
+                    "candidate_status": "no_recomposition_candidate", "accepted": False, "incumbent": None,
+                    "heldout_candidates": [],
                 })
             elif best_cid and (cands_dir / best_cid).is_dir():
                 tot, fls = resolve_candidate_tree(cands_dir / best_cid)
@@ -1784,10 +1801,11 @@ def summarize_rounds(
         "score_start": r0.get("score_val") if r0.get("score_val") is not None else r0.get("score_train"),
         "score_end": rl.get("score_val") if rl.get("score_val") is not None else rl.get("score_train"),
         "score_test_end": rl.get("score_test"),
-        # D3: cumulative search work at the last round (held-out excluded); see attach_cumulative
-        "cum_search_trials_end": rl.get("cum_search_trials"),
-        "cum_search_tokens_end": rl.get("cum_search_tokens"),
-        "cum_search_cost_usd_end": rl.get("cum_search_cost_usd"),
+        # D3: cumulative search work at the last round (held-out excluded); see attach_cumulative. Taken from the last
+        # row, not from rl: a round without a harness of its own (rejected candidate, F4, R4) still did search work.
+        "cum_search_trials_end": rounds[-1].get("cum_search_trials"),
+        "cum_search_tokens_end": rounds[-1].get("cum_search_tokens"),
+        "cum_search_cost_usd_end": rounds[-1].get("cum_search_cost_usd"),
     }
     if r0.get("status_active_loc") is not None and rl.get("status_active_loc") is not None:
         sa0 = max(r0["status_active_loc"], 1)
@@ -1817,7 +1835,7 @@ def write_snapshot(payload: dict[str, Any], out_dir: Path) -> tuple[Path, Path]:
         "non_code_loc", "test_loc", "unimported_py_loc", "chars_total", "prompt_chars",
         "added", "removed", "edited", "net_delta", "tools", "skills", "hooks_or_mw",
         "branch_count", "tokens", "cost_usd", "score_train", "score_val", "score_test",
-        "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd",
+        "cum_search_trials", "cum_search_tokens", "cum_search_cost_usd", "candidate_status", "accepted",
     ]
     with cp.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
