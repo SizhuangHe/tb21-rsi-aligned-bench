@@ -2405,7 +2405,8 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
 
     slot_dirs = modularrsi_slot_snap_dirs(cfg, snap_dir)
     skip_done = cfg.get("SKIP_DONE", "") == "1"
-    conc = min(int(cfg.get("CONCURRENCY", "6")), 4)
+    # Solver tasks in flight (upstream TASK_CONCURRENCY). Unset = min(CONCURRENCY, 4), the kit default.
+    conc = int(cfg.get("MODULARRSI_TASK_CONCURRENCY", "") or min(int(cfg.get("CONCURRENCY", "6")), 4))
     attempts = views["k_search"]
     # REFLECT_EVERY=10 across all 5 slots. On 57 tasks: ceil(20*10/57)=4 epochs = 228 tasks/slot, about 22-23 reflections/slot
     reflect_every = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
