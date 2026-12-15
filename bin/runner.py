@@ -2016,6 +2016,16 @@ def modularrsi_solver_temperature(cfg: dict[str, str], solver_model: str) -> str
     return solver_temperature(cfg, "MODULARRSI_SOLVER_TEMPERATURE", solver_model)
 
 
+def modularrsi_gemini_reply_schema(cfg: dict[str, str]) -> str:
+    """MODULARRSI_GEMINI_REPLY_SCHEMA: auto (default) | off. The bundled harbor/llms/lite_llm.py reads it as
+    HARBOR_GEMINI_REPLY_SCHEMA: auto = for a model name containing 'gemini', a request without response_format and
+    without tools asks for a {"reply": "<text>"} JSON schema and the text is unwrapped again; off = never."""
+    raw = (cfg.get("MODULARRSI_GEMINI_REPLY_SCHEMA", "auto") or "auto").strip().lower()
+    if raw not in ("auto", "off"):
+        raise ValueError(f"MODULARRSI_GEMINI_REPLY_SCHEMA must be auto or off, got {raw!r}")
+    return raw
+
+
 def mh_solver_temperature_env(cfg: dict[str, str], solver_model: str, env: dict[str, str]) -> str | None:
     """MH_SOLVER_TEMPERATURE. Upstream scripts/run_eval.sh always passes `--ak temperature=0.7` to harbor (baseline
     and candidate agents; baseline_kira.py puts it into litellm.acompletion). The patched run_eval.sh passes
@@ -2228,6 +2238,10 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
         print(f"[modularrsi] solver temperature: {solver_temp} (MODULARRSI_SOLVER_TEMPERATURE)")
     else:
         env.pop("HARBOR_SOLVER_TEMPERATURE", None)
+    # Read by solver, editor and composer LLM calls (search and held-out); only gemini model names are affected
+    env["HARBOR_GEMINI_REPLY_SCHEMA"] = modularrsi_gemini_reply_schema(cfg)
+    if "gemini" in spec.proposer_model.lower():
+        print(f"[modularrsi] gemini reply schema: {env['HARBOR_GEMINI_REPLY_SCHEMA']} (MODULARRSI_GEMINI_REPLY_SCHEMA)")
 
     slot_roots: dict[str, Path] = {}
     watch_roots: dict[str, Path] = {}

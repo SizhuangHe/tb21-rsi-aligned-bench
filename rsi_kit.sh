@@ -25,6 +25,9 @@ case "$CMD" in
   smoke-check)
     exec python3 "$KIT_DIR/bin/smoke_check.py" "$@"
     ;;
+  gemini-probe)
+    exec python3 "$KIT_DIR/bin/gemini_probe.py" "$@"
+    ;;
   selftest)
     exec python3 "$KIT_DIR/bin/selftest.py"
     ;;
@@ -44,6 +47,7 @@ Usage:
       --skip-done                                  Resume: skip (framework, model) pairs with existing rounds.json
   ./rsi_kit.sh smoke [--config F] [--models csv] [fw...]  1-round smoke test (2 train tasks, 1 held-out task, work-smoke/) + acceptance check
   ./rsi_kit.sh smoke-check [--config F]            Re-check a finished smoke dir (no runs, no API calls)
+  ./rsi_kit.sh gemini-probe [--config F] [--prompt FILE] [-n 3]  Send saved ModularRSI prompts to Gemini in 4 request modes (paid calls)
   ./rsi_kit.sh scan <fw> <dir> [name]              Scan any existing run dir (or generic-git repo)
   ./rsi_kit.sh report                              Print phone-photo SCORECARD + write rounds.csv + PHOTO_SUMMARY.html
 
