@@ -95,6 +95,37 @@ def _editor_errors(arch_root: Path) -> tuple[int, list[str]]:
     return len(sessions), errs
 
 
+def modularrsi_reflection_counts(wr: Path, run_name: str) -> dict[str, int] | None:
+    """For a ModularRSI __merged run: solver trials, passed trials (reward 1.0), reflection points and triggered
+    reflections over its slots (progress.json of each slot in the held-out rounds_manifest.json). Upstream skips a
+    reflection when all pending trials passed (online_evo.py:2121, triggered=False). None if nothing is found."""
+    man = wr / "modularrsi_heldout" / run_name.replace("_merged_", "_", 1) / "rounds_manifest.json"
+    try:
+        slots = json.loads(man.read_text()).get("slots") or {}
+    except (OSError, ValueError, AttributeError):
+        return None
+    c = {"slots": 0, "trials": 0, "passed": 0, "reflections": 0, "triggered": 0}
+    for path in slots.values():
+        root = Path(path) if Path(path).is_dir() else wr / "modularrsi_out" / Path(path).name
+        try:
+            progress = json.loads((root / "progress.json").read_text())
+        except (OSError, ValueError):
+            continue
+        if not isinstance(progress, list):
+            continue
+        c["slots"] += 1
+        for e in progress:
+            if not isinstance(e, dict):
+                continue
+            c["trials"] += 1
+            c["passed"] += (_num(e.get("reward")) or 0) >= 1
+            ref = e.get("reflection")
+            if isinstance(ref, dict):
+                c["reflections"] += 1
+                c["triggered"] += bool(ref.get("triggered"))
+    return c if c["slots"] else None
+
+
 def modularrsi_artifact_fails(wr: Path, run_name: str, merged: bool) -> tuple[list[str], list[str]]:
     """(fails, notes) from the ModularRSI work files that rounds.json does not cover. A slot run
     (modularrsi_out/<run_name>): FAIL when an editor session ended with an LLM error (e.g. HTTP 400), or when every
@@ -189,7 +220,16 @@ def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list
     zero = lambda v: _num(v) in (None, 0.0)  # noqa: E731
     if not slot:
         if zero(cell(last, "cum_search_trials")) and zero(cell(last, "cum_search_tokens")):
-            fails.append("no search work recorded (cum_search_trials and cum_search_tokens are 0 or empty)")
+            rc = modularrsi_reflection_counts(wr, str(run_name)) if fw == "modularrsi" else None
+            if rc and rc["triggered"] == 0 and rc["trials"] and rc["passed"] == rc["trials"]:
+                fails.append(f"no reflection ran: all {rc['trials']} solver trials in {rc['slots']} slot(s) passed, so "
+                             f"upstream skipped all {rc['reflections']} reflection point(s) and the editor was not "
+                             "tested; use train tasks the model fails (SMOKE_TRAIN_IDS)")
+            elif rc and rc["triggered"] == 0:
+                fails.append(f"no reflection ran ({rc['passed']}/{rc['trials']} solver trials passed, "
+                             f"{rc['reflections']} reflection point(s), none triggered)")
+            else:
+                fails.append("no search work recorded (cum_search_trials and cum_search_tokens are 0 or empty)")
         elif _num(summ.get("total_tokens")) == 0:
             fails.append("summary.total_tokens is 0")
         elif fw == "modularrsi" and zero(cell(last, "cum_search_tokens")):

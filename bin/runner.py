@@ -251,6 +251,8 @@ def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
     (SMOKE_TRAIN_IDS above; <kit>/work-smoke). WORK_ROOT of the config is the full run's dir and is ignored.
     SMOKE_MODULARRSI_REFLECT_EVERY (same rule; default = number of smoke train ids) sets MODULARRSI_REFLECT_EVERY, so
     ModularRSI runs 1 epoch (ceil(iters * reflect_every / tasks)) instead of 5 with the full run's 10.
+    SMOKE_MODULARRSI_MODULE (same rule; default: MODULARRSI_MODULE of the config) sets MODULARRSI_MODULE, e.g. one
+    slot (agent_loop) for a cheaper check of the editor on train tasks the model fails.
     SMOKE_FRESH=1 (not with SKIP_DONE=1): ModularRSI and AHE move a previous smoke's output dirs aside
     (move_aside_previous) instead of resuming from them.
     """
@@ -264,6 +266,7 @@ def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
     })
     n_ids = len([t for t in out["ALIGNED_TRAIN_IDS"].split(",") if t.strip()])
     out["MODULARRSI_REFLECT_EVERY"] = pick("SMOKE_MODULARRSI_REFLECT_EVERY", str(n_ids))
+    out["MODULARRSI_MODULE"] = pick("SMOKE_MODULARRSI_MODULE", cfg.get("MODULARRSI_MODULE", "all"))
     return out
 
 
@@ -836,8 +839,9 @@ def refresh_modularrsi(repos_dir: Path, bundle: Path | None) -> None:
         print(f"[modularrsi] refreshed {dest} from {src}")
 
 
-def move_aside_previous(cfg: dict[str, str], paths: list[Path], tag: str) -> list[Path]:
-    """Smoke only (SMOKE_FRESH=1): move (never delete) existing output dirs of this run to <name>.prev<N>.
+def move_aside_previous(cfg: dict[str, str], paths: list[Path], tag: str, dest_dir: Path | None = None) -> list[Path]:
+    """Smoke only (SMOKE_FRESH=1): move (never delete) existing output dirs of this run to <name>.prev<N>
+    (next to them, or in dest_dir when given).
 
     A full run resumes from these dirs on purpose. A smoke re-run must not: ModularRSI skips the tasks already in
     modularrsi_out/<run>/progress.json and reuses held-out jobs of identical libraries, and AHE skips `prepare` when
@@ -849,10 +853,12 @@ def move_aside_previous(cfg: dict[str, str], paths: list[Path], tag: str) -> lis
     for p in paths:
         if not p.exists():
             continue
+        base = (dest_dir / p.name) if dest_dir else p
         n = 1
-        while p.with_name(f"{p.name}.prev{n}").exists():
+        while base.with_name(f"{p.name}.prev{n}").exists():
             n += 1
-        dest = p.with_name(f"{p.name}.prev{n}")
+        dest = base.with_name(f"{p.name}.prev{n}")
+        dest.parent.mkdir(parents=True, exist_ok=True)
         p.rename(dest)
         moved.append(dest)
     if moved:
@@ -2250,6 +2256,11 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     run_names = [modularrsi_slot_run_name(spec, m, m_train, iters) for m, _ in slot_dirs]
     move_aside_previous(cfg, [wr / sub / n for sub in ("modularrsi_out", "modularrsi_watch") for n in run_names]
                         + [modularrsi_heldout_root(wr, spec, m_train, iters)], "modularrsi")
+    # this pair's old snapshot dirs (all slots and __merged): a smoke with other slots than the last one would leave
+    # stale slot dirs that the report and smoke-check read. Moved out of snapshots/ (globbed there).
+    move_aside_previous(cfg, sorted(d for d in snap_dir.parent.glob(f"{snap_dir.name}*")
+                                    if d.is_dir() and (d.name == snap_dir.name or d.name.startswith(snap_dir.name + "__"))),
+                        "modularrsi", dest_dir=wr / "snapshots-prev")
     for locked_mod, slot_snap_dir in slot_dirs:
         run_name = modularrsi_slot_run_name(spec, locked_mod, m_train, iters)
         arch_root = wr / "modularrsi_out" / run_name
