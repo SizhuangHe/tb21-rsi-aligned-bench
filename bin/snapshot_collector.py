@@ -1801,10 +1801,11 @@ def summarize_rounds(
         "score_start": r0.get("score_val") if r0.get("score_val") is not None else r0.get("score_train"),
         "score_end": rl.get("score_val") if rl.get("score_val") is not None else rl.get("score_train"),
         "score_test_end": rl.get("score_test"),
-        # D3: cumulative search work at the last round (held-out excluded); see attach_cumulative
-        "cum_search_trials_end": rl.get("cum_search_trials"),
-        "cum_search_tokens_end": rl.get("cum_search_tokens"),
-        "cum_search_cost_usd_end": rl.get("cum_search_cost_usd"),
+        # D3: cumulative search work at the last round (held-out excluded); see attach_cumulative. Taken from the last
+        # row, not from rl: a round without a harness of its own (rejected candidate, F4, R4) still did search work.
+        "cum_search_trials_end": rounds[-1].get("cum_search_trials"),
+        "cum_search_tokens_end": rounds[-1].get("cum_search_tokens"),
+        "cum_search_cost_usd_end": rounds[-1].get("cum_search_cost_usd"),
     }
     if r0.get("status_active_loc") is not None and rl.get("status_active_loc") is not None:
         sa0 = max(r0["status_active_loc"], 1)

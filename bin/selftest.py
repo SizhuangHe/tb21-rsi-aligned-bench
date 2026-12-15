@@ -1194,6 +1194,10 @@ def main() -> int:
         assert all(gm_n[1][k] is None for k in snapshot_collector.SIZE_DIFF_KEYS), gm_n[1]
         gm_s = gm_payloads[0]["summary"]
         assert (gm_s["loc_start"], gm_s["loc_end"], gm_s["total_removed"], gm_s["net_shrink_steps"]) == (199, 199, 0, 0), gm_s
+        # Gemini 4 rerun on 5545d9c: *_end LOC values fall back to round 0, but the search work is round 1's
+        # (summary said cum_search_tokens_end 303861 / trials 2 while rounds.csv round 1 said 18840565 / 14)
+        assert (gm_s["cum_search_trials_end"], gm_s["cum_search_tokens_end"], gm_s["cum_search_cost_usd_end"]) == (
+            14, 18840565, None), gm_s
         gm_csv, gm_n_rows = render_photo_report.build_rounds_csv(gm_payloads)
         gm_lines = gm_csv.splitlines()
         assert gm_lines[0].endswith(",cum_search_trials,cum_search_tokens,cum_search_cost_usd,candidate_status,accepted"), gm_lines[0]
@@ -1739,6 +1743,9 @@ def main() -> int:
             for key in ("cum_search_trials", "cum_search_tokens", "cum_search_cost_usd"):
                 vals = [r.get(key) for r in pl["rounds"] if r.get(key) is not None]
                 assert vals == sorted(vals), (pl["run_name"], key, vals)
+                # the summary's cum_search_*_end is the last row's value, also when *_end LOC values fall back
+                if "summary" in pl:
+                    assert pl["summary"][key + "_end"] == pl["rounds"][-1].get(key), (pl["run_name"], key, pl["summary"])
 
         # 12. Render report from the payload; check rounds.csv cell by cell against the source rounds and the HTML CSV section
         payload = {"runs": payloads}
