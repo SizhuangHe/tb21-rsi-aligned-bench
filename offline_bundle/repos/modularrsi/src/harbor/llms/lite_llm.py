@@ -112,6 +112,74 @@ def split_message_text(content: Any) -> tuple[str, str | None]:
     return content[m.end() :], m.group(1).strip()
 
 
+# [rsi-kit patch] Gemini reply schema. Gemini 4 often answers a request without
+# tools and without a JSON schema with native function-call tokens; the server
+# cuts them (finish_reason MALFORMED_FUNCTION_CALL) and the reply text is empty.
+# For a gemini model name, a request without response_format and without tools
+# asks for {"reply": "<text>"} as a JSON schema, and the reply text is unwrapped
+# again, so the callers' parsers (solver JSON, editor XML) see their own text
+# protocol. HARBOR_GEMINI_REPLY_SCHEMA: auto (default) = on for gemini names,
+# off = never.
+GEMINI_REPLY_SCHEMA_ENV = "HARBOR_GEMINI_REPLY_SCHEMA"
+GEMINI_REPLY_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "reply",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "reply": {
+                    "type": "string",
+                    "description": (
+                        "Your complete reply, written exactly in the format the "
+                        "instructions ask for, as one string."
+                    ),
+                }
+            },
+            "required": ["reply"],
+            "additionalProperties": False,
+        },
+    },
+}
+# Gemini: an empty reply text is sent again up to this many times.
+GEMINI_EMPTY_REPLY_RETRIES = 2
+_unwrap_fallback_logged = False
+
+
+def gemini_reply_schema_on(model_name: str) -> bool:
+    if not _is_gemini(model_name):
+        return False
+    raw = os.environ.get(GEMINI_REPLY_SCHEMA_ENV, "").strip().lower() or "auto"
+    if raw not in ("auto", "off"):
+        raise ValueError(f"{GEMINI_REPLY_SCHEMA_ENV} must be auto or off, got {raw!r}")
+    return raw == "auto"
+
+
+def unwrap_gemini_reply(text: str) -> tuple[str, bool]:
+    """Return (reply, True) for a {"reply": "<text>"} object, else (text, False)."""
+    try:
+        obj = json.loads(text)
+    except (TypeError, ValueError):
+        return text, False
+    if isinstance(obj, dict) and isinstance(obj.get("reply"), str):
+        return obj["reply"], True
+    return text, False
+
+
+def add_usage(a: UsageInfo | None, b: UsageInfo | None) -> UsageInfo | None:
+    if a is None:
+        return b
+    if b is None:
+        return a
+    return UsageInfo(
+        prompt_tokens=a.prompt_tokens + b.prompt_tokens,
+        completion_tokens=a.completion_tokens + b.completion_tokens,
+        cache_tokens=a.cache_tokens + b.cache_tokens,
+        cost_usd=a.cost_usd + b.cost_usd,
+    )
+
+
 class LiteLLM(BaseLLM):
     def __init__(
         self,
@@ -336,6 +404,14 @@ class LiteLLM(BaseLLM):
                 prompt, message_history, response_format, logging_path, **kwargs
             )
 
+        # [rsi-kit patch] Gemini reply schema: only when the caller asked for no
+        # format and passes no tools (see GEMINI_REPLY_FORMAT).
+        wrap_reply = (
+            response_format is None
+            and not kwargs.get("tools")
+            and gemini_reply_schema_on(self._model_name)
+        )
+
         if response_format is not None and not self._supports_response_format:
             if isinstance(response_format, dict):
                 schema = json.dumps(response_format, indent=2)
@@ -370,6 +446,8 @@ class LiteLLM(BaseLLM):
                 ]
             if self._temperature is not None:
                 completion_kwargs["temperature"] = self._temperature
+            if wrap_reply:
+                completion_kwargs["response_format"] = GEMINI_REPLY_FORMAT
 
             # Add logprobs and return_token_ids if rollout details collection is enabled
             if self._collect_rollout_details:
@@ -463,6 +541,29 @@ class LiteLLM(BaseLLM):
 
         # Extract usage information
         usage_info = self._extract_usage_info(response)
+        choice, content, reasoning_content = self._read_choice(response, wrap_reply)
+
+        # [rsi-kit patch] Gemini: an empty reply text (e.g. finish_reason
+        # MALFORMED_FUNCTION_CALL) is sent again; the usage of every attempt is
+        # counted. A max_tokens stop is left to the "length" handling below.
+        if _is_gemini(self._model_name):
+            for k in range(1, GEMINI_EMPTY_REPLY_RETRIES + 1):
+                if content.strip() or choice.get("finish_reason") == "length":
+                    break
+                self._logger.warning(
+                    "[rsi-kit] gemini empty reply (finish_reason=%s), retry %d/%d",
+                    choice.get("finish_reason"),
+                    k,
+                    GEMINI_EMPTY_REPLY_RETRIES,
+                )
+                try:
+                    response = await litellm.acompletion(**completion_kwargs)
+                except Exception as e:
+                    self._handle_litellm_error(e)
+                usage_info = add_usage(usage_info, self._extract_usage_info(response))
+                choice, content, reasoning_content = self._read_choice(
+                    response, wrap_reply
+                )
 
         # Extract and process token IDs if rollout details collection is enabled
         prompt_token_ids = None
@@ -474,15 +575,6 @@ class LiteLLM(BaseLLM):
             prompt_token_ids, completion_token_ids = self._extract_token_ids(response)
             logprobs = self._extract_logprobs(response)
             extra = self._extract_provider_extra(response)
-
-        choice = response["choices"][0]
-        message = choice["message"]
-        content = message.get("content") or ""
-        reasoning_content = message.get("reasoning_content")
-        if _is_gemini(self._model_name):
-            content, thought = split_message_text(content)
-            if reasoning_content is None and thought:
-                reasoning_content = thought
 
         # Sometimes the LLM returns a response with a finish reason of "length"
         # This typically means we hit the max_tokens limit, not the context window
@@ -505,6 +597,27 @@ class LiteLLM(BaseLLM):
             logprobs=logprobs,
             extra=extra,
         )
+
+    def _read_choice(self, response, wrap_reply: bool) -> tuple[Any, str, str | None]:
+        """Return (choice, reply text, reasoning text) of a completion response."""
+        global _unwrap_fallback_logged
+        choice = response["choices"][0]
+        message = choice["message"]
+        content = message.get("content") or ""
+        reasoning_content = message.get("reasoning_content")
+        if _is_gemini(self._model_name):
+            content, thought = split_message_text(content)
+            if reasoning_content is None and thought:
+                reasoning_content = thought
+            if wrap_reply and content:
+                content, unwrapped = unwrap_gemini_reply(content)
+                if not unwrapped and not _unwrap_fallback_logged:
+                    _unwrap_fallback_logged = True
+                    self._logger.warning(
+                        "[rsi-kit] gemini reply is not a {\"reply\": ...} object; "
+                        "using the raw text (logged once)"
+                    )
+        return choice, content, reasoning_content
 
     def _extract_token_ids(self, response) -> tuple[list[int] | None, list[int] | None]:
         """Extract token IDs from a response.
