@@ -251,8 +251,11 @@ def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
     (SMOKE_TRAIN_IDS above; <kit>/work-smoke). WORK_ROOT of the config is the full run's dir and is ignored.
     SMOKE_MODULARRSI_REFLECT_EVERY (same rule; default = number of smoke train ids) sets MODULARRSI_REFLECT_EVERY, so
     ModularRSI runs 1 epoch (ceil(iters * reflect_every / tasks)) instead of 5 with the full run's 10.
+    SMOKE_FRESH=1 (not with SKIP_DONE=1): ModularRSI and AHE move a previous smoke's output dirs aside
+    (move_aside_previous) instead of resuming from them.
     """
     out = dict(cfg)
+    out["SMOKE_FRESH"] = "0" if cfg.get("SKIP_DONE", "").strip() == "1" else "1"
     pick = lambda k, default: (env.get(k, "").strip() or cfg.get(k, "").strip() or default)  # noqa: E731
     out.update({
         "ITERATIONS": "1", "MAX_RUN_SECONDS": "0", "ALIGNED_HELDOUT_TASKS": "1", "AHE_TARGET_PASS_RATE": "1.01",
@@ -820,6 +823,41 @@ def refresh_ahe_evo_run(repos_dir: Path, bundle: Path | None) -> None:
     if evo_src and evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
         shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
                         ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+
+
+def refresh_modularrsi(repos_dir: Path, bundle: Path | None) -> None:
+    """Copy the bundled ModularRSI source over a reused repos/modularrsi checkout (not .venv), so a work dir set up
+    before a `git pull` runs the current code. The venv has it as an editable install (`pip install -e .`, a .pth
+    pointing at src/), so no reinstall is needed."""
+    src = bundle / "repos" / "modularrsi" if bundle else None
+    dest = repos_dir / "modularrsi"
+    if src and src.is_dir() and dest.is_dir():
+        shutil.copytree(src, dest, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".venv", "__pycache__"))
+        print(f"[modularrsi] refreshed {dest} from {src}")
+
+
+def move_aside_previous(cfg: dict[str, str], paths: list[Path], tag: str) -> list[Path]:
+    """Smoke only (SMOKE_FRESH=1): move (never delete) existing output dirs of this run to <name>.prev<N>.
+
+    A full run resumes from these dirs on purpose. A smoke re-run must not: ModularRSI skips the tasks already in
+    modularrsi_out/<run>/progress.json and reuses held-out jobs of identical libraries, and AHE skips `prepare` when
+    run.json exists and then refuses to run next to the old heldout/. Returns the new locations.
+    """
+    if cfg.get("SMOKE_FRESH", "") != "1":
+        return []
+    moved: list[Path] = []
+    for p in paths:
+        if not p.exists():
+            continue
+        n = 1
+        while p.with_name(f"{p.name}.prev{n}").exists():
+            n += 1
+        dest = p.with_name(f"{p.name}.prev{n}")
+        p.rename(dest)
+        moved.append(dest)
+    if moved:
+        print(f"[{tag}] smoke: moved the previous smoke's output aside: {', '.join(str(d) for d in moved)}")
+    return moved
 
 
 def framework_ready(wr: Path, fw: str) -> bool:
@@ -1753,6 +1791,7 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
     out_root = wr / "ahe_out"
     out_root.mkdir(parents=True, exist_ok=True)
     run_out = out_root / run_name
+    move_aside_previous(cfg, [run_out], "ahe")
     tb_dir = default_tb21_tasks_dir(cfg)
 
     py_cand = ahe_evo_dir / ".venv" / "bin" / "python"
@@ -2040,6 +2079,14 @@ def ahe_apply_proposer_sampling(py: str, run_cfg: Path, adb_src: Path, drop: boo
              "1" if drop else "0"])
 
 
+def modularrsi_slot_run_name(spec: ModelSpec, locked_mod: str, m_train: int, iters: int) -> str:
+    return f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
+
+
+def modularrsi_heldout_root(wr: Path, spec: ModelSpec, m_train: int, iters: int) -> Path:
+    return wr / "modularrsi_heldout" / f"{spec.slug}_tb21_m{m_train}_{iters}r"
+
+
 def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any], spec: ModelSpec, iters: int,
                            slot_roots: dict[str, Path], watch_roots: dict[str, Path], py: str, env: dict[str, str]) -> Path:
     """D2: held-out (30 tasks x HELDOUT_TRIALS) of the merged per-round ModularRSI library, r = 0..iters (+ final).
@@ -2051,7 +2098,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
     import modularrsi_rounds as mrr  # bin/ is on sys.path (runner.py runs from bin/)
 
     mr = Path(py).parent.parent.parent
-    out_root = wr / "modularrsi_heldout" / f"{spec.slug}_tb21_m{views['m_train']}_{iters}r"
+    out_root = modularrsi_heldout_root(wr, spec, views["m_train"], iters)
     out_root.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%d_%H%M%S")
     count_untriggered = cfg.get("MODULARRSI_COUNT_UNTRIGGERED", "0").strip() == "1"
@@ -2186,8 +2233,11 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     watch_roots: dict[str, Path] = {}
     last_snap: Path | None = None
     slot_errors: list[tuple[str, Exception]] = []
+    run_names = [modularrsi_slot_run_name(spec, m, m_train, iters) for m, _ in slot_dirs]
+    move_aside_previous(cfg, [wr / sub / n for sub in ("modularrsi_out", "modularrsi_watch") for n in run_names]
+                        + [modularrsi_heldout_root(wr, spec, m_train, iters)], "modularrsi")
     for locked_mod, slot_snap_dir in slot_dirs:
-        run_name = f"{spec.slug}_{locked_mod}_tb21_m{m_train}_{iters}r"
+        run_name = modularrsi_slot_run_name(spec, locked_mod, m_train, iters)
         arch_root = wr / "modularrsi_out" / run_name
         slot_roots[locked_mod] = arch_root
         watch_roots[locked_mod] = wr / "modularrsi_watch" / run_name
@@ -2367,6 +2417,7 @@ def main() -> int:
         specs = parse_model_specs(cfg, args.models)
         wr = work_root(cfg)
         wr.mkdir(parents=True, exist_ok=True)
+        missing: list[str] = []
         if args.action == "smoke":
             print(f"[smoke] WORK_ROOT={wr} train ids={cfg['ALIGNED_TRAIN_IDS']}")
             missing = [fw for fw in targets if fw in FRAMEWORK_META and not framework_ready(wr, fw)]
@@ -2374,6 +2425,8 @@ def main() -> int:
                 download_frameworks(cfg, missing)
             if "ahe" in targets and "ahe" not in missing:
                 refresh_ahe_evo_run(wr / "repos", offline_bundle_dir(cfg))
+        if "modularrsi" in targets and "modularrsi" not in missing:
+            refresh_modularrsi(wr / "repos", offline_bundle_dir(cfg))
         status_path = wr / "run_status.json"
         status: dict[str, Any] = json.loads(status_path.read_text()) if status_path.exists() else {}
 

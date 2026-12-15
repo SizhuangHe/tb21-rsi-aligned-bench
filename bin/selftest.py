@@ -71,17 +71,52 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     assert (rd / "repos" / "ahe-evo-run" / "ahe_evo.py").read_text() == "new"
     assert (rd / "repos" / "ahe-evo-run" / ".venv" / "bin" / "python").exists()
     runner.refresh_ahe_evo_run(rd / "repos", None)  # no bundle: nothing to refresh
+    # reused repos/modularrsi gets the bundled source (editable install), keeps .venv and files not in the bundle
+    (bd / "repos" / "modularrsi" / "src" / "harbor").mkdir(parents=True)
+    (bd / "repos" / "modularrsi" / "src" / "harbor" / "lite_llm.py").write_text("new")
+    mr_dest = rd / "repos" / "modularrsi"
+    (mr_dest / "src" / "harbor").mkdir(parents=True)
+    (mr_dest / "src" / "harbor" / "lite_llm.py").write_text("old")
+    (mr_dest / "src" / "harbor" / "local_only.py").write_text("keep")
+    runner.refresh_modularrsi(rd / "repos", bd)
+    assert (mr_dest / "src" / "harbor" / "lite_llm.py").read_text() == "new"
+    assert (mr_dest / "src" / "harbor" / "local_only.py").read_text() == "keep"
+    assert (mr_dest / ".venv" / "bin" / "python").exists()
+    runner.refresh_modularrsi(rd / "repos", None)  # no bundle: nothing to refresh
+    runner.refresh_modularrsi(tmp / "no_such_repos", bd)  # no checkout yet: download_frameworks copies the bundle
+    assert not (tmp / "no_such_repos").exists()
+    # a smoke re-run moves the previous smoke's ModularRSI / AHE output aside (.prev<N>); a full run resumes from it
+    assert runner.smoke_settings({}, {})["SMOKE_FRESH"] == "1"
+    assert runner.smoke_settings({"SKIP_DONE": "1"}, {})["SMOKE_FRESH"] == "0"
+    mv = tmp / "move_aside"
+    for sub in ("modularrsi_out/r1", "modularrsi_heldout/h1", "ahe_out/a1"):
+        (mv / sub).mkdir(parents=True)
+        (mv / sub / "progress.json").write_text("[]")
+    targets = [mv / "modularrsi_out" / "r1", mv / "modularrsi_heldout" / "h1", mv / "ahe_out" / "a1", mv / "absent"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert runner.move_aside_previous({}, targets, "t") == []  # full run: no SMOKE_FRESH
+        assert runner.move_aside_previous({"SMOKE_FRESH": "0"}, targets, "t") == []  # smoke --skip-done
+        assert all(p.is_dir() for p in targets[:3])
+        moved = runner.move_aside_previous({"SMOKE_FRESH": "1"}, targets, "t")
+    assert moved == [p.with_name(p.name + ".prev1") for p in targets[:3]], moved
+    assert not any(p.exists() for p in targets) and all((d / "progress.json").is_file() for d in moved)
+    targets[0].mkdir()
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert runner.move_aside_previous({"SMOKE_FRESH": "1"}, targets, "t") == [targets[0].with_name("r1.prev2")]
     # argument assembly through main(): default 4 frameworks, subset, --models; runners are stubbed
     seen: list[tuple] = []
     old_runners, old_check, old_report = dict(runner.RUNNERS), smoke_check.check_workdir, runner.build_combined_report
     old_dl, old_refresh = runner.download_frameworks, runner.refresh_ahe_evo_run
+    old_refresh_mr = runner.refresh_modularrsi
     runner.download_frameworks = lambda cfg, targets: seen.append(("download", tuple(targets)))
     runner.refresh_ahe_evo_run = lambda repos, bundle: seen.append(("refresh", str(repos)))
+    runner.refresh_modularrsi = lambda repos, bundle: seen.append(("refresh", str(repos), "modularrsi"))
     cfg_fp = tmp / "smoke_cfg.env"
     cfg_fp.write_text("GEMINI_API_KEY=dummy\nANTHROPIC_API_KEY=dummy\nMODELS=claude-haiku-5-5\nITERATIONS=20\n"
                       f"WORK_ROOT={tmp / 'smoke_full'}\nSMOKE_WORK_ROOT={tmp / 'smoke_wr'}\n")
+    fresh: list[str] = []
     for fw in list(runner.RUNNERS):
-        runner.RUNNERS[fw] = lambda cfg, iters, spec, snap_dir, fw=fw: seen.append(
+        runner.RUNNERS[fw] = lambda cfg, iters, spec, snap_dir, fw=fw: fresh.append(cfg.get("SMOKE_FRESH", "")) or seen.append(
             (fw, iters, spec.slug, cfg["ALIGNED_TRAIN_IDS"], cfg["MAX_RUN_SECONDS"], cfg["ALIGNED_HELDOUT_TASKS"], cfg["WORK_ROOT"])) or snap_dir / "rounds.json"
     smoke_check.check_workdir = lambda wr, pairs=None: seen.append(("check", tuple(pairs))) or 0
     runner.build_combined_report = lambda cfg: 0
@@ -101,7 +136,9 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
             (tmp / "smoke_wr" / "repos" / rel).parent.mkdir(parents=True, exist_ok=True)
             (tmp / "smoke_wr" / "repos" / rel).write_text("")
         assert smoke("ahe") == 0 and not any(x[0] == "download" for x in seen) and ("refresh", str((tmp / "smoke_wr" / "repos").resolve())) in seen, seen
+        assert not any(x[2:] == ("modularrsi",) for x in seen if x[0] == "refresh"), seen  # smoke ahe only
         assert smoke() == 0 and not any(x[0] == "download" for x in seen), seen
+        assert ("refresh", str((tmp / "smoke_wr" / "repos").resolve()), "modularrsi") in seen, seen
         runs = [x for x in seen if x[0] not in ("check", "refresh")]
         assert [x[0] for x in runs] == ["pluginrsi", "modularrsi", "ahe", "meta-harness"], runs
         assert all(x[1:] == (1, "claude-haiku-5-5", runner.SMOKE_TRAIN_IDS, "0", "1", str(tmp / "smoke_wr")) for x in runs), runs
@@ -115,11 +152,33 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
         smoke_check.check_workdir = lambda wr, pairs=None: 2
         assert smoke("ahe") == 1  # a failed acceptance check gives a non-zero exit
         smoke_check.check_workdir = check_fails
+        # the PR "How to run" forms: --models before or after the framework list
+        for args in (("--models", "gemini-4-hydrogen", "modularrsi", "ahe", "meta-harness"),
+                     ("modularrsi", "ahe", "meta-harness", "--models", "gemini-4-hydrogen")):
+            assert smoke(*args) == 0
+            assert [(x[0], x[2]) for x in seen if x[0] not in ("check", "refresh")] == [
+                ("modularrsi", "gemini-4-hydrogen"), ("ahe", "gemini-4-hydrogen"), ("meta-harness", "gemini-4-hydrogen")], (args, seen)
+        # SMOKE_FRESH reaches the runners: smoke yes, smoke --skip-done no
+        fresh.clear()
+        smoke("modularrsi", "ahe")
+        assert fresh == ["1", "1"], fresh
+        fresh.clear()
+        smoke("modularrsi", "ahe", "--skip-done")
+        assert fresh == ["0", "0"], fresh
+        # a full run also refreshes a reused ModularRSI checkout (run has no download step), and resumes (no SMOKE_FRESH)
+        seen.clear()
+        fresh.clear()
+        sys.argv = ["runner.py", "run", "--config", str(cfg_fp), "modularrsi"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            runner.main()
+        assert ("refresh", str((tmp / "smoke_full" / "repos").resolve()), "modularrsi") in seen, seen
+        assert fresh == [""], fresh
     finally:
         sys.argv = old_argv
         runner.RUNNERS.update(old_runners)
         smoke_check.check_workdir, runner.build_combined_report = old_check, old_report
         runner.download_frameworks, runner.refresh_ahe_evo_run = old_dl, old_refresh
+        runner.refresh_modularrsi = old_refresh_mr
         os.environ.pop("SMOKE_TRAIN_IDS", None)
         if old_env is not None:
             os.environ["SMOKE_TRAIN_IDS"] = old_env
@@ -229,6 +288,76 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     (lab / "run_status.json").write_text(json.dumps({"modularrsi__mm": {"status": "ok"}}))
     n_bad, out = check(lab)
     assert n_bad == 0, out
+    # Mai's Gemini smoke on 8e1b87a: real model calls (tokens > 0, no crashed trial), but every editor session got HTTP 400
+    # and every solver trial ended parse_error. rounds.json / rounds.csv look like a run that only found nothing; the
+    # editor and trial logs under modularrsi_out/ and modularrsi_heldout/ show the errors. This used to PASS 6/6.
+    def mr_run(wr: Path, editor: str, solver: list[str], heldout: list[str]) -> None:
+        """Snapshot + log dirs named as run_modularrsi names them (slug gem, m2, 1 round). editor: 'log' (session with
+        editor_errors.log), 'trace' (failure_tag=llm_call_failed only in trajectory.json), 'ok'."""
+        pls = []
+        for sl in runner.MODULARRSI_ALL_SLOTS:
+            pl = snapshot_collector.summarize_rounds("modularrsi", f"gem_{sl}_tb21_m2_1r",
+                                                     [row(0, tokens=12000, score_train=0.0, score_val=0.0, score_test=0.0)])
+            (wr / "snapshots" / f"modularrsi__gem__{sl}").mkdir(parents=True)
+            (wr / "snapshots" / f"modularrsi__gem__{sl}" / "rounds.json").write_text(json.dumps(pl))
+            pls.append(pl)
+            arch = wr / "modularrsi_out" / f"gem_{sl}_tb21_m2_1r"
+            sess = arch / "editor_logs" / "gen_1_candidate_1_contrast_t1"
+            (sess / "episode-2").mkdir(parents=True)
+            (sess / "episode-2" / "prompt.txt").write_text("")
+            tag = "None" if editor == "ok" else "llm_call_failed"
+            trace = [{"module": "agent_loop:baseline", "call": "run", "summary": "→ start"},
+                     {"module": "agent_loop:baseline", "call": "run", "summary": f"→ finished success={tag == 'None'} failure_tag={tag}"}]
+            (sess / "trajectory.json").write_text(json.dumps({"agent": {"extra": {"module_trace": trace}}, "steps": []}))
+            if editor == "log":
+                (sess / "editor_errors.log").write_text(
+                    "2026-12-15 10:00:00,000 ERROR step 2: LLM call failed (post-retry): litellm.BadRequestError: "
+                    "OpenAIException - Requests ending with a model turn are not supported.\nTraceback (most recent call last):\n")
+            for i, t in enumerate(solver):
+                tl = arch / "solver" / f"task_00{i}_t{i}" / "r0" / "2026-12-15__10-00-00" / f"t{i}__abc" / "trial.log"
+                tl.parent.mkdir(parents=True)
+                tl.write_text(f"[tools:baseline] parse_llm_response → 0 cmd(s), task_complete=False, plan=no, PARSE-ERROR\n"
+                              f"[agent_loop:baseline] run → finished success={t == 'None'} failure_tag={t}\n")
+        pl = snapshot_collector.summarize_rounds("modularrsi", "gem_merged_tb21_m2_1r", [
+            row(0, score_test=0.0, heldout_n_trials=1, heldout_n_errors=0, cum_search_trials=10, cum_search_tokens=482696),
+            row(1, score_test=0.0, heldout_n_trials=1, heldout_n_errors=0, cum_search_trials=10, cum_search_tokens=482696)])
+        (wr / "snapshots" / "modularrsi__gem__merged").mkdir(parents=True)
+        (wr / "snapshots" / "modularrsi__gem__merged" / "rounds.json").write_text(json.dumps(pl))
+        for i, t in enumerate(heldout):
+            tl = wr / "modularrsi_heldout" / "gem_tb21_m2_1r" / "jobs" / "r0" / f"h{i}__x" / "trial.log"
+            tl.parent.mkdir(parents=True)
+            tl.write_text(f"[agent_loop:baseline] run → finished success={t == 'None'} failure_tag={t}\n")
+        (wr / "report").mkdir(parents=True)
+        (wr / "report" / "rounds.csv").write_text(render_photo_report.build_rounds_csv(pls + [pl])[0], newline="")
+        (wr / "run_status.json").write_text(json.dumps({"modularrsi__gem": {"status": "ok"}}))
+
+    gem = tmp / "sc_mai_gemini"
+    mr_run(gem, "log", ["parse_error"] * 2, ["parse_error"])
+    n_bad, out = check(gem)
+    assert n_bad == 6 and not any(ln.startswith("PASS") for ln in out), out
+    tl = next(ln for ln in out if ln.startswith("FAIL modularrsi__gem__tools"))
+    assert ("editor LLM error in 1/1 session(s), first: gen_1_candidate_1_contrast_t1: step 2: LLM call failed (post-retry): "
+            "litellm.BadRequestError: OpenAIException - Requests ending with a model turn") in tl, tl
+    assert "all 2 solver trials ended with failure_tag parse_error=2" in tl, tl
+    ml = next(ln for ln in out if ln.startswith("FAIL modularrsi__gem__merged"))
+    assert "all 1 held-out trials ended with failure_tag parse_error=1" in ml, ml
+    print("[selftest] smoke-check, Mai's Gemini shape (editor HTTP 400, every trial parse_error):\n  " + "\n  ".join(out))
+    # each problem alone also fails; the llm_call_failed tag in trajectory.json is enough without editor_errors.log
+    for name, args, expect in (("ed_only", ("log", ["None", "parse_error"], ["None"]), "editor LLM error in 1/1"),
+                               ("ed_trace", ("trace", ["None"], ["None"]), "failure_tag=llm_call_failed (no editor_errors.log)"),
+                               ("parse_only", ("ok", ["parse_error", "llm_call_failed"], ["None"]),
+                                "all 2 solver trials ended with failure_tag parse_error=1, llm_call_failed=1")):
+        mr_run(tmp / f"sc_gem_{name}", *args)
+        n_bad, out = check(tmp / f"sc_gem_{name}")
+        slot_lines = [ln for ln in out if ln.startswith(("PASS modularrsi__gem__", "FAIL modularrsi__gem__")) and "__merged" not in ln]
+        assert n_bad == 5 and all(ln.startswith("FAIL") and expect in ln for ln in slot_lines), (name, out)
+        assert any(ln.startswith("PASS modularrsi__gem__merged") for ln in out), (name, out)
+    # healthy: editor fine, some trials parse_error -> PASS with a note
+    mr_run(tmp / "sc_gem_ok", "ok", ["None", "parse_error", "max_iterations"], ["None", "parse_error"])
+    n_bad, out = check(tmp / "sc_gem_ok")
+    assert n_bad == 0, out
+    assert any(ln.startswith("PASS modularrsi__gem__tools") and "1/3 solver trials ended with failure_tag" in ln for ln in out), out
+    assert any(ln.startswith("PASS modularrsi__gem__merged") and "1/2 held-out trials" in ln for ln in out), out
     # a run that logs trials but no tokens (framework without token logging) is not failed by this rule
     nt = tmp / "sc_notok"
     make(nt, [("ahe", "x", [row(0, cum_search_tokens=None), row(1, cum_search_tokens=None)])])

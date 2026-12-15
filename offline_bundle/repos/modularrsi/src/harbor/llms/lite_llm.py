@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -57,6 +58,58 @@ Here is the prompt:
 
 {prompt}
 """
+
+# [rsi-kit patch] Gemini-only request/response shims (other models: unchanged).
+# An empty user turn: the editor sends one when its previous reply ran no action
+# (editor_file_tools.format_continuation_prompt passes the empty observation
+# through). Gemini then sees a request that ends with the model turn and returns
+# HTTP 400 "Requests ending with a model turn are not supported".
+GEMINI_EMPTY_USER_PLACEHOLDER = "(no output)"
+_LEADING_THOUGHT_RE = re.compile(r"\A\s*<thought>(.*?)</thought>\s*", re.DOTALL)
+
+
+def _is_gemini(model_name: str) -> bool:
+    return "gemini" in model_name.lower()
+
+
+def fill_empty_user_turns(messages: list, model_name: str) -> list:
+    """Gemini: give every user turn with empty text content a placeholder."""
+    if not _is_gemini(model_name):
+        return messages
+    out = []
+    for m in messages:
+        if (
+            isinstance(m, dict)
+            and m.get("role") == "user"
+            and isinstance(m.get("content"), str)
+            and not m["content"].strip()
+        ):
+            m = {**m, "content": GEMINI_EMPTY_USER_PLACEHOLDER}
+        out.append(m)
+    return out
+
+
+def split_message_text(content: Any) -> tuple[str, str | None]:
+    """Return (text, leading thought) from a chat message `content`.
+
+    A list of parts (some OpenAI-compatible proxies) is joined into one string,
+    and a leading <thought>...</thought> block (Gemini's OpenAI-compatible
+    endpoint with include_thoughts) is split off so the response parsers do not
+    read braces or tags inside the model's thoughts. Plain strings without a
+    leading <thought> block come back unchanged.
+    """
+    if isinstance(content, list):
+        content = "".join(
+            p if isinstance(p, str) else str(p.get("text") or "")
+            for p in content
+            if isinstance(p, str) or (isinstance(p, dict) and p.get("type", "text") == "text")
+        )
+    if not isinstance(content, str):
+        return "", None
+    m = _LEADING_THOUGHT_RE.match(content)
+    if m is None:
+        return content, None
+    return content[m.end() :], m.group(1).strip()
 
 
 class LiteLLM(BaseLLM):
@@ -295,6 +348,7 @@ class LiteLLM(BaseLLM):
 
         # Prepare messages with caching for Anthropic models
         messages = message_history + [{"role": "user", "content": prompt}]
+        messages = fill_empty_user_turns(messages, self._model_name)
         messages = add_anthropic_caching(messages, self._model_name)
 
         try:
@@ -425,6 +479,10 @@ class LiteLLM(BaseLLM):
         message = choice["message"]
         content = message.get("content") or ""
         reasoning_content = message.get("reasoning_content")
+        if _is_gemini(self._model_name):
+            content, thought = split_message_text(content)
+            if reasoning_content is None and thought:
+                reasoning_content = thought
 
         # Sometimes the LLM returns a response with a finish reason of "length"
         # This typically means we hit the max_tokens limit, not the context window
