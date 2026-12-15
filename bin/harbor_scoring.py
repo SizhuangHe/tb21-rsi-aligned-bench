@@ -34,6 +34,7 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
     task is padded with 0 up to k trials: a killed trial without result.json counts as 0, not as absent
     (`n_missing` = padded trials; ids outside the list are ignored). Still None when the dir has no trial at all.
     Used by every method (Meta-Harness and ModularRSI held-out in runner.py, AHE in snapshot_collector.py).
+    n_errors counts trials with exception_info (a crashed trial still scores 0.0, so this is the trace of it).
     Trial result.json files are the ones with verifier_result / agent_result / exception_info; the reward is
     verifier_result.rewards.reward (or a top-level 'reward'); tasks are
     grouped by the task_name field (trial dir names are cut at 32 chars) with any '<dataset>/' prefix dropped
@@ -42,6 +43,7 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
         return None
     rews: dict[str, list[float]] = {}
     n_no_reward = 0
+    n_errors = 0  # trials whose result.json has exception_info (crashed before or while the agent ran)
     tok = 0
     has_tok = False
     cost = 0.0
@@ -54,6 +56,8 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
             rv = rd.get("reward")
         if not isinstance(rv, (int, float)) or isinstance(rv, bool):
             n_no_reward += 1
+        if rd.get("exception_info"):
+            n_errors += 1
         rews.setdefault(tn, []).append(1.0 if isinstance(rv, (int, float)) and float(rv) >= 1.0 else 0.0)
         ar = rd.get("agent_result") or {}
         if isinstance(ar, dict):
@@ -82,6 +86,7 @@ def score_harbor_trials(job_dir: Path, expected_tasks: list[str] | None = None, 
         "n_tasks": len(rews),
         "n_trials": n_found,
         "n_no_reward": n_no_reward,
+        "n_errors": n_errors,
         "tokens": tok if has_tok else None,
         "cost_usd": round(cost, 5) if has_cost else None,
     }
