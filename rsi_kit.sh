@@ -6,7 +6,7 @@ CMD="${1:-help}"
 shift || true
 
 case "$CMD" in
-  list|check|download|run|report|smoke)
+  list|check|download|run|report|prepare-apptainer|slurm-script|smoke)
     exec python3 "$KIT_DIR/bin/runner.py" "$CMD" "$@"
     ;;
   scan)
@@ -46,6 +46,10 @@ Usage:
   ./rsi_kit.sh smoke-check [--config F]            Re-check a finished smoke dir (no runs, no API calls)
   ./rsi_kit.sh scan <fw> <dir> [name]              Scan any existing run dir (or generic-git repo)
   ./rsi_kit.sh report                              Print phone-photo SCORECARD + write rounds.csv + PHOTO_SUMMARY.html
+  ./rsi_kit.sh prepare-apptainer                   CONTAINER_BACKEND=apptainer: pull task images to .sif and bake
+                                                   one overlay per image (inside a Slurm job, see README)
+  ./rsi_kit.sh slurm-script <command...>           Write a Slurm job script that runs `./rsi_kit.sh <command...>`
+                                                   (SLURM_* keys in config.env); prints the sbatch command
 
 Core Agent-Harness Frameworks (Native Terminal-Bench 2.1 / Harbor):
   meta-harness, pluginrsi, modularrsi, ahe

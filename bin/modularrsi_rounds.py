@@ -338,18 +338,20 @@ EVALUATE_SH_MODEL_INFO = ('{"max_input_tokens":176000,"max_output_tokens":16000,
 
 def harbor_heldout_cmd(python_bin: str, tasks_dir: Path, model: str, api_base: str, n_concurrent: int, n_attempts: int,
                        jobs_dir: Path, job_name: str, modules_root: Path, model_info: str = EVALUATE_SH_MODEL_INFO,
-                       temperature: str = "0") -> list[str]:
+                       temperature: str = "0", environment: str = "docker") -> list[str]:
     """evaluate.sh always passes -d <dataset>; a local task dir needs -p (harbor cli/jobs.py:799-808, 1167-1191).
     Defaults as in evaluate.sh:23-36: max_turns 200, temperature 0, llm_dynamic composer with scope 'all',
     locked_module_type tools. temperature 'unset' = no temperature argument (the agent then sends none; Claude 5
-    rejects any temperature). The API key is read from env (HARBOR_EVO_API_KEY / OPENAI_API_KEY), never argv."""
+    rejects any temperature). The API key is read from env (HARBOR_EVO_API_KEY / OPENAI_API_KEY), never argv.
+    environment: a harbor environment type, or an import path module:Class (the kit's apptainer backend), the same
+    rule as the kit's patch of self_evo/task_runner.py."""
     temp_ak = [] if str(temperature).lower() == "unset" else ["--ak", f"temperature={temperature}"]
     return [
         python_bin, "-m", "harbor.cli.main", "run", "--yes",
         "-p", str(tasks_dir),
         "-a", "terminus-2-modular",
         "-m", model,
-        "-e", "docker",
+        *(["--environment-import-path", environment] if ":" in environment else ["-e", environment]),
         "-n", str(n_concurrent),
         "-k", str(n_attempts),
         "-o", str(jobs_dir),
