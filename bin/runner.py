@@ -23,6 +23,8 @@ from typing import Any, Callable
 KIT_DIR = Path(__file__).resolve().parents[1]
 BIN_DIR = KIT_DIR / "bin"
 sys.path.insert(0, str(BIN_DIR))
+
+import smoke_check  # noqa: E402
 from harbor_scoring import harbor_task_id, score_harbor_trials  # noqa: E402,F401
 
 GEMINI_OPENAI_BASE = "https://generativelanguage.googleapis.com/v1beta/openai/"
@@ -233,6 +235,33 @@ def load_config(path: Path) -> dict[str, str]:
 def work_root(cfg: dict[str, str]) -> Path:
     wr = cfg.get("WORK_ROOT", "").strip()
     return Path(wr).expanduser().resolve() if wr else (KIT_DIR / "work").resolve()
+
+
+# Smoke test: 1 round on 2 train tasks, 1 held-out task. Train ids chosen from lab runs: train tasks where the seed
+# solver failed (cancel-async-tasks: Haiku 1/2 pass, DeepSeek 3/6 pass, median 114-163 s; chess-best-move: DeepSeek
+# 4/6 pass, median 747 s), so PluginRSI has failures to fix, ModularRSI reflects and AHE evolves.
+SMOKE_TRAIN_IDS = "cancel-async-tasks,chess-best-move"
+SMOKE_FRAMEWORKS = ["pluginrsi", "modularrsi", "ahe", "meta-harness"]
+
+
+def smoke_settings(cfg: dict[str, str], env: dict[str, str]) -> dict[str, str]:
+    """Config for `smoke`: the user's config plus forced 1-round settings.
+
+    SMOKE_TRAIN_IDS and SMOKE_WORK_ROOT: environment first, then the config file, then the default
+    (SMOKE_TRAIN_IDS above; <kit>/work-smoke). WORK_ROOT of the config is the full run's dir and is ignored.
+    SMOKE_MODULARRSI_REFLECT_EVERY (same rule; default = number of smoke train ids) sets MODULARRSI_REFLECT_EVERY, so
+    ModularRSI runs 1 epoch (ceil(iters * reflect_every / tasks)) instead of 5 with the full run's 10.
+    """
+    out = dict(cfg)
+    pick = lambda k, default: (env.get(k, "").strip() or cfg.get(k, "").strip() or default)  # noqa: E731
+    out.update({
+        "ITERATIONS": "1", "MAX_RUN_SECONDS": "0", "ALIGNED_HELDOUT_TASKS": "1", "AHE_TARGET_PASS_RATE": "1.01",
+        "ALIGNED_TRAIN_IDS": pick("SMOKE_TRAIN_IDS", SMOKE_TRAIN_IDS),
+        "WORK_ROOT": pick("SMOKE_WORK_ROOT", str(KIT_DIR / "work-smoke")),
+    })
+    n_ids = len([t for t in out["ALIGNED_TRAIN_IDS"].split(",") if t.strip()])
+    out["MODULARRSI_REFLECT_EVERY"] = pick("SMOKE_MODULARRSI_REFLECT_EVERY", str(n_ids))
+    return out
 
 
 def offline_bundle_dir(cfg: dict[str, str]) -> Path | None:
@@ -784,6 +813,29 @@ def ahe_adb_use_local_nexau(adb_src: Path, bundle: Path | None = None) -> bool:
     return True
 
 
+def refresh_ahe_evo_run(repos_dir: Path, bundle: Path | None) -> None:
+    """ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
+    gets the current ahe_evo.py and install_nexau_evo.sh.j2."""
+    evo_src = bundle / "ahe_local_docker" / "ahe-evo-run" if bundle else None
+    if evo_src and evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
+        shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
+                        ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+
+
+def framework_ready(wr: Path, fw: str) -> bool:
+    """True when download_frameworks already set up fw in this work dir: the interpreter the run_* function uses exists.
+    AHE with the staged ahe-evo-run adapter runs from ahe-evo-run/.venv (repos/ahe/.venv only without the adapter)."""
+    r = wr / "repos"
+    py = {"meta-harness": r / "meta-harness" / "reference_examples" / "terminal_bench_2" / ".venv" / "bin" / "python",
+          "pluginrsi": r / "pluginrsi" / ".venv" / "bin" / "python",
+          "modularrsi": r / "modularrsi" / ".venv" / "bin" / "python"}
+    if fw == "ahe":
+        evo = r / "ahe-evo-run"
+        return (r / "ahe").is_dir() and ((evo / ".venv" / "bin" / "python").exists() if evo.is_dir()
+                                         else (r / "ahe" / ".venv" / "bin" / "python").exists())
+    return py[fw].exists()
+
+
 def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
     wr = work_root(cfg)
     repos_dir = wr / "repos"
@@ -824,12 +876,7 @@ def download_frameworks(cfg: dict[str, str], targets: list[str]) -> None:
                     if src_sub.is_dir() and not dst_sub.exists():
                         print(f"[offline] Staging {sub_nm} -> {dst_sub}")
                         shutil.copytree(src_sub, dst_sub)
-                # ahe-evo-run is the kit's own adapter: refresh its code (not .venv / .build) so a reused work dir
-                # gets the current ahe_evo.py and install_nexau_evo.sh.j2.
-                evo_src = bundle / "ahe_local_docker" / "ahe-evo-run"
-                if evo_src.is_dir() and (repos_dir / "ahe-evo-run").is_dir():
-                    shutil.copytree(evo_src, repos_dir / "ahe-evo-run", dirs_exist_ok=True,
-                                    ignore=shutil.ignore_patterns(".venv", ".build", "__pycache__"))
+                refresh_ahe_evo_run(repos_dir, bundle)
             evo_dir = repos_dir / "ahe-evo-run"
             if evo_dir.is_dir():
                 py = ensure_venv(evo_dir / ".venv")
@@ -2240,7 +2287,7 @@ def build_combined_report(cfg: dict[str, str]) -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Mai RSI Bloat Kit runner (4 core Agent-Harness RSI frameworks x multi-model sweep)")
-    ap.add_argument("action", choices=["list", "check", "download", "run", "report"])
+    ap.add_argument("action", choices=["list", "check", "download", "run", "report", "smoke"])
     ap.add_argument("frameworks", nargs="*", help=f"Optional framework subset: {', '.join(ALL_FRAMEWORKS)}")
     ap.add_argument("--config", default=str(KIT_DIR / "config.env"))
     ap.add_argument("--models", default=None, help="Override MODELS csv, e.g. gemini-4-neon,claude-opus-5-5,claude-fable-5-2")
@@ -2261,6 +2308,10 @@ def main() -> int:
         cfg["MAX_RUN_SECONDS"] = str(args.max_run_seconds)
     if args.skip_done:
         cfg["SKIP_DONE"] = "1"
+    if args.action == "smoke":
+        cfg = smoke_settings(cfg, dict(os.environ))
+        targets = args.frameworks or list(SMOKE_FRAMEWORKS)
+        iters = 1
     run_timeout = max_run_seconds(cfg)
 
     if args.action == "check":
@@ -2268,10 +2319,17 @@ def main() -> int:
     if args.action == "download":
         download_frameworks(cfg, targets)
         return 0
-    if args.action == "run":
+    if args.action in ("run", "smoke"):
         specs = parse_model_specs(cfg, args.models)
         wr = work_root(cfg)
         wr.mkdir(parents=True, exist_ok=True)
+        if args.action == "smoke":
+            print(f"[smoke] WORK_ROOT={wr} train ids={cfg['ALIGNED_TRAIN_IDS']}")
+            missing = [fw for fw in targets if fw in FRAMEWORK_META and not framework_ready(wr, fw)]
+            if missing:
+                download_frameworks(cfg, missing)
+            if "ahe" in targets and "ahe" not in missing:
+                refresh_ahe_evo_run(wr / "repos", offline_bundle_dir(cfg))
         status_path = wr / "run_status.json"
         status: dict[str, Any] = json.loads(status_path.read_text()) if status_path.exists() else {}
 
@@ -2355,7 +2413,11 @@ def main() -> int:
         for pid, st in status.items():
             c_s = f" | ${st['logged_cost_usd']:.2f}" if isinstance(st.get("logged_cost_usd"), (int, float)) else ""
             print(f"  {pid:42s}: {st['status']:6s} ({st.get('elapsed_s', 0)}s{c_s})" + (f" -> {st.get('error', '')[:70]}" if st['status'] != 'ok' else ""))
-        return build_combined_report(cfg)
+        rc = build_combined_report(cfg)
+        if args.action == "smoke":
+            pairs = [f"{fw}__{effective_pair_for(fw, sp, cfg)[2]}" for fw in targets if fw in RUNNERS for sp in specs]
+            return 1 if smoke_check.check_workdir(wr, pairs) or rc else 0
+        return rc
 
     if args.action == "report":
         return build_combined_report(cfg)
