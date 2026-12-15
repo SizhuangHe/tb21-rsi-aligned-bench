@@ -89,7 +89,7 @@
    git clone tb21-rsi-aligned-bench.bundle tb21-rsi-aligned-bench
    cd tb21-rsi-aligned-bench
    ```
-   以后收到新的 bundle 文件时，在这个目录里更新（`config.env`、`config.smoke.env`、`work/`、`work-smoke/` 不受影响）：
+   以后收到新的 bundle 文件时，在这个目录里更新（`config.env`、`work/`、`work-smoke/` 不受影响）：
    ```bash
    git fetch /path/to/new.bundle main && git merge --ff-only FETCH_HEAD
    ```
@@ -98,14 +98,13 @@
    ./START.sh
    ./rsi_kit.sh check
    ```
-2. **先跑一次小的冒烟测试**：5 道 train 题、前 3 道 held-out、2 轮、只用 Haiku，4 个方法都跑。它用单独的配置文件 `config.smoke.env` 和目录 `work-smoke/`，不碰全量 run 的 `work/`：
+2. **先跑一次小的冒烟测试**：1 轮、2 道 train 题、1 道 held-out，4 个方法都跑。它自动用单独的目录 `work-smoke/`，不碰全量 run 的 `work/`；跑完自动检查结果，每个 run 打印一行 PASS / FAIL，有 FAIL 时命令返回非 0：
    ```bash
-   cp config.env config.smoke.env
-   printf '%s\n' MODELS=claude-haiku-5-5 ALIGNED_TRAIN_TASKS=5 ALIGNED_HELDOUT_TASKS=3 ITERATIONS=2 AHE_TARGET_PASS_RATE=1.01 WORK_ROOT=work-smoke >> config.smoke.env
-   ./rsi_kit.sh download --config config.smoke.env
-   ./rsi_kit.sh run --config config.smoke.env
+   ./rsi_kit.sh smoke                                  # 用 config.env 里的 MODELS
+   ./rsi_kit.sh smoke --models claude-haiku-5-5 ahe    # 只测某个模型 / 某几个方法
+   ./rsi_kit.sh smoke-check                            # 只重新检查已跑完的 work-smoke/，不重跑
    ```
-   追加的几行会覆盖 `config.env` 里的同名设置。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
+   train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
 3. **全量 20 轮**：
    ```bash
    ./rsi_kit.sh download

@@ -6,7 +6,7 @@ CMD="${1:-help}"
 shift || true
 
 case "$CMD" in
-  list|check|download|run|report)
+  list|check|download|run|report|smoke)
     exec python3 "$KIT_DIR/bin/runner.py" "$CMD" "$@"
     ;;
   scan)
@@ -21,6 +21,9 @@ case "$CMD" in
     OUT="$WORK_ROOT_DIR/snapshots/${FW}__${NAME}"
     python3 "$KIT_DIR/bin/snapshot_collector.py" --framework "$FW" --run-dir "$RDIR" ${NAME_ARGS[@]+"${NAME_ARGS[@]}"} --out-dir "$OUT"
     python3 "$KIT_DIR/bin/runner.py" report
+    ;;
+  smoke-check)
+    exec python3 "$KIT_DIR/bin/smoke_check.py" "$@"
     ;;
   selftest)
     exec python3 "$KIT_DIR/bin/selftest.py"
@@ -39,6 +42,8 @@ Usage:
       --models <csv>                               Override MODELS, e.g. gemini-4-neon,claude-sonnet-5-5,claude-opus-5-5
       --iters <N>                                  Override rounds per run
       --skip-done                                  Resume: skip (framework, model) pairs with existing rounds.json
+  ./rsi_kit.sh smoke [--config F] [--models csv] [fw...]  1-round smoke test (2 train tasks, 1 held-out task, work-smoke/) + acceptance check
+  ./rsi_kit.sh smoke-check [--config F]            Re-check a finished smoke dir (no runs, no API calls)
   ./rsi_kit.sh scan <fw> <dir> [name]              Scan any existing run dir (or generic-git repo)
   ./rsi_kit.sh report                              Print phone-photo SCORECARD + write rounds.csv + PHOTO_SUMMARY.html
 

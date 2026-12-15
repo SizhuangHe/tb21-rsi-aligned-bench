@@ -45,6 +45,12 @@ PluginRSI `max_task_rollouts` = (4,397 + 1,890) x (1 + infra_retry_attempts 1) =
 
 The upstream sources and the TB2.1 tasks are in this repo, so `download` does not clone them from GitHub. Still needed from the network: Python packages (PyPI, unless an `offline_bundle/wheels/` dir is added; Meta-Harness `uv sync` gets terminal-bench 0.2.18 from PyPI, because `download` drops the upstream git pin whose commit is gone from GitHub); GitHub for the AHE agent install inside each task container; Docker images for the TB2.1 tasks (`alexgshaw/*`, Docker Hub); apt and the astral.sh uv installer inside the task containers during tests (86 of 87 tasks install packages at test time); Hugging Face for 2 train tasks; and the model APIs. Details with file references: README.txt section 2.
 
+## Smoke test
+
+`./rsi_kit.sh smoke [--config FILE] [--models a,b] [framework ...]` runs 1 round for the 4 frameworks (or the ones named), on `config.env` plus forced settings: `ITERATIONS=1`, `MAX_RUN_SECONDS=0`, `ALIGNED_HELDOUT_TASKS=1`, `AHE_TARGET_PASS_RATE=1.01`, `ALIGNED_TRAIN_IDS` = `SMOKE_TRAIN_IDS` (default `cancel-async-tasks,chess-best-move`, train tasks the seed solver failed in lab runs; environment variable first, then config file). It uses `work-smoke/` (`SMOKE_WORK_ROOT`, environment first, then config file); `WORK_ROOT` of the config is ignored. Missing framework sources are copied there first.
+
+After the runs (also when some fail) it runs `./rsi_kit.sh smoke-check [--config FILE]`, which can also re-check a finished `work-smoke/`. One `PASS` / `FAIL` line per run, exit code 1 if any FAIL. Checks, from `snapshots/*/rounds.json` and that run's rows in `report/rounds.csv`: rounds 0 and 1 exist; the CSV header is the 26 canonical columns and every row has 26 cells; `score_test` is filled on round 0 and on every row with a harness; `summary.cum_search_*_end` equal the last row's `cum_search_*`. Rows without a harness (PluginRSI candidate rejected before evaluation) may have empty `score_test` and are listed. ModularRSI: held-out runs on `<pair>__merged`, so only that run needs rounds 0 and 1 with `score_test`; a slot run gets the CSV and `cum_search` checks. For PluginRSI, round 1's candidate status and `accepted` are printed, with the reason and `BudgetExceeded` when the candidate was rejected (reported, not a failure).
+
 ## Setup and smoke-test notes
 
 - Venvs: `download` makes each venv with `python3 -m venv`. If that gives no pip (Debian/Ubuntu without the `python3-venv` package), it uses `uv venv --seed`. If uv is also missing, the error shows the venv return code and both fixes: install `python3-venv`, or install uv.
@@ -92,7 +98,7 @@ cd tb21-rsi-aligned-bench
 ./rsi_kit.sh selftest        # no API calls, no Docker
 ./START.sh                   # writes config.env (API keys, models)
 ./rsi_kit.sh check
-# smoke test first, with its own config.smoke.env and work-smoke/: README.txt section 3, step 2
+./rsi_kit.sh smoke           # 1-round smoke test in work-smoke/, then the acceptance check
 ./rsi_kit.sh download        # copies sources from offline_bundle/, builds venvs
 ./rsi_kit.sh run
 ```
