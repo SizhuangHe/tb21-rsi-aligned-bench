@@ -106,7 +106,7 @@
    ./rsi_kit.sh smoke --models claude-haiku-5-5 ahe    # 只测某个模型 / 某几个方法
    ./rsi_kit.sh smoke-check                            # 只重新检查已跑完的 work-smoke/，不重跑
    ```
-   `smoke` 和 `run` 会把 `offline_bundle/repos/modularrsi/` 复制到已有的 `repos/modularrsi/`（不动 `.venv`），`git pull` 之后用的是新代码。smoke-check 另外读 ModularRSI 的日志：editor 有一次 LLM 报错，或 solver / held-out 的 trial 全部以 `parse_error` / `llm_call_failed` 结束，都算 FAIL。
+   `smoke` 和 `run` 会把 `offline_bundle/repos/modularrsi/` 复制到已有的 `repos/modularrsi/`（不动 `.venv`），`git pull` 之后用的是新代码。smoke 重跑（不带 `--skip-done`）前，会把上一次 smoke 的 `modularrsi_out/<run>`、`modularrsi_watch/<run>`、`modularrsi_heldout/<run>` 和 `ahe_out/<run>` 改名为 `<run>.prev<N>`（不删除），否则 ModularRSI 会按 `progress.json` 跳过已做的题，AHE 会跳过 `prepare`；`run` 仍然接着上次跑。smoke-check 另外读 ModularRSI 的日志：editor 有一次 LLM 报错，或 solver / held-out 的 trial 全部以 `parse_error` / `llm_call_failed` 结束，都算 FAIL。
    train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改；ModularRSI 的 `MODULARRSI_REFLECT_EVERY` 自动等于 train 题数（1 个 epoch），可用 `SMOKE_MODULARRSI_REFLECT_EVERY` 改。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
 3. **全量 20 轮**：
    ```bash

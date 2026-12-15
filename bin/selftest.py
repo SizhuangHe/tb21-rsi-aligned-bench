@@ -85,6 +85,24 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     runner.refresh_modularrsi(rd / "repos", None)  # no bundle: nothing to refresh
     runner.refresh_modularrsi(tmp / "no_such_repos", bd)  # no checkout yet: download_frameworks copies the bundle
     assert not (tmp / "no_such_repos").exists()
+    # a smoke re-run moves the previous smoke's ModularRSI / AHE output aside (.prev<N>); a full run resumes from it
+    assert runner.smoke_settings({}, {})["SMOKE_FRESH"] == "1"
+    assert runner.smoke_settings({"SKIP_DONE": "1"}, {})["SMOKE_FRESH"] == "0"
+    mv = tmp / "move_aside"
+    for sub in ("modularrsi_out/r1", "modularrsi_heldout/h1", "ahe_out/a1"):
+        (mv / sub).mkdir(parents=True)
+        (mv / sub / "progress.json").write_text("[]")
+    targets = [mv / "modularrsi_out" / "r1", mv / "modularrsi_heldout" / "h1", mv / "ahe_out" / "a1", mv / "absent"]
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert runner.move_aside_previous({}, targets, "t") == []  # full run: no SMOKE_FRESH
+        assert runner.move_aside_previous({"SMOKE_FRESH": "0"}, targets, "t") == []  # smoke --skip-done
+        assert all(p.is_dir() for p in targets[:3])
+        moved = runner.move_aside_previous({"SMOKE_FRESH": "1"}, targets, "t")
+    assert moved == [p.with_name(p.name + ".prev1") for p in targets[:3]], moved
+    assert not any(p.exists() for p in targets) and all((d / "progress.json").is_file() for d in moved)
+    targets[0].mkdir()
+    with contextlib.redirect_stdout(io.StringIO()):
+        assert runner.move_aside_previous({"SMOKE_FRESH": "1"}, targets, "t") == [targets[0].with_name("r1.prev2")]
     # argument assembly through main(): default 4 frameworks, subset, --models; runners are stubbed
     seen: list[tuple] = []
     old_runners, old_check, old_report = dict(runner.RUNNERS), smoke_check.check_workdir, runner.build_combined_report
@@ -96,8 +114,9 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     cfg_fp = tmp / "smoke_cfg.env"
     cfg_fp.write_text("GEMINI_API_KEY=dummy\nANTHROPIC_API_KEY=dummy\nMODELS=claude-haiku-5-5\nITERATIONS=20\n"
                       f"WORK_ROOT={tmp / 'smoke_full'}\nSMOKE_WORK_ROOT={tmp / 'smoke_wr'}\n")
+    fresh: list[str] = []
     for fw in list(runner.RUNNERS):
-        runner.RUNNERS[fw] = lambda cfg, iters, spec, snap_dir, fw=fw: seen.append(
+        runner.RUNNERS[fw] = lambda cfg, iters, spec, snap_dir, fw=fw: fresh.append(cfg.get("SMOKE_FRESH", "")) or seen.append(
             (fw, iters, spec.slug, cfg["ALIGNED_TRAIN_IDS"], cfg["MAX_RUN_SECONDS"], cfg["ALIGNED_HELDOUT_TASKS"], cfg["WORK_ROOT"])) or snap_dir / "rounds.json"
     smoke_check.check_workdir = lambda wr, pairs=None: seen.append(("check", tuple(pairs))) or 0
     runner.build_combined_report = lambda cfg: 0
@@ -139,12 +158,21 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
             assert smoke(*args) == 0
             assert [(x[0], x[2]) for x in seen if x[0] not in ("check", "refresh")] == [
                 ("modularrsi", "gemini-4-hydrogen"), ("ahe", "gemini-4-hydrogen"), ("meta-harness", "gemini-4-hydrogen")], (args, seen)
-        # a full run also refreshes a reused ModularRSI checkout (run has no download step)
+        # SMOKE_FRESH reaches the runners: smoke yes, smoke --skip-done no
+        fresh.clear()
+        smoke("modularrsi", "ahe")
+        assert fresh == ["1", "1"], fresh
+        fresh.clear()
+        smoke("modularrsi", "ahe", "--skip-done")
+        assert fresh == ["0", "0"], fresh
+        # a full run also refreshes a reused ModularRSI checkout (run has no download step), and resumes (no SMOKE_FRESH)
         seen.clear()
+        fresh.clear()
         sys.argv = ["runner.py", "run", "--config", str(cfg_fp), "modularrsi"]
         with contextlib.redirect_stdout(io.StringIO()):
             runner.main()
         assert ("refresh", str((tmp / "smoke_full" / "repos").resolve()), "modularrsi") in seen, seen
+        assert fresh == [""], fresh
     finally:
         sys.argv = old_argv
         runner.RUNNERS.update(old_runners)
