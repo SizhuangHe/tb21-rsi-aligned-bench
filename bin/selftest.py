@@ -17,6 +17,7 @@ from pathlib import Path
 
 BIN = Path(__file__).resolve().parent
 sys.path.insert(0, str(BIN))
+import gemini_probe  # noqa: E402
 import mh_litellm_proposer  # noqa: E402
 import modularrsi_rounds  # noqa: E402
 import render_photo_report  # noqa: E402
@@ -85,6 +86,30 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     runner.refresh_modularrsi(rd / "repos", None)  # no bundle: nothing to refresh
     runner.refresh_modularrsi(tmp / "no_such_repos", bd)  # no checkout yet: download_frameworks copies the bundle
     assert not (tmp / "no_such_repos").exists()
+    # gemini-probe: default prompts = first solver agent/episode-0 and first editor_logs episode-0 prompt,
+    # outside *.prev* when the current smoke has one; solver temperature as the ModularRSI solver sends it
+    gp = tmp / "probe_wr"
+    for rel in ("modularrsi_out/g_tools.prev1/solver/t0/r0/j/t0__a/agent/episode-0/prompt.txt",
+                "modularrsi_out/g_tools/solver/t1/r0/j/t1__b/agent/episode-0/prompt.txt",
+                "modularrsi_out/g_tools/solver/t1/r0/j/t1__b/agent/episode-1/prompt.txt",
+                "modularrsi_out/g_tools/solver/t0/r0/j/other/episode-0/prompt.txt",
+                "modularrsi_out/g_tools.prev1/editor_logs/gen_1_c/episode-0/prompt.txt",
+                "modularrsi_heldout/g_h/jobs/r000/h0__a/agent/episode-0/prompt.txt"):
+        (gp / rel).parent.mkdir(parents=True, exist_ok=True)
+        (gp / rel).write_text(rel)
+    assert [str(p.relative_to(gp)) for p in gemini_probe.find_prompts(gp)] == [
+        "modularrsi_out/g_tools/solver/t1/r0/j/t1__b/agent/episode-0/prompt.txt",
+        "modularrsi_out/g_tools.prev1/editor_logs/gen_1_c/episode-0/prompt.txt"]
+    assert gemini_probe.find_prompts(tmp / "no_such_wr") == []
+    pt = gemini_probe.probe_temperature
+    assert pt({}, "gemini-4-hydrogen") == 0.0 and pt({"MODULARRSI_SOLVER_TEMPERATURE": "unset"}, "gemini-4-hydrogen") is None
+    assert pt({"MODULARRSI_SOLVER_TEMPERATURE": "0.3"}, "gemini-4-neon") == 0.3 and pt({}, "claude-haiku-5-5") is None
+    gp_cfg = tmp / "probe_config.env"
+    gp_cfg.write_text("USE_CUSTOM_GATEWAY=1\nCUSTOM_BASE_URL=http://127.0.0.1:9\nCUSTOM_API_KEY=k\n")
+    with contextlib.redirect_stderr(io.StringIO()) as gp_err:
+        assert gemini_probe.main(["--config", str(gp_cfg), "--python", str(tmp / "no_py"), "-n", "1"]) == 2
+        assert gemini_probe.main(["--config", str(gp_cfg), "--modes", "plain,bogus"]) == 2
+    assert "missing" in gp_err.getvalue() and "unknown mode" in gp_err.getvalue()
     # a smoke re-run moves the previous smoke's ModularRSI / AHE output aside (.prev<N>); a full run resumes from it
     assert runner.smoke_settings({}, {})["SMOKE_FRESH"] == "1"
     assert runner.smoke_settings({"SKIP_DONE": "1"}, {})["SMOKE_FRESH"] == "0"
@@ -1844,6 +1869,16 @@ def main() -> int:
                 raise AssertionError(f"bad MODULARRSI_SOLVER_TEMPERATURE {bad!r} must be refused")
             except ValueError:
                 pass
+        # MODULARRSI_GEMINI_REPLY_SCHEMA: auto (default) | off, passed on as HARBOR_GEMINI_REPLY_SCHEMA
+        rs = runner.modularrsi_gemini_reply_schema
+        assert rs({}) == "auto" and rs({"MODULARRSI_GEMINI_REPLY_SCHEMA": ""}) == "auto"
+        assert rs({"MODULARRSI_GEMINI_REPLY_SCHEMA": " OFF "}) == "off" and rs({"MODULARRSI_GEMINI_REPLY_SCHEMA": "auto"}) == "auto"
+        for bad in ("on", "1", "json"):
+            try:
+                rs({"MODULARRSI_GEMINI_REPLY_SCHEMA": bad})
+                raise AssertionError(f"bad MODULARRSI_GEMINI_REPLY_SCHEMA {bad!r} must be refused")
+            except ValueError:
+                pass
         hc_unset = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="unset")
         assert not any(a.startswith("temperature=") for a in hc_unset) and len(hc_unset) == len(hcmd) - 2
         hc_num = modularrsi_rounds.harbor_heldout_cmd("py", Path("/h"), "openai/m", "http://gw", 6, 3, Path("/j"), "r", Path("/m"), temperature="0.5")
@@ -1952,8 +1987,11 @@ def main() -> int:
         r8_spec = runner.parse_model_specs(r8_cfg, "claude-haiku-5-5")[0]
         r8_views = {**ho_views, "k_search": 1, "modularrsi_support_dir": r8_wr / "support"}
         r8_evolve: list[tuple[str, str | None]] = []
+        r8_schema: list[tuple[str, str | None]] = []  # (command, HARBOR_GEMINI_REPLY_SCHEMA)
 
         def r8_run_cmd(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            if "harbor.cli.main" in cmd or cmd == ["bash", "scripts/evolve.sh"]:
+                r8_schema.append(("harbor" if "harbor.cli.main" in cmd else "evolve", env.get("HARBOR_GEMINI_REPLY_SCHEMA")))
             if cmd == ["bash", "scripts/evolve.sh"]:
                 slot = env["LOCKED_MODULE"]
                 r8_evolve.append((slot, env.get("HARBOR_SOLVER_TEMPERATURE")))
@@ -1983,6 +2021,8 @@ def main() -> int:
         assert (r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5__observation" / "rounds.json").is_file()
         # S3: evolve.sh of a claude-* model gets HARBOR_SOLVER_TEMPERATURE=unset
         assert {t for _, t in r8_evolve} == {"unset"}, r8_evolve
+        # evolve.sh (solver + editor) and the held-out harbor jobs get HARBOR_GEMINI_REPLY_SCHEMA (default auto)
+        assert {c for c, _ in r8_schema} == {"evolve", "harbor"} and {v for _, v in r8_schema} == {"auto"}, r8_schema
 
         # R4: round r002 whose merge failed: size / LOC / diff None (not 0), r003 diffs against r001, *_end skip it
         err_root = mr_work / "merged_with_error"
