@@ -205,6 +205,43 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     n_bad, out = check(mr / "merged_r0")
     assert n_bad == 1 and any(ln.startswith("FAIL modularrsi__mm__merged") and "round 1 missing" in ln for ln in out), out
 
+    # Mai's smoke on 022ef28 (rootless Podman): every container start crashed, 0 model calls. All 5 slots stayed at round 0
+    # with tokens 0 / cum_search_tokens empty; __merged rounds 0 and 1 both score_test 0.0 (round 1 reused from round 0).
+    # This used to PASS 6/6.
+    mai = tmp / "sc_mai"
+    crash = dict(tokens=0, score_test=None, cum_search_trials=2, cum_search_tokens=None)
+    mai_runs = [("modularrsi", f"mm__{sl}", [row(0, **crash)]) for sl in runner.MODULARRSI_ALL_SLOTS]
+    mai_runs.append(("modularrsi", "mm__merged", [
+        row(0, score_test=0.0, heldout_n_trials=1, heldout_n_errors=1, cum_search_trials=10, cum_search_tokens=None),
+        row(1, score_test=0.0, heldout_n_trials=1, heldout_n_errors=1, cum_search_trials=10, cum_search_tokens=None)]))
+    make(mai, mai_runs)
+    (mai / "run_status.json").write_text(json.dumps({"modularrsi__mm": {"status": "ok"}}))
+    n_bad, out = check(mai)
+    assert n_bad == 1 and sum(ln.startswith("PASS") for ln in out) == 5, out
+    mline = next(ln for ln in out if ln.startswith("FAIL"))
+    assert "modularrsi__mm__merged" in mline and "no reflection with tokens" in mline and "all 1 held-out trials crashed" in mline, mline
+    print("[selftest] smoke-check, Mai's shape (all trials crashed):\n  " + "\n  ".join(out))
+    # lab Haiku shape: a slot stays at round 0 (reflection without promotion); __merged has round 1 with real tokens
+    lab = tmp / "sc_lab"
+    make(lab, [("modularrsi", "mm__tools", [row(0, score_test=None)]),
+               ("modularrsi", "mm__merged", [row(0, score_test=0.0, heldout_n_trials=1, heldout_n_errors=0),
+                                             row(1, score_test=0.0, heldout_n_trials=1, heldout_n_errors=0)])])
+    (lab / "run_status.json").write_text(json.dumps({"modularrsi__mm": {"status": "ok"}}))
+    n_bad, out = check(lab)
+    assert n_bad == 0, out
+    # a run that logs trials but no tokens (framework without token logging) is not failed by this rule
+    nt = tmp / "sc_notok"
+    make(nt, [("ahe", "x", [row(0, cum_search_tokens=None), row(1, cum_search_tokens=None)])])
+    assert check(nt)[0] == 0
+    # harbor scoring records errored trials
+    hj = tmp / "sc_harbor_err"
+    for i, exc in enumerate((None, {"exception_type": "RuntimeError"})):
+        (hj / f"t{i}").mkdir(parents=True)
+        (hj / f"t{i}" / "result.json").write_text(json.dumps({"task_name": f"terminal-bench/t{i}", "exception_info": exc,
+                                                              "agent_result": None, "verifier_result": None}))
+    hs = runner.score_harbor_trials(hj)
+    assert hs["n_errors"] == 1 and hs["avg_pass_rate"] == 0.0 and hs["n_trials"] == 2, hs
+
     # failing cases
     def one_fail(name: str, runs: list, expect: str, **kw: object) -> list[str]:
         wr = tmp / f"sc_{name}"
@@ -212,6 +249,9 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
         n, out = check(wr)
         assert n == 1 and out[0].startswith("FAIL") and expect in out[0], (name, out)
         return out
+    # no search work in any framework: trials and tokens both 0 / empty, or total tokens 0
+    one_fail("no_work", [("ahe", "x", [row(0, cum_search_trials=0, cum_search_tokens=None), row(1, cum_search_trials=0, cum_search_tokens=0)])], "no search work recorded")
+    one_fail("zero_tok", [("ahe", "x", [row(0, tokens=0), row(1, tokens=0)])], "total_tokens is 0")
     one_fail("no_round1", [("ahe", "x", [row(0)])], "round 1 missing")
     one_fail("no_score0", [("ahe", "x", [row(0, score_test=None), row(1)])], "round 0: score_test empty")
     one_fail("no_score_h", [("ahe", "x", [row(0), row(1, score_test=None)])], "round 1: score_test empty")
@@ -631,6 +671,49 @@ def main() -> int:
         d_st = copy.deepcopy(pp_up)
         runner.apply_pluginrsi_d1(d_st, _model_params({"PLUGINRSI_PROPOSER": "structured"}, "deepseek-v4-flash", "deepseek-v4-flash", True))
         assert d_st["proposer"]["command"] == st_cmd
+        # PluginRSI proposer budget: reserve calls 8 and context 524288 for a gemini-* proposer, else upstream; the keys sit
+        # in proposer: (schemas.py ProposerConfig; loop.py proposer_options reads options.budget_reserve_calls /
+        # options.context_max_bytes from config.proposer)
+        gm_b = lambda m: (runner.pluginrsi_proposer_budget_reserve_calls({}, m), runner.pluginrsi_proposer_context_max_bytes({}, m))  # noqa: E731
+        for gm in ("gemini-4-hydrogen", "gemini/gemini-4-neon", "openai/gemini-4-carbon"):
+            assert gm_b(gm) == (8, 524288), gm
+        for om in ("claude-haiku-5-5", "deepseek-v4-flash", "m"):
+            assert gm_b(om) == (None, None), om
+        bc = {"PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS": "upstream", "PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES": "65536"}
+        assert (runner.pluginrsi_proposer_budget_reserve_calls(bc, "gemini-4-neon"), runner.pluginrsi_proposer_context_max_bytes(bc, "gemini-4-neon")) == (None, 65536)
+        assert runner.pluginrsi_proposer_budget_reserve_calls({"PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS": "0"}, "gemini-4-neon") == 0
+        assert runner.pluginrsi_proposer_budget_reserve_calls({"PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS": "5"}, "claude-haiku-5-5") == 5
+        for k, bad in (("PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES", "16383"), ("PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES", "big"),
+                       ("PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS", "-1"), ("PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS", "x")):
+            try:
+                (runner.pluginrsi_proposer_context_max_bytes if "CONTEXT" in k else runner.pluginrsi_proposer_budget_reserve_calls)({k: bad}, "m")
+                raise AssertionError(f"bad {k}={bad!r} must be refused")
+            except ValueError:
+                pass
+        pb = {**_pr_params(57), "proposer_model": "m", "solver_model": "m"}
+        for prop in ("claude-haiku-5-5", "deepseek-v4-flash"):  # not gemini: byte-identical to a config built without the new keys
+            old_b, new_b = copy.deepcopy(pp_up), copy.deepcopy(pp_up)
+            runner.apply_pluginrsi_d1(old_b, dict(pb))
+            runner.apply_pluginrsi_d1(new_b, {**pb, "proposer_budget_reserve_calls": gm_b(prop)[0], "proposer_context_max_bytes": gm_b(prop)[1]})
+            assert json.dumps(new_b) == json.dumps(old_b) and "budget_reserve_calls" not in new_b["proposer"], prop
+        g_b = copy.deepcopy(pp_up)
+        runner.apply_pluginrsi_d1(g_b, {**pb, "proposer_budget_reserve_calls": 8, "proposer_context_max_bytes": 524288})
+        assert (g_b["proposer"]["budget_reserve_calls"], g_b["proposer"]["context_max_bytes"]) == (8, 524288)
+        # generated yaml keys vs upstream's ProposerConfig: pydantic validation when importable, else field names from schemas.py
+        import ast
+        schemas_fp = runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "src" / "pluginrsi" / "schemas.py"
+        pc = next(n for n in ast.parse(schemas_fp.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "ProposerConfig")
+        pc_fields = {n.target.id for n in pc.body if isinstance(n, ast.AnnAssign)}
+        assert {"budget_reserve_calls", "context_max_bytes"} <= pc_fields, pc_fields
+        assert {"budget_reserve_calls", "context_max_bytes"} <= set(g_b["proposer"]) and set(g_b["proposer"]) <= pc_fields | set(pp_up["proposer"])
+        try:
+            import pydantic  # noqa: F401
+            sys.path.insert(0, str(schemas_fp.parent.parent))
+            from pluginrsi.schemas import ProposerConfig  # type: ignore
+            ProposerConfig.model_validate(g_b["proposer"])
+            print("[selftest] proposer budget keys validated with upstream ProposerConfig (pydantic)")
+        except ImportError:
+            print("[selftest] pydantic not importable: proposer budget keys checked against schemas.py field names only")
         # structured + prompt JSON mode is refused before the run (upstream prompt mode refuses json_schema)
         try:
             runner.apply_pluginrsi_d1(copy.deepcopy(pp_up), _model_params({"PLUGINRSI_PROPOSER": "structured"},
@@ -1131,7 +1214,7 @@ def main() -> int:
                 "task_name": tn, "verifier_result": vr, "agent_result": {"n_input_tokens": 100, "n_output_tokens": 10, "cost_usd": 0.0}}))
         (hj / "result.json").write_text(json.dumps({"stats": {"n_completed_trials": 4}}))
         hsc = runner.score_harbor_trials(hj)
-        assert hsc == {"avg_pass_rate": round((2 / 3 + 0) / 2, 4), "n_tasks": 2, "n_trials": 4, "n_no_reward": 1,
+        assert hsc == {"avg_pass_rate": round((2 / 3 + 0) / 2, 4), "n_tasks": 2, "n_trials": 4, "n_no_reward": 1, "n_errors": 0,
                        "tokens": 440, "cost_usd": None}, hsc
         # Expected task list x k: a task with no trial dir and a task with fewer trials than k count as 0 (killed trials)
         hsc2 = runner.score_harbor_trials(hj, ["task-a", "task-b-with-a-long-name-cut-at-32", "task-c"], 3)

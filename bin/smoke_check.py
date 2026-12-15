@@ -118,6 +118,24 @@ def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list
         fails.append("round 1: no evaluated harness (loc_total or score_test empty)")
     last = rows[-1]
     summ = payload.get("summary") or {}
+    # No real search work: the run crashed before any model call (e.g. container start failed for every trial).
+    # Only judged when something is logged: trials and tokens both 0 / empty, or total_tokens exactly 0.
+    zero = lambda v: _num(v) in (None, 0.0)  # noqa: E731
+    if not slot:
+        if zero(cell(last, "cum_search_trials")) and zero(cell(last, "cum_search_tokens")):
+            fails.append("no search work recorded (cum_search_trials and cum_search_tokens are 0 or empty)")
+        elif _num(summ.get("total_tokens")) == 0:
+            fails.append("summary.total_tokens is 0")
+        elif fw == "modularrsi" and zero(cell(last, "cum_search_tokens")):
+            fails.append("no reflection with tokens in any slot (cum_search_tokens is 0 or empty)")
+        # held-out trials that crashed (exception_info in the harbor result) still score 0.0
+        for r in rounds:
+            ne, nt = r.get("heldout_n_errors"), r.get("heldout_n_trials")
+            if isinstance(ne, int) and ne > 0:
+                if isinstance(nt, int) and ne >= nt:
+                    fails.append(f"round {r.get('round')}: all {ne} held-out trials crashed")
+                else:
+                    notes.append(f"round {r.get('round')}: {ne} held-out trial(s) crashed")
     for k in CUM_KEYS:
         a, b = _num(summ.get(k + "_end")), _num(cell(last, k))
         if a != b:

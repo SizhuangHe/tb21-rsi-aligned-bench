@@ -1292,6 +1292,7 @@ def collect_modularrsi_merged(ho_root: Path) -> list[dict[str, Any]]:
             "score_train": None, "score_val": None, "score_test": rm.get("score_test"),
             "heldout_n_trials": rm.get("heldout_n_trials"), "reused_from": rm.get("reused_from"),
             "heldout_n_missing": rm.get("heldout_n_missing"), "heldout_error": rm.get("error") or rm.get("heldout_error"),
+            "heldout_n_errors": rm.get("heldout_n_errors"),
             "library_sha256": rm.get("sha256"),
             "slot_gens": {s: v.get("gen") for s, v in slots.items()},
             "slot_reflections": {s: v.get("reflections_done") for s, v in slots.items()},

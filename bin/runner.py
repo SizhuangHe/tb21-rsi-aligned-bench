@@ -1482,6 +1482,39 @@ def pluginrsi_solver_max_output_tokens(cfg: dict[str, str], solver_model: str) -
     raise ValueError(f"PLUGINRSI_SOLVER_MAX_OUTPUT_TOKENS must be auto, upstream or a positive integer, got {raw!r}")
 
 
+PLUGINRSI_GEMINI_PROPOSER_RESERVE_CALLS = 8
+PLUGINRSI_GEMINI_PROPOSER_CONTEXT_BYTES = 524288  # schemas.py default; terminal_bench.yaml lowers it to 196608
+PLUGINRSI_MIN_CONTEXT_BYTES = 16384  # schemas.py ProposerConfig.context_max_bytes ge
+
+
+def _pluginrsi_auto_int(cfg: dict[str, str], key: str, proposer_model: str, gemini_value: int, minimum: int) -> int | None:
+    raw = (cfg.get(key, "auto") or "auto").strip().lower()
+    if raw == "auto":
+        return gemini_value if strip_provider_prefix(proposer_model).lower().startswith("gemini") else None
+    if raw == "upstream":
+        return None
+    if raw.isdigit() and int(raw) >= minimum:
+        return int(raw)
+    raise ValueError(f"{key} must be auto, upstream or an integer >= {minimum}, got {raw!r}")
+
+
+def pluginrsi_proposer_budget_reserve_calls(cfg: dict[str, str], proposer_model: str) -> int | None:
+    """PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS -> upstream proposer.budget_reserve_calls (0). Gemini 4 smoke: all 8
+    mutation branches only read (0 write_file), half hit BudgetExceeded. With reserve_calls > 0 the proposer is told to
+    stop reading and submit in its last calls (text_proposer.py). auto = 8 for a gemini-* proposer, else upstream
+    (None = unchanged); upstream = unchanged; an integer forces it."""
+    return _pluginrsi_auto_int(cfg, "PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS", proposer_model,
+                               PLUGINRSI_GEMINI_PROPOSER_RESERVE_CALLS, 0)
+
+
+def pluginrsi_proposer_context_max_bytes(cfg: dict[str, str], proposer_model: str) -> int | None:
+    """PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES -> upstream proposer.context_max_bytes (terminal_bench.yaml: 196608).
+    auto = 524288 for a gemini-* proposer, else upstream (None = unchanged); upstream = unchanged; an integer
+    >= 16384 (the schema minimum) forces it."""
+    return _pluginrsi_auto_int(cfg, "PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES", proposer_model,
+                               PLUGINRSI_GEMINI_PROPOSER_CONTEXT_BYTES, PLUGINRSI_MIN_CONTEXT_BYTES)
+
+
 def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     """Apply the kit's overrides to the upstream configs/terminal_bench.yaml dict, in place (decision D1, 2026-12-12).
 
@@ -1554,6 +1587,10 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
             # model_transports.py _chat_request: prompt mode emulates json_object only and refuses a JSON Schema
             raise ValueError("PLUGINRSI_PROPOSER=structured needs chat_json_mode native; upstream's prompt mode "
                              "refuses json_schema (set PLUGINRSI_CHAT_JSON_MODE=native)")
+    # Proposer options read by loop.py proposer_options(): proposer.budget_reserve_calls / proposer.context_max_bytes
+    for key in ("budget_reserve_calls", "context_max_bytes"):
+        if p.get("proposer_" + key) is not None:
+            d["proposer"][key] = int(p["proposer_" + key])
     # Solver output cap (pluginrsi_solver_max_output_tokens). solver.timeout_seconds is the per-request HTTP timeout
     # (model_transports.py); it grows with the cap at 360 s per 32768 tokens (upstream proposer: 16384 tokens /
     # 360 s; Haiku 5.5 measured ~205 tokens/s), never below upstream's 180 s.
@@ -1612,7 +1649,13 @@ def run_pluginrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Pa
         "proposer_chat_json_mode": pluginrsi_chat_json_mode(cfg, spec.proposer_model),
         "solver_max_output_tokens": pluginrsi_solver_max_output_tokens(cfg, spec.solver_model),
         "proposer_module": pluginrsi_proposer(cfg, spec.proposer_model),
+        "proposer_budget_reserve_calls": pluginrsi_proposer_budget_reserve_calls(cfg, spec.proposer_model),
+        "proposer_context_max_bytes": pluginrsi_proposer_context_max_bytes(cfg, spec.proposer_model),
     }
+    if d1_params["proposer_budget_reserve_calls"] is not None or d1_params["proposer_context_max_bytes"] is not None:
+        print(f"[pluginrsi] proposer budget_reserve_calls={d1_params['proposer_budget_reserve_calls']} "
+              f"context_max_bytes={d1_params['proposer_context_max_bytes']} (None = upstream; "
+              f"PLUGINRSI_PROPOSER_BUDGET_RESERVE_CALLS / PLUGINRSI_PROPOSER_CONTEXT_MAX_BYTES)")
     if d1_params["proposer_chat_json_mode"]:
         print(f"[pluginrsi] proposer chat_json_mode: {d1_params['proposer_chat_json_mode']} (PLUGINRSI_CHAT_JSON_MODE)")
     if d1_params["proposer_module"]:
@@ -2058,7 +2101,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
         if man["reused_from"]:
             src = by_label[man["reused_from"]]
             man.update({k: src.get(k) for k in ("score_test", "heldout_job", "heldout_n_trials", "heldout_n_no_reward",
-                                                "heldout_n_missing", "heldout_tokens", "heldout_error")})
+                                                "heldout_n_missing", "heldout_tokens", "heldout_error", "heldout_n_errors")})
             by_label[man["label"]] = man
             write_manifest()
             continue
@@ -2093,6 +2136,7 @@ def run_modularrsi_heldout(cfg: dict[str, str], wr: Path, views: dict[str, Any],
             round_err = "no trial results"  # R3c: score stays None, the reason is visible
         man.update({"score_test": sc["avg_pass_rate"] if sc else None, "heldout_job": str(jobs_dir / jname),
                     "heldout_n_trials": sc["n_trials"] if sc else 0, "heldout_n_no_reward": sc["n_no_reward"] if sc else None,
+                    "heldout_n_errors": sc["n_errors"] if sc else None,
                     "heldout_n_missing": sc.get("n_missing") if sc else None, "heldout_tokens": sc["tokens"] if sc else None, "heldout_error": round_err})
         (lib / "MANIFEST.json").write_text(json.dumps(man, indent=1))
         by_label[man["label"]] = man
