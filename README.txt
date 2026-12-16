@@ -109,7 +109,7 @@
    ./rsi_kit.sh gemini-probe                           # 把 work-smoke/ 里存下的 ModularRSI prompt 用 4 种请求方式各发 3 次给 Gemini（真实调用，要花钱），每次一行结果
    ```
    `smoke` 和 `run` 会把 `offline_bundle/repos/modularrsi/` 复制到已有的 `repos/modularrsi/`（不动 `.venv`），`git pull` 之后用的是新代码。smoke 重跑（不带 `--skip-done`）前，会把上一次 smoke 的 `modularrsi_out/<run>`、`modularrsi_watch/<run>`、`modularrsi_heldout/<run>` 和 `ahe_out/<run>` 改名为 `<run>.prev<N>`（不删除），否则 ModularRSI 会按 `progress.json` 跳过已做的题，AHE 会跳过 `prepare`；`run` 仍然接着上次跑。smoke-check 另外读 ModularRSI 的日志：editor 有一次 LLM 报错，或 solver / held-out 的 trial 全部以 `parse_error` / `llm_call_failed` 结束，都算 FAIL。
-   train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改；ModularRSI 的 `MODULARRSI_REFLECT_EVERY` 自动等于 train 题数（1 个 epoch），可用 `SMOKE_MODULARRSI_REFLECT_EVERY` 改。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
+   train 题可用环境变量或 `config.env` 里的 `SMOKE_TRAIN_IDS` 改，目录用 `SMOKE_WORK_ROOT` 改；ModularRSI 的 `MODULARRSI_REFLECT_EVERY` 自动等于 train 题数（1 个 epoch），可用 `SMOKE_MODULARRSI_REFLECT_EVERY` 改。`SMOKE_MODULARRSI_MODULE` 选 ModularRSI 的 slot（如 `agent_loop` 只跑一个，默认用配置里的 `MODULARRSI_MODULE`）。ModularRSI 只有在有 trial 失败时才做 reflection（全部通过时上游跳过），所以要测 editor，得用模型会做错的 train 题；这时 smoke-check 会写 `no reflection ran: ...`。smoke 重跑时这一对的旧 snapshot 目录挪到 `snapshots-prev/`。跑完把 `work-smoke/report/PHOTO_SUMMARY.html` 按第 4 步拍给 Sizhuang。
 3. **全量 20 轮**：
    ```bash
    ./rsi_kit.sh download

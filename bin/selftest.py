@@ -113,6 +113,19 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     # a smoke re-run moves the previous smoke's ModularRSI / AHE output aside (.prev<N>); a full run resumes from it
     assert runner.smoke_settings({}, {})["SMOKE_FRESH"] == "1"
     assert runner.smoke_settings({"SKIP_DONE": "1"}, {})["SMOKE_FRESH"] == "0"
+    # SMOKE_MODULARRSI_MODULE: environment, then config, else the config's MODULARRSI_MODULE (default all)
+    assert runner.smoke_settings({}, {})["MODULARRSI_MODULE"] == "all"
+    assert runner.smoke_settings({"MODULARRSI_MODULE": "tools"}, {})["MODULARRSI_MODULE"] == "tools"
+    assert runner.smoke_settings({"MODULARRSI_MODULE": "tools", "SMOKE_MODULARRSI_MODULE": "observation"}, {})["MODULARRSI_MODULE"] == "observation"
+    assert runner.smoke_settings({"SMOKE_MODULARRSI_MODULE": "observation"}, {"SMOKE_MODULARRSI_MODULE": "agent_loop"})["MODULARRSI_MODULE"] == "agent_loop"
+    # dest_dir: moved out of the parent dir (old snapshot dirs leave snapshots/, which the report globs)
+    sv = tmp / "move_snap" / "snapshots"
+    for n in ("modularrsi__g__tools", "modularrsi__g__merged"):
+        (sv / n).mkdir(parents=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        mvd = runner.move_aside_previous({"SMOKE_FRESH": "1"}, sorted(sv.iterdir()), "t", dest_dir=sv.parent / "snapshots-prev")
+    assert mvd == [sv.parent / "snapshots-prev" / f"{n}.prev1" for n in ("modularrsi__g__merged", "modularrsi__g__tools")], mvd
+    assert not any(sv.iterdir())
     mv = tmp / "move_aside"
     for sub in ("modularrsi_out/r1", "modularrsi_heldout/h1", "ahe_out/a1"):
         (mv / sub).mkdir(parents=True)
@@ -383,6 +396,36 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     assert n_bad == 0, out
     assert any(ln.startswith("PASS modularrsi__gem__tools") and "1/3 solver trials ended with failure_tag" in ln for ln in out), out
     assert any(ln.startswith("PASS modularrsi__gem__merged") and "1/2 held-out trials" in ln for ln in out), out
+    # Mai's Gemini smoke on 8320cf5: every solver trial passed, so upstream skipped every reflection (triggered=False);
+    # __merged round 1 has no search work. FAIL with the reason instead of "no search work recorded".
+    nr = tmp / "sc_gem_norefl"
+    mr_run(nr, "ok", ["None", "None"], ["None"])
+    for sl in runner.MODULARRSI_ALL_SLOTS:
+        (nr / "modularrsi_out" / f"gem_{sl}_tb21_m2_1r" / "progress.json").write_text(json.dumps(
+            [{"task_idx": 0, "reward": 1.0, "reflection": None},
+             {"task_idx": 1, "reward": 1.0, "reflection": {"triggered": False, "promoted_gen": None}}]))
+    (nr / "modularrsi_heldout" / "gem_tb21_m2_1r" / "rounds_manifest.json").write_text(json.dumps(
+        {"slots": {sl: f"/other/machine/work-smoke/modularrsi_out/gem_{sl}_tb21_m2_1r" for sl in runner.MODULARRSI_ALL_SLOTS}}))
+    pl = snapshot_collector.summarize_rounds("modularrsi", "gem_merged_tb21_m2_1r", [
+        row(0, score_test=1.0, heldout_n_trials=1, heldout_n_errors=0, cum_search_trials=None, cum_search_tokens=None),
+        row(1, score_test=1.0, heldout_n_trials=1, heldout_n_errors=0, cum_search_trials=0, cum_search_tokens=None)])
+    (nr / "snapshots" / "modularrsi__gem__merged" / "rounds.json").write_text(json.dumps(pl))
+    pls = [json.loads((nr / "snapshots" / f"modularrsi__gem__{sl}" / "rounds.json").read_text()) for sl in runner.MODULARRSI_ALL_SLOTS]
+    (nr / "report" / "rounds.csv").write_text(render_photo_report.build_rounds_csv(pls + [pl])[0], newline="")
+    n_bad, out = check(nr)
+    ml = next(ln for ln in out if "modularrsi__gem__merged" in ln)
+    assert n_bad == 1 and ml.startswith("FAIL") and ("no reflection ran: all 10 solver trials in 5 slot(s) passed, so upstream "
+                                                       "skipped all 5 reflection point(s)") in ml, out
+    print("[selftest] smoke-check, Gemini smoke where every trial passed (no reflection):\n  " + ml)
+    # no reflection record at all (e.g. REFLECT_EVERY above the task count): not "skipped all 0 reflection point(s)"
+    for sl in runner.MODULARRSI_ALL_SLOTS:
+        (nr / "modularrsi_out" / f"gem_{sl}_tb21_m2_1r" / "progress.json").write_text(json.dumps([{"reward": 1.0}]))
+    ml = next(ln for ln in check(nr)[1] if "modularrsi__gem__merged" in ln)
+    assert ml.startswith("FAIL") and "no reflection ran (5/5 solver trials passed, 0 reflection point(s), none triggered)" in ml, ml
+    for sl in runner.MODULARRSI_ALL_SLOTS:  # empty progress: the generic message
+        (nr / "modularrsi_out" / f"gem_{sl}_tb21_m2_1r" / "progress.json").write_text("[]")
+    ml = next(ln for ln in check(nr)[1] if "modularrsi__gem__merged" in ln)
+    assert "no search work recorded" in ml, ml
     # a run that logs trials but no tokens (framework without token logging) is not failed by this rule
     nt = tmp / "sc_notok"
     make(nt, [("ahe", "x", [row(0, cum_search_tokens=None), row(1, cum_search_tokens=None)])])
