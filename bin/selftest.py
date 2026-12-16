@@ -417,6 +417,15 @@ def smoke_selftest(tmp: Path, gm_payload: dict) -> None:
     assert n_bad == 1 and ml.startswith("FAIL") and ("no reflection ran: all 10 solver trials in 5 slot(s) passed, so upstream "
                                                        "skipped all 5 reflection point(s)") in ml, out
     print("[selftest] smoke-check, Gemini smoke where every trial passed (no reflection):\n  " + ml)
+    # no reflection record at all (e.g. REFLECT_EVERY above the task count): not "skipped all 0 reflection point(s)"
+    for sl in runner.MODULARRSI_ALL_SLOTS:
+        (nr / "modularrsi_out" / f"gem_{sl}_tb21_m2_1r" / "progress.json").write_text(json.dumps([{"reward": 1.0}]))
+    ml = next(ln for ln in check(nr)[1] if "modularrsi__gem__merged" in ln)
+    assert ml.startswith("FAIL") and "no reflection ran (5/5 solver trials passed, 0 reflection point(s), none triggered)" in ml, ml
+    for sl in runner.MODULARRSI_ALL_SLOTS:  # empty progress: the generic message
+        (nr / "modularrsi_out" / f"gem_{sl}_tb21_m2_1r" / "progress.json").write_text("[]")
+    ml = next(ln for ln in check(nr)[1] if "modularrsi__gem__merged" in ln)
+    assert "no search work recorded" in ml, ml
     # a run that logs trials but no tokens (framework without token logging) is not failed by this rule
     nt = tmp / "sc_notok"
     make(nt, [("ahe", "x", [row(0, cum_search_tokens=None), row(1, cum_search_tokens=None)])])

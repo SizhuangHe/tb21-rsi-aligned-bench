@@ -221,11 +221,11 @@ def check_run(wr: Path, snap_dir: Path, header: list[str] | None, csv_rows: list
     if not slot:
         if zero(cell(last, "cum_search_trials")) and zero(cell(last, "cum_search_tokens")):
             rc = modularrsi_reflection_counts(wr, str(run_name)) if fw == "modularrsi" else None
-            if rc and rc["triggered"] == 0 and rc["trials"] and rc["passed"] == rc["trials"]:
+            if rc and rc["triggered"] == 0 and rc["reflections"] and rc["trials"] and rc["passed"] == rc["trials"]:
                 fails.append(f"no reflection ran: all {rc['trials']} solver trials in {rc['slots']} slot(s) passed, so "
                              f"upstream skipped all {rc['reflections']} reflection point(s) and the editor was not "
                              "tested; use train tasks the model fails (SMOKE_TRAIN_IDS)")
-            elif rc and rc["triggered"] == 0:
+            elif rc and rc["triggered"] == 0 and rc["trials"]:
                 fails.append(f"no reflection ran ({rc['passed']}/{rc['trials']} solver trials passed, "
                              f"{rc['reflections']} reflection point(s), none triggered)")
             else:
