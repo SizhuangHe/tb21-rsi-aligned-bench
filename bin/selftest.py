@@ -758,7 +758,8 @@ def main() -> int:
             ref["experiment"].update(name="mai_x", env_files=["/tmp/x.env"], expected_feedback_tasks=n_rows,
                                      expected_selection_tasks=n_rows, expected_heldout_tasks=6)
             ref["search"]["iterations"] = 2
-            ref["evaluation"].update(feedback_tasks="tr.jsonl", selection_tasks="tr.jsonl", heldout_tasks="ho.jsonl", concurrency=6)
+            ref["evaluation"].update(feedback_tasks="tr.jsonl", selection_tasks="tr.jsonl", heldout_tasks="ho.jsonl", concurrency=6,
+                                     full_min_valid_ratio=0.9)
             ref["evaluation"]["benchmark_options"]["environment"] = {"import_path": runner.PLUGINRSI_DOCKER_ENV}
             ref["evaluation"]["benchmark_options"]["module_paths"] = [str(runner.PLUGINRSI_HARBOR_DIR)]
             ref["solver"]["model"], ref["proposer"]["agent"]["model"] = "m", "m"
@@ -940,6 +941,9 @@ def main() -> int:
                     to["search"]["local_branch_timeout_seconds"]) == want, (conc, ev_t)
             assert (ev_t["task_timeout_seconds"], ev_t["verifier_timeout_seconds"], ev_t["worker_initialization_timeout_seconds"],
                     to["proposer"]["timeout_seconds"], ev_t["concurrency"]) == (1200, 600, 600, 1800, conc), (conc, ev_t)
+        # selection / held-out valid-row threshold: upstream 0.932 needs 54 of 57 rows; the kit uses 0.9 (52 of 57 pass)
+        assert _yv("full_min_valid_ratio") == "0.9322033898305084" and ev_t["full_min_valid_ratio"] == 0.9, ev_t
+        assert 52 / 57 >= ev_t["full_min_valid_ratio"] > 51 / 57
         # keys absent upstream stay absent (schema default None)
         assert "evaluation_timeout_seconds" not in so0["evaluation"] and "local_branch_timeout_seconds" not in so0["search"]
         # per-trial compose project: the adapter (loaded with a stub harbor) and runner.pluginrsi_compose_project

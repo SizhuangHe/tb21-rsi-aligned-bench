@@ -1527,6 +1527,7 @@ def pluginrsi_solver_max_output_tokens(cfg: dict[str, str], solver_model: str) -
 
 
 PLUGINRSI_GEMINI_PROPOSER_RESERVE_CALLS = 8
+PLUGINRSI_FULL_MIN_VALID_RATIO = 0.9  # upstream terminal_bench.yaml: 0.9322033898305084
 PLUGINRSI_GEMINI_PROPOSER_CONTEXT_BYTES = 524288  # schemas.py default; terminal_bench.yaml lowers it to 196608
 PLUGINRSI_MIN_CONTEXT_BYTES = 16384  # schemas.py ProposerConfig.context_max_bytes ge
 
@@ -1566,7 +1567,8 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     recomposition_offspring 1, parallel_heldout true, proposer concurrency 20 and reasoning_effort xhigh) except:
     iterations = p["iters"] (user: 20, upstream 15); task files = the aligned 57 train rows (k=1) and the 30 held-out
     tasks x 3 rows; evaluation.concurrency = kit CONCURRENCY, and below upstream's 128 the three whole-evaluation /
-    whole-branch wall-clock limits are off; local Docker with a per-trial compose project; models.
+    whole-branch wall-clock limits are off; full_min_valid_ratio 0.9 (upstream 0.932); local Docker with a per-trial
+    compose project; models.
     max_task_rollouts = planned bound x (1 + infra_retry_attempts): each planned rollout may be retried once on infra
     errors (infra_retry_attempts 1 upstream), which the planned bound does not count. Returns the planned bound.
     Smoke tests with fewer train rows than feedback_batch_size (S2): upstream refuses such a config
@@ -1607,6 +1609,10 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
             if key in sect:
                 sect[key] = None
     ev["concurrency"] = int(p["concurrency"])
+    # Valid-row threshold for selection and held-out (evaluation/runner.py quality_threshold). Upstream 0.932 (55 of
+    # its 59 rows) needs 54 of our 57; the lab DeepSeek run stopped at seed selection with 52 (5 tasks lost to
+    # 180 s command timeouts). Same value as min_valid_ratio (screening) and as the lab rerun.
+    ev["full_min_valid_ratio"] = PLUGINRSI_FULL_MIN_VALID_RATIO
     bo = ev.setdefault("benchmark_options", {})
     # Local Docker with one compose project per trial. PluginRSI names every Harbor trial "trial"
     # (evaluation/benchmarks/terminal_bench.py), so with type: docker all concurrent attempts share the compose
