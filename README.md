@@ -109,6 +109,12 @@ cd tb21-rsi-aligned-bench
 
 Without GitHub access, carry in a git bundle file instead of cloning from GitHub. Make it from a local `main` branch: `git bundle create tb21-rsi-aligned-bench.bundle main` (a bundle of `origin/main` clones as an empty repo). Later updates come in the same way (`git fetch <new>.bundle main && git merge --ff-only FETCH_HEAD`).
 
+## Full run
+
+`./rsi_kit.sh run [--config FILE] [--models a,b] [framework ...]` runs the frameworks one after another, in the order given or else `FRAMEWORKS` of the config (default: Meta-Harness, PluginRSI, ModularRSI, AHE), each for every model and `ITERATIONS` rounds (20), in `work/` (`WORK_ROOT`). A framework that fails is recorded in `work/run_status.json` and the next one starts. At the end it prints `=== Sweep Summary` and builds `work/report/` (`rounds.csv`, `PHOTO_SUMMARY.html`); `./rsi_kit.sh report` rebuilds it from the snapshots that exist. Start it in `tmux`, so it keeps running after you log out and Ctrl-C in its window stops it (the runner then stops the framework command it is waiting on; `run_cmd`). A job started in the background with `&` from a script ignores Ctrl-C (SIGINT).
+
+Running `run` again: `--skip-done` skips a pair whose `rounds.json` snapshot(s) exist; without it a finished pair runs again. A pair that stopped partway does not go on where it stopped: PluginRSI prepares a new experiment (new run id; the old one stays in `work/repos/pluginrsi/.work/`); AHE reuses its prepared `ahe_out/<run>/` but searches from iteration 1 again (the kit passes `--start-iteration 1`); Meta-Harness moves its earlier logs to `work/mh_archive/` and starts over; ModularRSI skips the train tasks already in `modularrsi_out/<run>/progress.json`.
+
 ## Notes
 
 - Keep this repo private. The TB2.1 tasks carry the benchmark canary string and private test archives. Each source under `offline_bundle/repos/` keeps its own license files (ModularRSI: Apache 2.0 for the Harbor base, CC BY-NC 4.0 for its own parts, see `LICENSE-MODULARRSI.md`).
