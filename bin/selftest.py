@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import datetime
 import html
 import io
 import json
@@ -732,9 +733,27 @@ def main() -> int:
         assert pr_d["search"] == {"local_failure_tasks": 10, "recomposition_offspring": 1, "iterations": 20,
                                   "offspring_per_phase": 8, "feedback_batch_size": 20, "max_task_rollouts": 2 * 6287}, pr_d["search"]
         assert pr_d["evaluation"]["parallel_heldout"] is True and pr_d["evaluation"]["concurrency"] == 6
-        assert pr_d["proposer"] == {"concurrency": 20, "agent": {"model": "m", "reasoning_effort": "xhigh"}}
+        assert pr_d["proposer"] == {"concurrency": 20, "agent": {"model": "m", "reasoning_effort": "xhigh"},
+                                    "timeout_seconds": 3600}  # upstream 1800 (_yv below); recomposition proposer took 29.9 min
         assert pr_d["experiment"]["expected_feedback_tasks"] == pr_d["experiment"]["expected_selection_tasks"] == 57
         assert pr_d["experiment"]["expected_heldout_tasks"] == 90
+        # 600 s terminal limit: the kit runs a copy of the upstream seed; apply_pluginrsi_d1 points seed at it
+        seeded = {**copy.deepcopy(pr_d_up), "seed": runner.PLUGINRSI_UPSTREAM_SEED}
+        runner.apply_pluginrsi_d1(seeded, _pr_params_57 := {"name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": 57,
+                                  "n_heldout_rows": 90, "iters": 20, "train_jsonl": "tr.jsonl", "heldout_jsonl": "ho.jsonl",
+                                  "concurrency": 6, "solver_model": "m", "proposer_model": "m"})
+        assert seeded["seed"] == runner.PLUGINRSI_KIT_SEED, seeded["seed"]
+        assert _yv("seed") == runner.PLUGINRSI_UPSTREAM_SEED  # upstream config still names the seed the kit copies
+        up_pr = runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi"
+        fake_pr = tmp / "pluginrsi_seed_copy"
+        shutil.copytree(up_pr / runner.PLUGINRSI_UPSTREAM_SEED, fake_pr / runner.PLUGINRSI_UPSTREAM_SEED)
+        kit_seed = runner.write_pluginrsi_kit_seed(fake_pr)
+        up_t = (fake_pr / runner.PLUGINRSI_UPSTREAM_SEED / "harness.yaml").read_text()
+        kit_t = (kit_seed / "harness.yaml").read_text()
+        assert kit_t == up_t.replace("  terminal:\n    ref: tool/terminal/v0001\n    config: {}\n",
+                                     "  terminal:\n    ref: tool/terminal/v0001\n    config: {timeout_seconds: 600}\n") != up_t
+        assert sorted(f.name for f in kit_seed.iterdir()) == sorted(f.name for f in (fake_pr / runner.PLUGINRSI_UPSTREAM_SEED).iterdir())
+        assert runner.write_pluginrsi_kit_seed(fake_pr) == kit_seed  # rerun-safe
         # S2: M < feedback_batch_size (smoke) -> batch = M, local_failure_tasks = min(10, M - 1); M >= 20 unchanged
         def _pr_params(n: int) -> dict:
             return {"name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": n, "n_heldout_rows": 6, "iters": 2,
@@ -763,6 +782,7 @@ def main() -> int:
             ref["evaluation"]["benchmark_options"]["environment"] = {"import_path": runner.PLUGINRSI_DOCKER_ENV}
             ref["evaluation"]["benchmark_options"]["module_paths"] = [str(runner.PLUGINRSI_HARBOR_DIR)]
             ref["solver"]["model"], ref["proposer"]["agent"]["model"] = "m", "m"
+            ref["proposer"]["timeout_seconds"] = 3600
             ref["search"]["max_task_rollouts"] = 2 * (n_rows + 2 * (8 * 20 + n_rows) + 3 * 6)
             assert json.dumps(got) == json.dumps(ref), (n_rows, got["search"])
         # upstream ships worker_python '' -> the kit fills in the PluginRSI venv python (path kept unresolved);
@@ -940,7 +960,7 @@ def main() -> int:
             assert (ev_t["evaluation_timeout_seconds"], ev_t["local_timeout_seconds"],
                     to["search"]["local_branch_timeout_seconds"]) == want, (conc, ev_t)
             assert (ev_t["task_timeout_seconds"], ev_t["verifier_timeout_seconds"], ev_t["worker_initialization_timeout_seconds"],
-                    to["proposer"]["timeout_seconds"], ev_t["concurrency"]) == (1200, 600, 600, 1800, conc), (conc, ev_t)
+                    to["proposer"]["timeout_seconds"], ev_t["concurrency"]) == (1200, 600, 600, 3600, conc), (conc, ev_t)
         # selection / held-out valid-row threshold: upstream 0.932 needs 54 of 57 rows; the kit uses 0.9 (52 of 57 pass)
         assert _yv("full_min_valid_ratio") == "0.9322033898305084" and ev_t["full_min_valid_ratio"] == 0.9, ev_t
         assert 52 / 57 >= ev_t["full_min_valid_ratio"] > 51 / 57
@@ -988,6 +1008,79 @@ def main() -> int:
             assert not any("c3" in c or "c4" in c for c in seen_cmds), seen_cmds
             seen_cmds.clear()
             assert runner.pluginrsi_cleanup_compose_projects([tmp / "prsi_cleanup_none"]) == 0 and not seen_cmds
+        finally:
+            runner.run_cmd, runner.shutil.which = real_run, real_which
+        # PluginRSI infra resumes: the kit no longer overrides upstream's --max-infra-resumes (default 2, auto-resume with
+        # --retry-infra on invalid_seed_evaluation / proposal_infra_error)
+        import inspect
+        up_sup = (runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi" / "scripts" / "run_full_experiment.py").read_text()
+        assert "MAX_INFRA_RESUMES = 2" in up_sup and '"--retry-infra"' in up_sup
+        assert "--max-infra-resumes" not in inspect.getsource(runner.run_pluginrsi)
+        assert _yv("timeout_seconds") in ("1800", "180.0")  # upstream proposer value is the first match (1800); kit sets 3600
+        # periodic leftover-container cleanup: parse Docker and Podman `ps` output, then the selection rule
+        now_t = 1_800_000_000.0
+        def _ts(age_s: float) -> str:
+            return datetime.datetime.fromtimestamp(now_t - age_s, datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S +0000 UTC")
+        dk = "\n".join(json.dumps(x) for x in [
+            {"ID": "aaaaaaaaaaaa1", "Names": "caffe-cifar-10__abc1234-main-1", "CreatedAt": _ts(20000),
+             "Labels": "com.docker.compose.project.config_files=/x/a.json,/y/b.yaml,com.docker.compose.project=caffe-cifar-10__abc1234,k=v"},
+            {"ID": "bbbbbbbbbbbb2", "Names": "trial__env-0123456789ab-main-1", "CreatedAt": _ts(60), "Labels": ""},
+            {"ID": "cccccccccccc3", "Names": "nginx", "CreatedAt": _ts(99999), "Labels": ""},
+            {"ID": "dddddddddddd4", "Names": "x-main-1", "CreatedAt": "not a date", "Labels": ""}])
+        got_dk = runner.parse_container_list(dk, now_t)
+        assert [(c["id"], c["project"], round(c["age_s"])) for c in got_dk] == [
+            ("aaaaaaaaaaaa", "caffe-cifar-10__abc1234", 20000), ("bbbbbbbbbbbb", "trial__env-0123456789ab", 60)], got_dk
+        pm = json.dumps([{"Id": "eeeeeeeeeeee5", "Names": ["t__x-main-1"], "Created": int(now_t - 100),
+                          "Labels": {"com.docker.compose.project": "t__x"}}])
+        assert runner.parse_container_list(pm, now_t) == [{"id": "eeeeeeeeeeee", "project": "t__x", "age_s": 100.0}]
+        assert runner.parse_container_list("garbage", now_t) == [] and runner.parse_container_list("", now_t) == []
+        cs = [{"id": i, "project": p_, "age_s": a_} for i, p_, a_ in (
+            ("c1", "old_done", 9000), ("c2", "old_gone", 9000), ("c3", "old_live", 9000), ("c4", "young_done", 1000),
+            ("c5", "no_trial", 99999), ("c6", "no_limit", 9000), ("c7", "exactly", 3000))]
+        tr = {"old_done": {"limit": 3000, "state": "finished"}, "old_gone": {"limit": 3000, "state": "gone"},
+              "old_live": {"limit": 3000, "state": "live"}, "young_done": {"limit": 3000, "state": "finished"},
+              "no_limit": {"limit": None, "state": "finished"}, "exactly": {"limit": 3000, "state": "gone"}}
+        assert [c["id"] for c in runner.select_stale_containers(cs, tr)] == ["c1", "c2"]
+        # task limit = agent + verifier timeout + 10 min; trial state; end to end on fake dirs and a fake `docker ps`
+        sc_tasks = tmp / "stale_tasks"
+        (sc_tasks / "caffe-cifar-10").mkdir(parents=True)
+        (sc_tasks / "caffe-cifar-10" / "task.toml").write_text("[agent]\ntimeout_sec = 1200.0\n[verifier]\ntimeout_sec = 600.0\n")
+        assert runner.task_container_limit(sc_tasks, "caffe-cifar-10") == 1200 + 600 + 600
+        assert runner.task_container_limit(sc_tasks, "caffe-cifar") == 2400  # a name cut short matches by prefix
+        assert runner.task_container_limit(sc_tasks, "nope") is None
+        sc_wr = tmp / "stale_wr"
+        jobs = sc_wr / "repos" / "meta-harness" / "jobs" / "2026-12-18__04-55-42"  # job dir names contain "__" too
+        for tn in ("caffe-cifar-10__fin0001", "caffe-cifar-10__run0002", "caffe-cifar-10__Old0003"):  # id has upper case
+            (jobs / tn / "agent").mkdir(parents=True)
+            (jobs / tn / "agent" / "trial.log").write_text("x")
+        (jobs / "caffe-cifar-10__fin0001" / "result.json").write_text("{}")
+        long_ago = now_t - 7200
+        for tn in ("caffe-cifar-10__Old0003",):
+            for q in (jobs / tn, jobs / tn / "agent", jobs / tn / "agent" / "trial.log"):
+                os.utime(q, (long_ago, long_ago))
+        # run0002: no result.json, agent/trial.log changed 1 min ago -> live
+        for q in (jobs / "caffe-cifar-10__run0002", jobs / "caffe-cifar-10__run0002" / "agent",
+                  jobs / "caffe-cifar-10__run0002" / "agent" / "trial.log"):
+            os.utime(q, (now_t - 60, now_t - 60))
+        ps_lines = "\n".join(json.dumps({"ID": f"id_{tn}", "Names": f"{tn}-main-1", "CreatedAt": _ts(9000), "Labels": ""})
+                              for tn in ("caffe-cifar-10__fin0001", "caffe-cifar-10__run0002", "caffe-cifar-10__old0003",
+                                         "caffe-cifar-10__other00"))
+        def _stale_fake(cmd, cwd=None, env=None, check=True, timeout=None, capture_output=False):
+            return 0, ps_lines
+        real_run, real_which = runner.run_cmd, runner.shutil.which
+        runner.run_cmd, runner.shutil.which = _stale_fake, (lambda name: "/usr/bin/docker")
+        try:
+            got_st = runner.stale_trial_containers({"TB21_TASKS_DIR": str(sc_tasks)}, sc_wr, now=now_t)
+            assert sorted((c["project"], c["state"]) for c in got_st) == [
+                ("caffe-cifar-10__fin0001", "finished"), ("caffe-cifar-10__old0003", "gone")], got_st
+            # a process that names the job dir keeps an unfinished trial even when its files are old
+            real_sub = runner.subprocess.run
+            runner.subprocess.run = lambda *a_, **k_: types.SimpleNamespace(returncode=0, stdout=f"python harbor run --jobs-dir {jobs.parent} {jobs}\n")
+            try:
+                got_live = runner.stale_trial_containers({"TB21_TASKS_DIR": str(sc_tasks)}, sc_wr, now=now_t)
+            finally:
+                runner.subprocess.run = real_sub
+            assert [c["state"] for c in got_live] == ["finished"], got_live
         finally:
             runner.run_cmd, runner.shutil.which = real_run, real_which
         # ALIGNED_TRAIN_IDS (smoke): exactly the picked train ids, split order, own view dir; non-train ids refused

@@ -14,6 +14,7 @@ import signal
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -1466,12 +1467,197 @@ def pluginrsi_cleanup_compose_projects(eval_roots: list[Path]) -> int:
     hits = [ln.split() for ln in out.splitlines() if len(ln.split()) == 2 and ln.split()[1] in want]
     if not hits:
         return 0
+    projects = remove_compose_containers(hits)
+    print(f"[pluginrsi] removed {len(hits)} leftover container(s) of {len(projects)} killed attempt(s)")
+    return len(hits)
+
+
+def remove_compose_containers(hits: list[list[str]]) -> list[str]:
+    """`docker rm -f` the containers in hits ([id, compose project] pairs) and remove each project's default network.
+    Returns the sorted projects."""
     run_cmd(["docker", "rm", "-f", *[h[0] for h in hits]], check=False, capture_output=True)
     projects = sorted({h[1] for h in hits})
     for proj in projects:
         run_cmd(["docker", "network", "rm", f"{proj}_default"], check=False, capture_output=True)
-    print(f"[pluginrsi] removed {len(hits)} leftover container(s) of {len(projects)} killed attempt(s)")
-    return len(hits)
+    return projects
+
+
+# Periodic cleanup of trial containers that a killed or crashed worker left behind (Gemini smoke: 8 containers stayed
+# up after a ModularRSI caffe-cifar-10 timeout). A container is removed only when BOTH hold:
+#   1. it is older than its task's agent timeout + verifier timeout (task.toml) + STALE_CONTAINER_MARGIN_SECONDS, and
+#   2. its trial is finished (result.json in the trial dir), or nothing of it is left running (no file in the trial dir
+#      changed for STALE_TRIAL_QUIET_SECONDS and no process command line names its job dir; PluginRSI: its attempt dir).
+# A container whose trial dir is not found under this run's WORK_ROOT is never touched (other runs, other tools).
+STALE_CONTAINER_MARGIN_SECONDS = 600
+STALE_CONTAINER_INTERVAL_SECONDS = 600
+STALE_TRIAL_QUIET_SECONDS = 600
+_COMPOSE_PROJECT_LABEL = "com.docker.compose.project"
+
+
+def parse_container_list(text: str, now: float) -> list[dict[str, Any]]:
+    """Parse `docker ps -a --format '{{json .}}'` (Docker: one JSON object per line, Labels a "k=v,k=v" string;
+    Podman: Labels a dict, Created epoch seconds, output may be one JSON array). Returns [{id, project, age_s}]; a
+    container without a readable project or creation time is left out."""
+    text = text.strip()
+    try:
+        raw = json.loads(text) if text.startswith("[") else [json.loads(ln) for ln in text.splitlines() if ln.strip()]
+    except ValueError:
+        return []
+    out: list[dict[str, Any]] = []
+    for c in raw:
+        if not isinstance(c, dict):
+            continue
+        labels, names = c.get("Labels"), c.get("Names")
+        project = labels.get(_COMPOSE_PROJECT_LABEL) if isinstance(labels, dict) else None
+        if not project and isinstance(labels, str):
+            m = re.search(rf"(?:^|,){re.escape(_COMPOSE_PROJECT_LABEL)}=([^,]+)", labels)
+            project = m.group(1) if m else None
+        if not project:  # compose v2 names the container <project>-<service>-<n>
+            name = names[0] if isinstance(names, list) and names else names
+            m = re.match(r"^(.+)-main-1$", name) if isinstance(name, str) else None
+            project = m.group(1) if m else None
+        created = c.get("Created")
+        if not isinstance(created, (int, float)) or isinstance(created, bool):
+            m = re.match(r"(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?:\.\d+)?\s*([+-]\d{4})?", str(c.get("CreatedAt", "")))
+            if not m:
+                continue
+            try:
+                created = datetime.datetime.strptime(f"{m.group(1)} {m.group(2)} {m.group(3) or '+0000'}",
+                                                     "%Y-%m-%d %H:%M:%S %z").timestamp()
+            except ValueError:
+                continue
+        cid = c.get("ID") or c.get("Id")
+        if cid and project:
+            out.append({"id": str(cid)[:12], "project": str(project), "age_s": now - float(created)})
+    return out
+
+
+def select_stale_containers(containers: list[dict[str, Any]], trials: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """The containers to remove. trials: compose project -> {"limit": seconds or None, "state": "finished" | "gone" |
+    "live"}. Pure; unknown projects, unknown limits and live trials are kept."""
+    out = []
+    for c in containers:
+        t = trials.get(c["project"])
+        if t and t.get("limit") is not None and c["age_s"] > t["limit"] and t.get("state") in ("finished", "gone"):
+            out.append({**c, "state": t["state"], "limit": t["limit"]})
+    return out
+
+
+def task_container_limit(tasks_dir: Path, task: str) -> float | None:
+    """agent timeout + verifier timeout (task.toml) + margin. A task name cut to 32 characters in a trial name matches
+    by prefix when only one task does. None when the task or its timeouts are not found."""
+    d = tasks_dir / task
+    if not d.is_dir():
+        hits = [p for p in tasks_dir.glob(f"{task}*") if p.is_dir()] if task else []
+        d = hits[0] if len(hits) == 1 else d
+    try:
+        import tomllib
+        toml = tomllib.loads((d / "task.toml").read_text())
+        return float(toml["agent"]["timeout_sec"]) + float(toml["verifier"]["timeout_sec"]) + STALE_CONTAINER_MARGIN_SECONDS
+    except Exception:
+        return None
+
+
+def _harbor_trial_dirs(root: Path, projects: set[str]) -> dict[str, Path]:
+    """Harbor trial dirs (<jobs dir>/<job>/<task>__<id>) under root whose name is one of the compose projects.
+    Names are matched in lower case (compose project names are). Never descends into a trial dir or into dirs that
+    cannot hold one."""
+    found: dict[str, Path] = {}
+    skip = {".git", ".venv", ".work", "node_modules", "__pycache__", "site-packages"}
+    for dp, dns, _ in os.walk(root):
+        keep = []
+        for d in dns:
+            if d in skip:
+                continue
+            if re.search(r"__[A-Za-z0-9]{7}$", d):  # <task>__<7 characters>; a job dir (2026-12-18__04-55-42) does not match
+                proj = re.sub(r"[^a-z0-9_-]", "-", d.lower())
+                if proj in projects:
+                    found[proj] = Path(dp) / d
+                continue
+            keep.append(d)
+        dns[:] = keep
+        if len(found) == len(projects):
+            break
+    return found
+
+
+def _trial_state(trial_dir: Path, marker: Path, procs: str | None, now: float) -> str:
+    """finished (result.json), gone (no process names marker and nothing in the trial dir changed lately) or live."""
+    if (trial_dir / "result.json").is_file():
+        return "finished"
+    if procs is None or str(marker) in procs:
+        return "live"
+    newest = 0.0
+    try:
+        for e in os.scandir(trial_dir):
+            newest = max(newest, e.stat().st_mtime)
+            if e.is_dir(follow_symlinks=False):
+                for e2 in os.scandir(e.path):
+                    newest = max(newest, e2.stat().st_mtime)
+    except OSError:
+        return "live"
+    return "live" if now - newest < STALE_TRIAL_QUIET_SECONDS else "gone"
+
+
+def stale_trial_containers(cfg: dict[str, str], wr: Path, now: float | None = None) -> list[dict[str, Any]]:
+    """List (do not remove) the leftover trial containers of this run that the rule above selects."""
+    now = time.time() if now is None else now
+    if not shutil.which("docker"):
+        return []
+    rc, out = run_cmd(["docker", "ps", "-a", "--format", "{{json .}}"], check=False, capture_output=True)
+    if rc != 0:
+        return []
+    old = [c for c in parse_container_list(out, now) if c["age_s"] > STALE_CONTAINER_MARGIN_SECONDS]
+    if not old:
+        return []
+    projects = {c["project"] for c in old}
+    # project -> (trial dir, marker = what a live process names: PluginRSI attempt dir or Harbor job dir, task name)
+    trials: dict[str, tuple[Path, Path, str]] = {}
+    for t in sorted((wr / "repos" / "pluginrsi").glob(".work/*/*/run/evaluations/*/tasks/*/attempt_*/harbor/trial")):
+        proj = pluginrsi_compose_project(t)
+        if proj in projects:
+            trials[proj] = (t, t.parents[1], t.parents[3].name)
+    rest = projects - set(trials)
+    if rest:
+        for proj, t in _harbor_trial_dirs(wr, rest).items():
+            trials[proj] = (t, t.parent, proj.rpartition("__")[0])
+    if not trials:
+        return []
+    ps = subprocess.run(["ps", "-axo", "args"], capture_output=True, text=True)
+    procs = ps.stdout if ps.returncode == 0 else None
+    tasks_dir = default_tb21_tasks_dir(cfg)
+    info = {proj: {"limit": task_container_limit(tasks_dir, task), "state": _trial_state(t, marker, procs, now)}
+            for proj, (t, marker, task) in trials.items()}
+    return select_stale_containers(old, info)
+
+
+class StaleContainerWatch:
+    """While a framework runs, every STALE_CONTAINER_INTERVAL_SECONDS remove its leftover trial containers (rule above).
+    Docker and Podman (through the `docker` command). A failed check is logged and never stops the run."""
+
+    def __init__(self, cfg: dict[str, str], wr: Path, label: str, interval: float = STALE_CONTAINER_INTERVAL_SECONDS):
+        self.cfg, self.wr, self.label, self.interval = cfg, wr, label, interval
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=30)
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            try:
+                hits = stale_trial_containers(self.cfg, self.wr)
+                for h in hits:
+                    print(f"[{self.label}] removing leftover container {h['id']} ({h['project']}): age {h['age_s'] / 3600:.1f} h > "
+                          f"limit {h['limit'] / 3600:.1f} h, trial {h['state']}")
+                if hits:
+                    remove_compose_containers([[h["id"], h["project"]] for h in hits])
+            except Exception as exc:
+                print(f"[{self.label}][warn] leftover container check failed: {type(exc).__name__}: {exc}")
 
 
 def pluginrsi_chat_json_mode(cfg: dict[str, str], proposer_model: str) -> str | None:
@@ -1528,6 +1714,30 @@ def pluginrsi_solver_max_output_tokens(cfg: dict[str, str], solver_model: str) -
 
 PLUGINRSI_GEMINI_PROPOSER_RESERVE_CALLS = 8
 PLUGINRSI_FULL_MIN_VALID_RATIO = 0.9  # upstream terminal_bench.yaml: 0.9322033898305084
+# Upstream proposer.timeout_seconds is 1800. On the DeepSeek full run the iteration-5 recomposition proposer took 29.9 min
+# and hit it (stop reason proposal_infra_error); another took 26.2 min.
+PLUGINRSI_PROPOSER_TIMEOUT_SECONDS = 3600
+# The seed harness's terminal tool runs each shell command with a 180 s limit (tool/terminal/v0001 plugin.yaml default).
+# A command over it raises InfraError and voids the whole trial; on the DeepSeek full run five train tasks (long builds,
+# e.g. `opam install` in compile-compcert) lost both attempts this way and the seed evaluation fell under the valid-row
+# threshold. The kit runs a copy of the upstream seed whose terminal config sets 600 s (user decision 2026-12-18).
+PLUGINRSI_TERMINAL_TIMEOUT_SECONDS = 600
+PLUGINRSI_UPSTREAM_SEED = "seeds/agents/terminal_bench_2_1/v0001"
+PLUGINRSI_KIT_SEED = "seeds/agents/terminal_bench_2_1_kit/v0001"
+
+
+def write_pluginrsi_kit_seed(pr: Path) -> Path:
+    """Copy the upstream TB2.1 seed harness to PLUGINRSI_KIT_SEED with terminal timeout_seconds set; returns the copy.
+    Rewritten on every run so it always follows the upstream seed."""
+    src, dst = pr / PLUGINRSI_UPSTREAM_SEED, pr / PLUGINRSI_KIT_SEED
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+    block = "  terminal:\n    ref: tool/terminal/v0001\n    config: {}\n"  # upstream harness.yaml, kept as text (no yaml here)
+    text = (src / "harness.yaml").read_text()
+    if text.count(block) != 1:
+        raise RuntimeError(f"PluginRSI seed harness.yaml changed upstream; cannot set the terminal timeout in {src}")
+    (dst / "harness.yaml").write_text(text.replace(
+        block, f"  terminal:\n    ref: tool/terminal/v0001\n    config: {{timeout_seconds: {PLUGINRSI_TERMINAL_TIMEOUT_SECONDS}}}\n"))
+    return dst
 PLUGINRSI_GEMINI_PROPOSER_CONTEXT_BYTES = 524288  # schemas.py default; terminal_bench.yaml lowers it to 196608
 PLUGINRSI_MIN_CONTEXT_BYTES = 16384  # schemas.py ProposerConfig.context_max_bytes ge
 
@@ -1628,6 +1838,9 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
         bo["worker_python"] = p["worker_python"]
     d["solver"]["model"] = p["solver_model"]
     d["proposer"]["agent"]["model"] = p["proposer_model"]
+    d["proposer"]["timeout_seconds"] = PLUGINRSI_PROPOSER_TIMEOUT_SECONDS
+    if d.get("seed") == PLUGINRSI_UPSTREAM_SEED:  # the copy with the 600 s terminal limit (write_pluginrsi_kit_seed)
+        d["seed"] = PLUGINRSI_KIT_SEED
     if p.get("proposer_chat_json_mode"):
         d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
     if p.get("proposer_module"):
@@ -1718,6 +1931,7 @@ import json, sys
 import yaml
 sys.path.insert(0, {str(BIN_DIR)!r})
 import runner
+runner.write_pluginrsi_kit_seed(runner.Path({str(pr)!r}))
 d = yaml.safe_load(open({str(pr / 'configs' / 'terminal_bench.yaml')!r}))
 planned = runner.apply_pluginrsi_d1(d, json.loads({json.dumps(d1_params)!r}))
 yaml.safe_dump(d, open({str(custom_cfg)!r}, 'w'), sort_keys=False)
@@ -1761,7 +1975,6 @@ print(f"[pluginrsi] planned rollouts {{planned}}, max_task_rollouts {{d['search'
                 py, "-u", str(full_exp_script),
                 "--config", str(prepared_dir / "config.yaml"),
                 "--env-file", str(env_file),
-                "--max-infra-resumes", "0",
                 "--report-on-budget-stop",
             ],
             cwd=pr, env=run_env, timeout=max_run_seconds(cfg),
@@ -2493,6 +2706,8 @@ def main() -> int:
                     continue
                 print(f"\n================ RUNNING {fw} | proposer={eff_prop} | solver={eff_solv} | {iters}r ================")
                 t0 = time.time()
+                watch = StaleContainerWatch(cfg, wr, fw)
+                watch.start()
                 try:
                     out_jp = RUNNERS[fw](cfg, iters, spec, snap_dir)
                     # ModularRSI: sum all slot snapshots of this model run, not only the last slot returned
@@ -2535,6 +2750,8 @@ def main() -> int:
                         "framework": fw, "proposer": eff_prop, "solver": eff_solv, "status": "failed",
                         "elapsed_s": round(time.time() - t0, 1), "error": str(e),
                     }
+                finally:
+                    watch.stop()
                 status_path.write_text(json.dumps(status, indent=2) + "\n")
 
         print(f"\n=== Sweep Summary (cumulative logged cost=${cumulative_cost_usd:.2f}) ===")
