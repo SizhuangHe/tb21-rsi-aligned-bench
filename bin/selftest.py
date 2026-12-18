@@ -737,6 +737,23 @@ def main() -> int:
                                     "timeout_seconds": 3600}  # upstream 1800 (_yv below); recomposition proposer took 29.9 min
         assert pr_d["experiment"]["expected_feedback_tasks"] == pr_d["experiment"]["expected_selection_tasks"] == 57
         assert pr_d["experiment"]["expected_heldout_tasks"] == 90
+        # 600 s terminal limit: the kit runs a copy of the upstream seed; apply_pluginrsi_d1 points seed at it
+        seeded = {**copy.deepcopy(pr_d_up), "seed": runner.PLUGINRSI_UPSTREAM_SEED}
+        runner.apply_pluginrsi_d1(seeded, _pr_params_57 := {"name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": 57,
+                                  "n_heldout_rows": 90, "iters": 20, "train_jsonl": "tr.jsonl", "heldout_jsonl": "ho.jsonl",
+                                  "concurrency": 6, "solver_model": "m", "proposer_model": "m"})
+        assert seeded["seed"] == runner.PLUGINRSI_KIT_SEED, seeded["seed"]
+        assert _yv("seed") == runner.PLUGINRSI_UPSTREAM_SEED  # upstream config still names the seed the kit copies
+        up_pr = runner.KIT_DIR / "offline_bundle" / "repos" / "pluginrsi"
+        fake_pr = tmp / "pluginrsi_seed_copy"
+        shutil.copytree(up_pr / runner.PLUGINRSI_UPSTREAM_SEED, fake_pr / runner.PLUGINRSI_UPSTREAM_SEED)
+        kit_seed = runner.write_pluginrsi_kit_seed(fake_pr)
+        up_t = (fake_pr / runner.PLUGINRSI_UPSTREAM_SEED / "harness.yaml").read_text()
+        kit_t = (kit_seed / "harness.yaml").read_text()
+        assert kit_t == up_t.replace("  terminal:\n    ref: tool/terminal/v0001\n    config: {}\n",
+                                     "  terminal:\n    ref: tool/terminal/v0001\n    config: {timeout_seconds: 600}\n") != up_t
+        assert sorted(f.name for f in kit_seed.iterdir()) == sorted(f.name for f in (fake_pr / runner.PLUGINRSI_UPSTREAM_SEED).iterdir())
+        assert runner.write_pluginrsi_kit_seed(fake_pr) == kit_seed  # rerun-safe
         # S2: M < feedback_batch_size (smoke) -> batch = M, local_failure_tasks = min(10, M - 1); M >= 20 unchanged
         def _pr_params(n: int) -> dict:
             return {"name": "mai_x", "env_file": "/tmp/x.env", "n_train_rows": n, "n_heldout_rows": 6, "iters": 2,

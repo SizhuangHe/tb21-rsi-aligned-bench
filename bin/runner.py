@@ -1717,6 +1717,27 @@ PLUGINRSI_FULL_MIN_VALID_RATIO = 0.9  # upstream terminal_bench.yaml: 0.93220338
 # Upstream proposer.timeout_seconds is 1800. On the DeepSeek full run the iteration-5 recomposition proposer took 29.9 min
 # and hit it (stop reason proposal_infra_error); another took 26.2 min.
 PLUGINRSI_PROPOSER_TIMEOUT_SECONDS = 3600
+# The seed harness's terminal tool runs each shell command with a 180 s limit (tool/terminal/v0001 plugin.yaml default).
+# A command over it raises InfraError and voids the whole trial; on the DeepSeek full run five train tasks (long builds,
+# e.g. `opam install` in compile-compcert) lost both attempts this way and the seed evaluation fell under the valid-row
+# threshold. The kit runs a copy of the upstream seed whose terminal config sets 600 s (user decision 2026-12-18).
+PLUGINRSI_TERMINAL_TIMEOUT_SECONDS = 600
+PLUGINRSI_UPSTREAM_SEED = "seeds/agents/terminal_bench_2_1/v0001"
+PLUGINRSI_KIT_SEED = "seeds/agents/terminal_bench_2_1_kit/v0001"
+
+
+def write_pluginrsi_kit_seed(pr: Path) -> Path:
+    """Copy the upstream TB2.1 seed harness to PLUGINRSI_KIT_SEED with terminal timeout_seconds set; returns the copy.
+    Rewritten on every run so it always follows the upstream seed."""
+    src, dst = pr / PLUGINRSI_UPSTREAM_SEED, pr / PLUGINRSI_KIT_SEED
+    shutil.copytree(src, dst, dirs_exist_ok=True)
+    block = "  terminal:\n    ref: tool/terminal/v0001\n    config: {}\n"  # upstream harness.yaml, kept as text (no yaml here)
+    text = (src / "harness.yaml").read_text()
+    if text.count(block) != 1:
+        raise RuntimeError(f"PluginRSI seed harness.yaml changed upstream; cannot set the terminal timeout in {src}")
+    (dst / "harness.yaml").write_text(text.replace(
+        block, f"  terminal:\n    ref: tool/terminal/v0001\n    config: {{timeout_seconds: {PLUGINRSI_TERMINAL_TIMEOUT_SECONDS}}}\n"))
+    return dst
 PLUGINRSI_GEMINI_PROPOSER_CONTEXT_BYTES = 524288  # schemas.py default; terminal_bench.yaml lowers it to 196608
 PLUGINRSI_MIN_CONTEXT_BYTES = 16384  # schemas.py ProposerConfig.context_max_bytes ge
 
@@ -1818,6 +1839,8 @@ def apply_pluginrsi_d1(d: dict[str, Any], p: dict[str, Any]) -> int:
     d["solver"]["model"] = p["solver_model"]
     d["proposer"]["agent"]["model"] = p["proposer_model"]
     d["proposer"]["timeout_seconds"] = PLUGINRSI_PROPOSER_TIMEOUT_SECONDS
+    if d.get("seed") == PLUGINRSI_UPSTREAM_SEED:  # the copy with the 600 s terminal limit (write_pluginrsi_kit_seed)
+        d["seed"] = PLUGINRSI_KIT_SEED
     if p.get("proposer_chat_json_mode"):
         d["proposer"]["agent"]["chat_json_mode"] = p["proposer_chat_json_mode"]
     if p.get("proposer_module"):
@@ -1908,6 +1931,7 @@ import json, sys
 import yaml
 sys.path.insert(0, {str(BIN_DIR)!r})
 import runner
+runner.write_pluginrsi_kit_seed(runner.Path({str(pr)!r}))
 d = yaml.safe_load(open({str(pr / 'configs' / 'terminal_bench.yaml')!r}))
 planned = runner.apply_pluginrsi_d1(d, json.loads({json.dumps(d1_params)!r}))
 yaml.safe_dump(d, open({str(custom_cfg)!r}, 'w'), sort_keys=False)
