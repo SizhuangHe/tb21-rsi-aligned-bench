@@ -761,6 +761,11 @@ def main() -> int:
         pr_5 = copy.deepcopy(pr_d_up)
         planned_5 = runner.apply_pluginrsi_d1(pr_5, _pr_params(5))
         assert (pr_5["search"]["feedback_batch_size"], pr_5["search"]["local_failure_tasks"]) == (5, 4), pr_5["search"]
+        # batch <= ceil(rows x 0.9): a seed with 9/10 valid rows must leave enough rows for a branch (mutation.py:67)
+        for n, want in ((10, (9, 8)), (20, (18, 10)), (21, (19, 10)), (22, (20, 10)), (57, (20, 10))):
+            got_s = copy.deepcopy(pr_d_up)
+            runner.apply_pluginrsi_d1(got_s, _pr_params(n))
+            assert (got_s["search"]["feedback_batch_size"], got_s["search"]["local_failure_tasks"]) == want, (n, got_s["search"])
         assert planned_5 == 5 + 2 * (8 * 5 + 1 * 5) + (1 + 2 * 1) * 6 and pr_5["search"]["max_task_rollouts"] == 2 * planned_5
         pr_2 = copy.deepcopy(pr_d_up)
         runner.apply_pluginrsi_d1(pr_2, _pr_params(2))
@@ -770,7 +775,7 @@ def main() -> int:
             raise AssertionError("PluginRSI with 1 train task must be refused")
         except ValueError as exc:
             assert "at least 2 train tasks" in str(exc)
-        for n_rows in (20, 57):
+        for n_rows in (22, 57):
             got, ref = copy.deepcopy(pr_d_up), copy.deepcopy(pr_d_up)
             runner.apply_pluginrsi_d1(got, _pr_params(n_rows))
             # reference = the D1 overrides only (no S2 change), written out by hand
