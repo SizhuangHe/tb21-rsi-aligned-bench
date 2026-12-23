@@ -713,7 +713,10 @@ def collect_meta_harness(run_dir: Path, run_name: str = "", heldout_summary: Pat
     return rounds
 
 
-PLUGIN_REF_RE = re.compile(r"\b(tool|skill|memory|role|hook)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\b")
+# A plugin is in a candidate's harness when a harness manifest gives it as a `ref:` value. Comments and the prose of
+# candidate.yaml (hypothesis, changes) also name plugin versions, e.g. ones the proposer chose not to stack.
+PLUGIN_REF_RE = re.compile(r"\bref['\"]?\s*:\s*['\"]?(tool|skill|memory|role|hook)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\b")
+YAML_COMMENT_RE = re.compile(r"(^|\s)#.*$", re.M)
 
 
 def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
@@ -863,8 +866,8 @@ def collect_pluginrsi(run_dir: Path) -> list[dict[str, Any]]:
                 continue
             seen_fp.add(fp)
             t = fp.read_text(errors="ignore")
-            if fp.suffix.lower() in (".yaml", ".yml"):
-                manifest_txts.append(t)
+            if fp.suffix.lower() in (".yaml", ".yml") and fp.name != "candidate.yaml":
+                manifest_txts.append(YAML_COMMENT_RE.sub(r"\1", t))
             rel = fp.relative_to(cand_dir).as_posix()
             m = inspect_text_file(rel, t)
             totals["files"] += 1

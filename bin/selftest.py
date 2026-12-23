@@ -1652,6 +1652,11 @@ def main() -> int:
         ]:
             (pr_run / "candidates" / cid / "harness").mkdir(parents=True)
             h_yaml = "schema_version: 1\nplugins:\n" + "".join(f"  p{i}:\n    ref: {r}\n" for i, r in enumerate(refs))
+            if cid == "c000003":
+                # plugin versions named only in comments and in candidate.yaml prose are not part of the harness
+                h_yaml = h_yaml.replace("plugins:\n", "plugins:\n  # not stacked: tool/a/v0001 (ref: tool/a/v0001 lost two tasks)\n")
+                (pr_run / "candidates" / cid / "candidate.yaml").write_text(json.dumps({
+                    "id": cid, "hypothesis": "Kept tool/calc_tool/v0001 over tool/a/v0001.", "new_plugin_refs": []}))
             (pr_run / "candidates" / cid / "harness" / "harness.yaml").write_text(h_yaml)
             (pr_run / "candidates" / cid / "harness" / "workflow.py").write_text("class Workflow:\n    pass\n")
         (pr_run / "plugin_library" / "tool" / "calc_tool" / "v0001").mkdir(parents=True)
