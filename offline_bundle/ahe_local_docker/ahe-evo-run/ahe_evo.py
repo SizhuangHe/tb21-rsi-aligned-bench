@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -449,6 +450,31 @@ def harbor_eval(meta, run: Path, ws_src: Path, task_dir: Path, k: int, out: Path
     (out / "done.json").write_text(json.dumps({"returncode": r.returncode, "finished": now()}))
 
 
+def _workspace_sha256(ws_src: Path) -> str:
+    """Compute a deterministic SHA-256 hash of a workspace tree, ignoring .git and __pycache__."""
+    h = hashlib.sha256()
+    root = ws_src.resolve()
+    skip = {".git", "__pycache__"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in skip)
+        cur = Path(dirpath)
+        for name in sorted(filenames):
+            if name in skip:
+                continue
+            fp = cur / name
+            rel = fp.relative_to(root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            if fp.is_symlink():
+                h.update(b"L")
+                h.update(os.readlink(fp).encode("utf-8"))
+            else:
+                h.update(b"F")
+                h.update(fp.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+
 def cmd_posteval(a):
     run = Path(a.run_dir).resolve()
     meta = load_meta(run)
@@ -474,8 +500,36 @@ def cmd_posteval(a):
             hdir.mkdir()
             for name in split["heldout"]:
                 (hdir / name).symlink_to(Path(meta["task_dir"]) / name)
+        dedup = not getattr(a, "no_dedup_heldout", False)
+        seen_hashes: dict[str, tuple[str, Path]] = {}
         for label, ws in labels.items():
-            harbor_eval(meta, run, ws, hdir, meta["heldout_k"], run / "heldout" / label)
+            out = run / "heldout" / label
+            ws_hash = _workspace_sha256(ws) if dedup else None
+            if dedup and ws_hash in seen_hashes:
+                src_label, src_out = seen_hashes[ws_hash]
+                if not (out / "done.json").exists():
+                    if out.exists():
+                        out = out.with_name(out.name + f".retry-{dt.datetime.now():%Y%m%d-%H%M%S}")
+                    out.mkdir(parents=True)
+                    (out / "jobs").symlink_to((src_out / "jobs").resolve())
+                    (out / "meta.json").write_text(json.dumps({
+                        "workspace_src": str(ws), "task_dir": str(hdir), "k": meta["heldout_k"],
+                        "reused_from": src_label, "workspace_sha256": ws_hash, "started": now(),
+                    }, indent=1))
+                    (out / "done.json").write_text(json.dumps({
+                        "returncode": 0, "reused_from": src_label, "workspace_sha256": ws_hash, "finished": now(),
+                    }))
+                print(f"[posteval] reuse heldout {label} <- {src_label} (sha256={ws_hash[:12]})", flush=True)
+                continue
+            harbor_eval(meta, run, ws, hdir, meta["heldout_k"], out)
+            done_fp = out / "done.json"
+            if dedup and ws_hash and done_fp.is_file() and (out / "jobs").is_dir():
+                try:
+                    done_data = json.loads(done_fp.read_text())
+                except (OSError, json.JSONDecodeError):
+                    done_data = {}
+                if done_data.get("returncode") == 0:
+                    seen_hashes[ws_hash] = (label, out)
     else:
         for label in (a.labels.split(",") if a.labels else ["final"]):
             harbor_eval(meta, run, labels[label], Path(meta["search_dir"]), meta["k"], run / "final_eval" / label)
@@ -520,6 +574,8 @@ def main():
     pe.add_argument("--run-dir", required=True)
     pe.add_argument("--set", choices=("heldout", "search"), required=True)
     pe.add_argument("--labels", default="", help="comma list, e.g. iteration_001,final")
+    pe.add_argument("--no-dedup-heldout", action="store_true",
+                    help="Disable SHA-256 content-hash deduplication for identical held-out workspaces")
     a = p.parse_args()
     {"prepare": cmd_prepare, "check": cmd_check, "run": cmd_run, "posteval": cmd_posteval}[a.cmd](a)
 

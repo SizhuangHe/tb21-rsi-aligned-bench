@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import time
@@ -23,6 +24,19 @@ SECRET_ENV_PAT = re.compile(r"(?:KEY|SECRET|TOKEN|PASSWORD|CREDENTIAL|AUTH)", re
 MAX_READ_CHARS = 24_000
 MAX_BASH_CHARS = 16_000
 MAX_GREP_CHARS = 16_000
+_ANTHROPIC_MAX_CACHE_BREAKPOINTS = 4
+_RETRY_BACKOFF_SECONDS = (4, 12, 30, 60)
+_TRANSIENT_ERROR_NAMES = frozenset({
+    "RateLimitError",
+    "Timeout",
+    "APIConnectionError",
+    "ServiceUnavailableError",
+    "InternalServerError",
+})
+_TRANSIENT_STATUS_CODES = frozenset({429, 500, 502, 503, 529})
+_GREP_SKIP_DIRS = (".git", "__pycache__", ".venv", "node_modules", "jobs")
+_NON_CACHEABLE_BLOCK_TYPES = frozenset({"thinking", "redacted_thinking"})
+_PYTHON_ONLY_REGEX_RE = re.compile(r"\\[dDsSwWbB]|(?:\(\?)")
 
 
 @dataclass
@@ -188,6 +202,153 @@ def _scrubbed_env() -> dict[str, str]:
     return {k: v for k, v in os.environ.items() if not SECRET_ENV_PAT.search(k)}
 
 
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    """Return True for transient provider/network errors worth retrying with backoff."""
+    if any(cls.__name__ in _TRANSIENT_ERROR_NAMES for cls in type(exc).__mro__):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status in _TRANSIENT_STATUS_CODES:
+        return True
+    resp = getattr(exc, "response", None)
+    return getattr(resp, "status_code", None) in _TRANSIENT_STATUS_CODES
+
+
+def _strip_cache_control(msg: dict[str, Any]) -> dict[str, Any]:
+    copied = dict(msg)
+    content = copied.get("content")
+    if isinstance(content, list):
+        cleaned_blocks: list[Any] = []
+        for blk in content:
+            if isinstance(blk, dict):
+                blk_copy = dict(blk)
+                blk_copy.pop("cache_control", None)
+                cleaned_blocks.append(blk_copy)
+            else:
+                cleaned_blocks.append(blk)
+        copied["content"] = cleaned_blocks
+    return copied
+
+
+def _mark_message_cacheable(msg: dict[str, Any]) -> bool:
+    """Attach one ephemeral cache_control breakpoint to a shallow-copied message dict."""
+    cc = {"type": "ephemeral"}
+    content = msg.get("content")
+    if isinstance(content, str):
+        if not content:
+            return False
+        msg["content"] = [{"type": "text", "text": content, "cache_control": cc}]
+        return True
+    if isinstance(content, list) and content:
+        for idx in range(len(content) - 1, -1, -1):
+            blk = content[idx]
+            if not isinstance(blk, dict):
+                continue
+            btype = blk.get("type")
+            if btype in _NON_CACHEABLE_BLOCK_TYPES:
+                continue
+            if btype == "text" and not blk.get("text"):
+                continue
+            blk["cache_control"] = cc
+            return True
+    return False
+
+
+def _with_anthropic_cache_control(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return shallow copies with <=4 ephemeral Anthropic prompt-cache breakpoints.
+
+    Breakpoints are placed on: (1) the last non-empty system prompt message,
+    (2) the last tool definition, and (3) up to the last 2 non-system messages
+    with non-empty cacheable content. Stale cache_control markers are stripped
+    first, and caller objects are never mutated.
+    """
+    msg_copies = [_strip_cache_control(m) for m in messages]
+    tool_copies: list[dict[str, Any]] = []
+    for tool in tools or []:
+        t_copy = dict(tool)
+        t_copy.pop("cache_control", None)
+        if isinstance(t_copy.get("function"), dict):
+            fn_copy = dict(t_copy["function"])
+            fn_copy.pop("cache_control", None)
+            t_copy["function"] = fn_copy
+        tool_copies.append(t_copy)
+
+    used = 0
+    for idx in range(len(msg_copies) - 1, -1, -1):
+        if msg_copies[idx].get("role") == "system":
+            if _mark_message_cacheable(msg_copies[idx]):
+                used += 1
+                break
+
+    if tool_copies and used < _ANTHROPIC_MAX_CACHE_BREAKPOINTS:
+        tool_copies[-1]["cache_control"] = {"type": "ephemeral"}
+        used += 1
+
+    tail_budget = min(2, _ANTHROPIC_MAX_CACHE_BREAKPOINTS - used)
+    if tail_budget > 0:
+        for idx in range(len(msg_copies) - 1, -1, -1):
+            if msg_copies[idx].get("role") == "system":
+                continue
+            if _mark_message_cacheable(msg_copies[idx]):
+                tail_budget -= 1
+                if tail_budget == 0:
+                    break
+
+    return msg_copies, tool_copies
+
+
+def _format_grep_hits(hits: list[str]) -> str:
+    out = "\n".join(hits) if hits else "(no matches)"
+    return (out[:MAX_GREP_CHARS] + "\n... [truncated]") if len(out) > MAX_GREP_CHARS else out
+
+
+def _grep_with_tool(root_res: Path, sub: Path, pat_s: str) -> list[str] | None:
+    """Run rg (preferred) or grep -rnE skipping build/log dirs; return None to fall back to Python."""
+    if sub.is_file():
+        return None
+    rg_bin = shutil.which("rg")
+    if rg_bin:
+        cmd = [rg_bin, "--line-number", "--no-heading", "--color=never", "--max-filesize", "2M"]
+        for d in _GREP_SKIP_DIRS:
+            cmd += ["--glob", f"!{d}", "--glob", f"!{d}/**", "--glob", f"!**/{d}/**"]
+        cmd += ["-e", pat_s, str(sub)]
+    else:
+        grep_bin = shutil.which("grep")
+        if not grep_bin or _PYTHON_ONLY_REGEX_RE.search(pat_s):
+            return None
+        cmd = [grep_bin, "-rnE", "--binary-files=without-match"]
+        for d in _GREP_SKIP_DIRS:
+            cmd += [f"--exclude-dir={d}"]
+        cmd += ["-e", pat_s, str(sub)]
+    try:
+        proc = subprocess.run(cmd, cwd=str(root_res), capture_output=True, text=True, timeout=30, errors="ignore")
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode not in (0, 1):
+        return None
+    hits: list[str] = []
+    for raw in proc.stdout.splitlines():
+        parts = raw.split(":", 2)
+        if len(parts) < 3:
+            continue
+        fp = Path(parts[0])
+        if not fp.is_absolute():
+            fp = root_res / fp
+        try:
+            rel = fp.resolve().relative_to(root_res).as_posix()
+        except ValueError:
+            continue
+        if any(seg in _GREP_SKIP_DIRS for seg in Path(rel).parts):
+            continue
+        hits.append(f"{rel}:{parts[1]}: {parts[2][:220]}")
+        if len(hits) >= 100:
+            hits.append("... [truncated at 100 hits]")
+            break
+    return hits
+
+
 def _exec_tool(
     root: Path,
     name: str,
@@ -231,27 +392,29 @@ def _exec_tool(
             pat_s = str(args["pattern"])
             sub = _resolve_confined(root, str(args.get("path") or "."))
             rx = re.compile(pat_s)
-            hits: list[str] = []
-            files = [sub] if sub.is_file() else sorted(sub.rglob("*"))
-            for fp in files:
-                if not fp.is_file() or any(seg in fp.parts for seg in (".git", "__pycache__", ".venv", "node_modules")):
-                    continue
-                if fp.stat().st_size > 2_000_000:
-                    continue
-                try:
-                    for idx, ln in enumerate(fp.read_text(errors="ignore").splitlines(), 1):
-                        if rx.search(ln):
-                            rel = fp.resolve().relative_to(root.resolve()).as_posix()
-                            hits.append(f"{rel}:{idx}: {ln[:220]}")
-                            if len(hits) >= 100:
-                                break
-                except Exception:
-                    continue
-                if len(hits) >= 100:
-                    hits.append("... [truncated at 100 hits]")
-                    break
-            out = "\n".join(hits) if hits else "(no matches)"
-            return (out[:MAX_GREP_CHARS] + "\n... [truncated]") if len(out) > MAX_GREP_CHARS else out, False
+            root_res = root.resolve()
+            hits = _grep_with_tool(root_res, sub, pat_s)
+            if hits is None:
+                hits = []
+                files = [sub] if sub.is_file() else sorted(sub.rglob("*"))
+                for fp in files:
+                    if not fp.is_file() or any(seg in fp.parts for seg in _GREP_SKIP_DIRS):
+                        continue
+                    try:
+                        if fp.stat().st_size > 2_000_000:
+                            continue
+                        for idx, ln in enumerate(fp.read_text(errors="ignore").splitlines(), 1):
+                            if rx.search(ln):
+                                rel = fp.resolve().relative_to(root_res).as_posix()
+                                hits.append(f"{rel}:{idx}: {ln[:220]}")
+                                if len(hits) >= 100:
+                                    break
+                    except Exception:
+                        continue
+                    if len(hits) >= 100:
+                        hits.append("... [truncated at 100 hits]")
+                        break
+            return _format_grep_hits(hits), False
 
         if name == "write_file":
             fp = _resolve_confined(root, str(args["path"]))
@@ -382,10 +545,15 @@ def run(
             exit_code = 124
             stderr = f"Proposer timed out after {timeout_seconds}s on turn {turn}"
             break
+        req_messages: list[dict[str, Any]] = messages
+        req_tools: list[dict[str, Any]] = TOOL_SCHEMAS
+        low_model = model.lower()
+        if "claude" in low_model or "anthropic" in low_model:
+            req_messages, req_tools = _with_anthropic_cache_control(messages, TOOL_SCHEMAS)
         call_kwargs: dict[str, Any] = {
             "model": model,
-            "messages": messages,
-            "tools": TOOL_SCHEMAS,
+            "messages": req_messages,
+            "tools": req_tools,
             "tool_choice": "auto",
             "max_tokens": int(os.environ.get("META_HARNESS_PROPOSER_MAX_TOKENS", "16384")),
         }
@@ -394,11 +562,30 @@ def run(
         if effort and effort in ("low", "medium", "high"):
             call_kwargs["reasoning_effort"] = effort
 
-        try:
-            resp = completion_fn(**call_kwargs)
-        except Exception as exc:
-            exit_code = 1
-            stderr = f"litellm completion failed on turn {turn}: {type(exc).__name__}: {exc}"
+        resp: Any = None
+        last_exc: Exception | None = None
+        timed_out_retry = False
+        for attempt in range(len(_RETRY_BACKOFF_SECONDS) + 1):
+            try:
+                resp = completion_fn(**call_kwargs)
+                last_exc = None
+                break
+            except Exception as exc:
+                last_exc = exc
+                if attempt >= len(_RETRY_BACKOFF_SECONDS) or not _is_transient_llm_error(exc):
+                    break
+                delay = _RETRY_BACKOFF_SECONDS[attempt]
+                if time.time() + delay > deadline:
+                    timed_out_retry = True
+                    break
+                time.sleep(delay)
+        if last_exc is not None:
+            if timed_out_retry:
+                exit_code = 124
+                stderr = f"Proposer timed out after {timeout_seconds}s while retrying on turn {turn}: {type(last_exc).__name__}: {last_exc}"
+            else:
+                exit_code = 1
+                stderr = f"litellm completion failed on turn {turn}: {type(last_exc).__name__}: {last_exc}"
             break
 
         # Parse response (supports both litellm ModelResponse objects and plain dicts for tests)

@@ -6,6 +6,7 @@
 # ahe-run original header: same pins as ahe/agents/install_nexau.sh.j2. Only difference: apt and the uv
 # bootstrap are skipped when the tools already exist, and the installs retry.
 set -euo pipefail
+[ -x /opt/nexau-venv/bin/nexau-harbor ] && { echo "[install] /opt/nexau-venv already ready, skipping"; exit 0; }
 export PATH="$HOME/.local/bin:$PATH"
 
 missing=""

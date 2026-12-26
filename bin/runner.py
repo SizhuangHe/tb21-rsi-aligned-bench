@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -576,6 +577,85 @@ def strip_task_package_section(toml_text: str) -> str:
         if not skip:
             out.append(ln)
     return "".join(out)
+
+
+def _mh_target_sha256(tb2: Path, import_path: str) -> str | None:
+    """Return SHA-256 hex digest of a Meta-Harness candidate module file, or None if missing."""
+    mod_name = import_path.split(":", 1)[0].strip()
+    if not mod_name:
+        return None
+    parts = mod_name.split(".")
+    cand = tb2 / Path(*parts).with_suffix(".py")
+    if not cand.is_file():
+        init_cand = tb2 / Path(*parts) / "__init__.py"
+        cand = init_cand if init_cand.is_file() else cand
+    if not cand.is_file():
+        return None
+    return hashlib.sha256(cand.read_bytes()).hexdigest()
+
+
+def ahe_prebaked_image_tag(prefix: str, task_id: str) -> str:
+    return f"{prefix.rstrip('/')}/{task_id}:latest"
+
+
+def rewrite_task_toml_docker_image(toml_text: str, image: str) -> str:
+    """Set environment.docker_image in a task.toml text without altering other keys."""
+    lines = toml_text.splitlines(keepends=True)
+    out: list[str] = []
+    in_env = False
+    saw_env = False
+    replaced = False
+    for ln in lines:
+        st = ln.strip()
+        if st.startswith("["):
+            if in_env and not replaced:
+                out.append(f'docker_image = "{image}"\n')
+                replaced = True
+            hdr = st.strip("[]").strip()
+            in_env = hdr == "environment"
+            saw_env = saw_env or in_env
+            out.append(ln)
+            continue
+        if in_env and re.match(r"^\s*docker_image\s*=", ln):
+            out.append(f'docker_image = "{image}"\n')
+            replaced = True
+        else:
+            out.append(ln)
+    if in_env and not replaced:
+        out.append(f'docker_image = "{image}"\n')
+        replaced = True
+    if not saw_env:
+        if out and not out[-1].endswith("\n"):
+            out.append("\n")
+        out.append(f'\n[environment]\ndocker_image = "{image}"\n')
+    return "".join(out)
+
+
+def ahe_prebaked_tasks_dir(tb_dir: Path, wr: Path, prefix: str, task_ids: list[str]) -> Path:
+    """Build a read-only-source copy of TB2.1 tasks whose task.toml points to pre-baked AHE images."""
+    import tomllib
+    slug = slugify_model(prefix)
+    dst_root = wr / f"ahe_prebaked_{slug}"
+    dst_root.mkdir(parents=True, exist_ok=True)
+    for tid in task_ids:
+        src = (tb_dir / tid).resolve()
+        if not (src / "task.toml").is_file():
+            continue
+        dst = dst_root / tid
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst, symlinks=False)
+        orig_text = (src / "task.toml").read_text()
+        image = ahe_prebaked_image_tag(prefix, tid)
+        new_text = rewrite_task_toml_docker_image(orig_text, image)
+        orig_parsed = tomllib.loads(orig_text)
+        new_parsed = tomllib.loads(new_text)
+        expected = dict(orig_parsed)
+        expected["environment"] = {**(orig_parsed.get("environment") or {}), "docker_image": image}
+        if new_parsed != expected:
+            raise ValueError(f"Could not rewrite [environment].docker_image in {src / 'task.toml'} cleanly")
+        (dst / "task.toml").write_text(new_text)
+    return dst_root
 
 
 def copy_task_without_package_name(src: Path, dst: Path) -> None:
@@ -1394,9 +1474,25 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
         ho_summary: dict[str, Any] = {}
         ho_jobs_dir = ho_root / "jobs"
         ho_jobs_dir.mkdir(parents=True, exist_ok=True)
+        dedup_ho = cfg.get("MH_DEDUP_HELDOUT", "1").strip() != "0"
+        seen_by_hash: dict[str, tuple[str, dict[str, Any]]] = {}
         first_err: Exception | None = None
         for tgt in eval_targets:
             label, imp_path = tgt["label"], tgt["import_path"]
+            content_hash = _mh_target_sha256(tb2, imp_path) if dedup_ho else None
+            if dedup_ho and content_hash is not None and content_hash in seen_by_hash:
+                prev_label, prev_sc = seen_by_hash[content_hash]
+                print(f"[meta-harness] held-out {label}: reuse {prev_label} (sha256={content_hash[:12]})")
+                ho_summary[label] = {
+                    **prev_sc, "k_heldout": views["k_heldout"],
+                    "round": tgt["round"], "import_path": imp_path,
+                    "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
+                    "heldout_error": None,
+                    "reused_from": prev_label,
+                    "content_sha256": content_hash,
+                }
+                ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
+                continue
             jname = f"heldout_{label}"
             t_err: str | None = None
             try:
@@ -1410,12 +1506,16 @@ def run_meta_harness(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir:
                 t_err = f"{type(err).__name__}: {err}"
                 print(f"[meta-harness][error] held-out {label}: {err}")
             sc = score_harbor_trials(ho_jobs_dir / jname, views["heldout_ids"], views["k_heldout"])
+            if dedup_ho and content_hash is not None and t_err is None and sc is not None:
+                seen_by_hash[content_hash] = (label, sc)
             # R3c: a job with no trial result at all keeps score None and says so
             ho_summary[label] = {
                 **(sc or {"avg_pass_rate": None, "n_missing": None}), "k_heldout": views["k_heldout"],
                 "round": tgt["round"], "import_path": imp_path,
                 "rewritten_later_in_iters": mh_rewritten_later(log_dir, label, tgt["round"]),
                 "heldout_error": t_err or (None if sc else "no trial results"),
+                "reused_from": None,
+                **({"content_sha256": content_hash} if content_hash is not None else {}),
             }
             ho_sum_fp.write_text(json.dumps(ho_summary, indent=2) + "\n")
         if first_err is not None:
@@ -2045,12 +2145,19 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
     env["AHE_SOLVER_API_KEY"] = s_key
     env["AHE_EVOLVE_API_KEY"] = p_key
 
-    conc = min(int(cfg.get("CONCURRENCY", "6")), 8)
+    prebaked_prefix = cfg.get("AHE_PREBAKED_IMAGE_PREFIX", "").strip()
+    ahe_tb_dir = (
+        ahe_prebaked_tasks_dir(tb_dir, wr, prebaked_prefix, list(dict.fromkeys(views["train_ids"] + views["heldout_ids"])))
+        if prebaked_prefix else tb_dir
+    )
+    if prebaked_prefix:
+        print(f"[ahe] using pre-baked images with prefix {prebaked_prefix} -> {ahe_tb_dir}")
+    conc = int(cfg.get("AHE_CONCURRENCY") or cfg.get("CONCURRENCY", "6"))
     prep_cmd = [
         py, str(ahe_evo_py), "prepare",
         "--run-dir", str(run_out),
         "--mode", "split",
-        "--task-dir", str(tb_dir),
+        "--task-dir", str(ahe_tb_dir),
         "--iterations", str(iters),
         "--k", str(views["k_search"]),
         "--concurrency", str(conc),
@@ -2110,7 +2217,7 @@ def run_ahe(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: Path) ->
             if cfg.get("AHE_POSTEVAL_HELDOUT", "1").strip() == "1" and (run_out / "run.json").exists():
                 if search_timed_out["v"]:
                     ahe_mark_killed_loop(run_out)
-                ahe_stage_heldout_dir(run_out, tb_dir, views["heldout_ids"])
+                ahe_stage_heldout_dir(run_out, ahe_tb_dir, views["heldout_ids"])
                 run_cmd([py, str(ahe_evo_py), "posteval", "--run-dir", str(run_out), "--set", "heldout"],
                         cwd=ahe_evo_dir, env=env, timeout=max_run_seconds(cfg))
 
@@ -2446,7 +2553,7 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
 
     slot_dirs = modularrsi_slot_snap_dirs(cfg, snap_dir)
     skip_done = cfg.get("SKIP_DONE", "") == "1"
-    conc = min(int(cfg.get("CONCURRENCY", "6")), 4)
+    conc = int(cfg.get("MODULARRSI_CONCURRENCY") or cfg.get("CONCURRENCY", "6"))
     attempts = views["k_search"]
     # REFLECT_EVERY=10 across all 5 slots. On 57 tasks: ceil(20*10/57)=4 epochs = 228 tasks/slot, about 22-23 reflections/slot
     reflect_every = int(cfg.get("MODULARRSI_REFLECT_EVERY", "10") or "10")
@@ -2483,15 +2590,22 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
     move_aside_previous(cfg, sorted(d for d in snap_dir.parent.glob(f"{snap_dir.name}*")
                                     if d.is_dir() and (d.name == snap_dir.name or d.name.startswith(snap_dir.name + "__"))),
                         "modularrsi", dest_dir=wr / "snapshots-prev")
-    for locked_mod, slot_snap_dir in slot_dirs:
+    state_lock = threading.Lock()
+    slot_workers = 1 if len(slot_dirs) == 1 else max(1, int(cfg.get("MODULARRSI_PARALLEL_SLOTS") or "2"))
+
+    def _run_one_slot(locked_mod: str, slot_snap_dir: Path) -> None:
+        nonlocal last_snap
         run_name = modularrsi_slot_run_name(spec, locked_mod, m_train, iters)
         arch_root = wr / "modularrsi_out" / run_name
-        slot_roots[locked_mod] = arch_root
-        watch_roots[locked_mod] = wr / "modularrsi_watch" / run_name
+        watch_root = wr / "modularrsi_watch" / run_name
+        with state_lock:
+            slot_roots[locked_mod] = arch_root
+            watch_roots[locked_mod] = watch_root
         if skip_done and (slot_snap_dir / "rounds.json").exists():
             print(f"[skip] modularrsi slot {locked_mod} already has snapshot at {slot_snap_dir / 'rounds.json'}")
-            last_snap = slot_snap_dir / "rounds.json"
-            continue
+            with state_lock:
+                last_snap = slot_snap_dir / "rounds.json"
+            return
         total_trials = max_tasks * epochs * attempts
         print(
             f"[modularrsi] TB2.1 paper setup ({locked_mod}): {max_tasks} tasks x {epochs} epochs x {attempts} attempts = "
@@ -2518,11 +2632,11 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
         s_env["ARCHIVE_ROOT"] = str(arch_root)
 
         # Sidecar: copy archive.json at every new reflection record (statuses change in place, no upstream history)
-        watch_roots[locked_mod].mkdir(parents=True, exist_ok=True)
-        with (watch_roots[locked_mod] / "watch.log").open("a") as wlog:
+        watch_root.mkdir(parents=True, exist_ok=True)
+        with (watch_root / "watch.log").open("a") as wlog:
             watcher = subprocess.Popen(
                 [sys.executable, str(BIN_DIR / "modularrsi_rounds.py"), "watch", "--archive", str(arch_root),
-                 "--out", str(watch_roots[locked_mod]), "--poll", cfg.get("MODULARRSI_WATCH_POLL", "30")],
+                 "--out", str(watch_root), "--poll", cfg.get("MODULARRSI_WATCH_POLL", "30")],
                 stdout=wlog, stderr=subprocess.STDOUT, start_new_session=True,
             )
         slot_err: Exception | None = None
@@ -2535,11 +2649,26 @@ def run_modularrsi(cfg: dict[str, str], iters: int, spec: ModelSpec, snap_dir: P
         if slot_err is not None:
             # R8: keep going with the other slots; the held-out step below uses what this slot left on disk
             print(f"[modularrsi][error] slot {locked_mod}: {slot_err}; continuing with the remaining slots")
-            slot_errors.append((locked_mod, slot_err))
-            last_snap = _collect_partial_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model,
-                                                  spec.proposer_model) or last_snap
-            continue
-        last_snap = _collect_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
+            partial = _collect_partial_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, spec.proposer_model,
+                                                spec.proposer_model)
+            with state_lock:
+                slot_errors.append((locked_mod, slot_err))
+                last_snap = partial or last_snap
+            return
+        snap = _collect_snapshot("modularrsi", arch_root, run_name, slot_snap_dir, proposer_model=spec.proposer_model, solver_model=spec.proposer_model)
+        with state_lock:
+            last_snap = snap
+
+    if slot_workers == 1:
+        for locked_mod, slot_snap_dir in slot_dirs:
+            _run_one_slot(locked_mod, slot_snap_dir)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=slot_workers) as pool:
+            futs = [pool.submit(_run_one_slot, locked_mod, slot_snap_dir) for locked_mod, slot_snap_dir in slot_dirs]
+            for fut in futs:
+                fut.result()
+    slot_order = {m: i for i, (m, _) in enumerate(slot_dirs)}
+    slot_errors.sort(key=lambda item: slot_order.get(item[0], len(slot_order)))
     slot_msg = "; ".join(f"slot {s_}: {e}" for s_, e in slot_errors)
     slot_timed_out = any("timed out" in str(e).lower() for _, e in slot_errors)
     if cfg.get("MODULARRSI_POSTEVAL_HELDOUT", "1").strip() == "1":
