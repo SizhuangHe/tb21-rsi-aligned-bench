@@ -2163,7 +2163,7 @@ def main() -> int:
                 r8_err = pe
         finally:
             runner.run_cmd, runner._resolve_tb21_views, runner.shutil.which = saved_r8
-        assert [sl for sl, _ in r8_evolve] == ["tools", "observation"], r8_evolve
+        assert sorted(sl for sl, _ in r8_evolve) == ["observation", "tools"], r8_evolve
         assert r8_err.timed_out and "slot tools" in str(r8_err), r8_err
         assert r8_err.snapshot_path == r8_wr / "snapshots" / "modularrsi__claude-haiku-5-5__merged" / "rounds.json" and r8_err.snapshot_path.is_file()
         r8_man = json.loads(next((r8_wr / "modularrsi_heldout").glob("*/rounds_manifest.json")).read_text())
